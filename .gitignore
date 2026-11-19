@@ -1,0 +1,21 @@
+# NekoNT: track sources only; ignore everything else, then re-include by type
+*
+!*/
+!*.c
+!*.inc
+!*.py
+!*.sh
+!*.md
+!.gitignore
+!LICENSE
+# big or generated trees
+sysroot/
+apps/
+seed/
+payloads/*
+!payloads/mesa32/
+payloads/mesa32/*
+!payloads/mesa32/build-mesa.sh
+vm/share/
+core.*
+*.log

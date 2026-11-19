@@ -1,0 +1,1242 @@
+/* NT virtual screen (win32k's primary surface, desktop and the memfd scan-out). Default 3840x2160 so host windows can be maximized / resized
+   to any monitor; NT_SCREEN=WxH overrides (e.g. NT_SCREEN=1024x768 for the old size). Fixed once read (first mode query / fb init). */
+static int ntk_fb_w = 3840, ntk_fb_h = 2160;
+#define FB_W ntk_fb_w
+#define FB_H ntk_fb_h
+static void ntk_screen_cfg(void)
+{
+    static int done; if (done) return; done = 1;
+    const char *s = getenv("NT_SCREEN"); int w, h;
+    if (s && sscanf(s, "%dx%d", &w, &h) == 2 && w >= 640 && h >= 480 && w <= 7680 && h <= 4320) { ntk_fb_w = w & ~7; ntk_fb_h = h; }
+    idev_w = ntk_fb_w; idev_h = ntk_fb_h;
+}
+/* Publish generation (cursor block header word [7]): bumped after anything that may have written the scan-out (every win32k service return,
+   SynchronizeDriver, every baton hand-over), so the viewer only diffs window rects when it changed. */
+static u32 *ntk_pubgen;
+#define NTK_PUB() do { if (ntk_pubgen) __atomic_add_fetch(ntk_pubgen, 1, __ATOMIC_RELEASE); } while (0)
+/* ---------------- NT kernel shim: hosts LiberNT's win32k.sys in-process ---------------- */
+typedef u64 MS (*kfn16_t)(u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64);
+struct kmod { char name[64]; u8 *base; struct pe pe; };
+static struct kmod kmods[8]; static int nkmods;
+
+
+#define K(n) static u64 MS k_##n
+/* ---- kernel timers: polled at every scheduling point ---- */
+struct ktimer_ent { u8 *timer; i64 deadline; u8 *dpc; int active; };
+static struct ktimer_ent ntk_timers[128];
+static void ntk_fb_dump_to(const char *fn);
+static i64 ntk_now100(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (i64)ts.tv_sec * 10000000 + ts.tv_nsec / 100; }
+static int ntk_mouse_x, ntk_mouse_y;
+static void ntk_viewer_maybe(void);
+static int lp_state; static void lp_after_sync(i64 t1, i64 t2);
+static int ntk_in_timers, ntk_present_ok; static int ntk_booted; static int ntk_input_fd = -1;
+static u64 ntk_call(const char *name, int nargs, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
+/* The framebuf display driver keeps a shadow surface and publishes it to scan-out from win32k's periodic SynchronizeDriver(GCAPS2_SYNCTIMER)
+   callback (normally driven by the raw input thread) and on GdiFlush (GCAPS2_SYNCFLUSH). Drive it from the host. */
+static i64 ntk_sync_driver(u32 flags)   /* returns the time spent in win32k (100 ns units) */
+{
+    u8 *w = NULL; for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, "win32k.sys")) w = kmods[i].base;
+    if (!w || !ntk_booted) return 0;
+    i64 t1 = ntk_now100();
+    ((void MS (*)(u32))(w + 0x113780))(flags);
+    i64 t2 = ntk_now100();
+    NTK_PUB();
+    if (lp_state > 0) lp_after_sync(t1, t2);
+    return t2 - t1;
+}
+/* framebuf publishes a dirty rect of 1 MB or more (a big video frame or a full repaint of a large window, common on the 3840x2160 screen)
+   one 1 MB stripe per timer sync. Keep going within one tick while a call still copies something (an empty call takes a few us, a stripe
+   much longer), bounded by one full screen, so large updates appear within the tick instead of 1 MB per 16 ms. */
+static void ntk_sync_drain(void)
+{
+    static int nod = -1; if (nod < 0) nod = getenv("NT_SYNC_NODRAIN") != NULL;   /* A/B switch: old one-stripe-per-tick behaviour */
+    int max = nod ? 1 : (int)((size_t)FB_W * FB_H * 4 / (1024 * 1024)) + 2;
+    for (int k = 0; k < max; k++) if (ntk_sync_driver(0x80) < 200) break;
+}
+/* Host input -> win32k: 16-byte records {type,a,b,c} from ntview (or NT_INJECT_TEST) become NtUserSendInput calls.
+   type 1 = absolute mouse move (a=x, b=y in framebuffer pixels), 2 = mouse button/wheel (a=MOUSEEVENTF_* flags, c=mouseData),
+   3 = key (a=scancode, b=KEYEVENTF_* flags). */
+static int ntk_is_main_thread(void);
+static void ntk_inject(struct ntin *e)
+{
+    static u32 in[10]; memset(in, 0, sizeof in);
+    if (e->type == 1 || e->type == 2) { in[0] = 0; /* INPUT_MOUSE; MOUSEINPUT at +8 */
+        u32 *m = in + 2; m[0] = (u32)(e->a * 65535 / (FB_W - 1)); m[1] = (u32)(e->b * 65535 / (FB_H - 1)); m[2] = e->c; m[3] = e->type == 1 ? (0x8000 | 0x1) : (u32)e->a | 0x8000;
+        if (e->type == 2) { m[0] = (u32)(ntk_mouse_x * 65535 / (FB_W - 1)); m[1] = (u32)(ntk_mouse_y * 65535 / (FB_H - 1)); }
+        if (e->type == 1) { ntk_mouse_x = e->a; ntk_mouse_y = e->b; } }
+    else if (e->type == 3) { in[0] = 1; /* INPUT_KEYBOARD; KEYBDINPUT wVk,wScan at +8 */ in[2] = 0; in[2] = (u32)((e->a & 0xffff) << 16); in[3] = (u32)e->b | 0x8; }
+    else { if (e->type >= 16) ntk_ctl_push(e); return; }
+    { u64 r = ntk_call("NtUserSendInput", 3, 1, (u64)in, 40, 0, 0, 0); if (getenv("NT_INPUTLOG")) fprintf(stderr, "[ntk] input type=%u a=%d b=%d c=%d -> %lu\n", e->type, e->a, e->b, e->c, r); }
+}
+    /* NT_INJECT_SCRIPT=<file>: internal injection only (never host input). Lines "<ms> <type> <a> <b> <c>" with ms after the first poll;
+       type 9 writes the framebuffer to <NT_FBDUMP>.<a>. */
+static void ntk_inject_script(void (*feed)(struct ntin *))
+{
+    if (getenv("NT_INJECT_SCRIPT")) { static FILE *sf; static int sdone; static long nms, na, nb, nc; static int nty = -1; static i64 s0;
+        i64 n = ntk_now100(); if (!s0) { s0 = n; sf = fopen(getenv("NT_INJECT_SCRIPT"), "r"); if (!sf) sdone = 1; }
+        while (!sdone) {
+            if (nty < 0 && fscanf(sf, "%ld %d %ld %ld %ld", &nms, &nty, &na, &nb, &nc) != 5) { sdone = 1; break; }
+            if ((n - s0) / 10000 < nms) break;
+            if (nty == 9) { const char *p = getenv("NT_FBDUMP"); if (p) { char fn[512]; snprintf(fn, sizeof fn, "%s.%ld", p, na); ntk_fb_dump_to(fn); } }
+            else { struct ntin e = { nty, (int)na, (int)nb, (int)nc }; feed(&e); }
+            nty = -1; } }
+}
+static void ntk_input_pump(void)
+{
+    /* only the app's thread is attached to the interactive desktop with input access (NtUserSendInput checks it) */
+    if (!ntk_is_main_thread()) return;
+    static i64 t0; static int test_stage;
+    if (getenv("NT_INJECT_TEST")) { i64 n = ntk_now100(); if (!t0) t0 = n; i64 dt = n - t0;
+        struct ntin seq[] = { {1, 300, 250, 0}, {2, 0x2, 0, 0}, {2, 0x4, 0, 0}, {3, 0x1e, 0, 0}, {3, 0x1e, 0x2, 0}, {1, 700, 500, 0} };
+        static const i64 at[] = { 30000000, 31000000, 32000000, 33000000, 34000000, 35000000 };
+        while (test_stage < 6 && dt > at[test_stage]) ntk_inject(&seq[test_stage++]); }
+    ntk_inject_script(ntk_inject);
+    if (ntk_input_fd < 0) return;
+    struct ntin e; while (read(ntk_input_fd, &e, sizeof e) == sizeof e) ntk_inject(&e);
+}
+/* win32k's MasterTimer (a KTIMER the raw input thread waits on) drives SetTimer/WM_TIMER, menu delays etc. The RIT is parked, so when the
+   KeSetTimer shim has signalled it, run the RIT's handler (ProcessTimers under the USER lock) on the app thread. */
+static void ntk_master_timer(void)
+{
+    if (!ntk_is_main_thread()) return;
+    u8 *w = NULL; for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, "win32k.sys")) w = kmods[i].base;
+    if (!w) return;
+    u8 *mt = *(u8 **)(w + 0x2669e8); if (getenv("NT_TIMERLOG")) { static int n; if (n++ % 2000 == 0) fprintf(stderr, "[ntk] master_timer poll mt=%p sig=%u\n", mt, mt ? *(u32 *)(mt + 4) : 9); } if (!mt || !*(u32 *)(mt + 4)) return;
+    *(u32 *)(mt + 4) = 0;
+    void MS (*enter_shared)(void) = (void *)(w + 0x9fdd0), MS (*enter_excl)(void) = (void *)(w + 0x9f920), MS (*leave)(void) = (void *)(w + 0x9fab0);
+    u32 MS (*process)(u32) = (void *)(w + 0xb8930);
+    enter_shared(); if (!process(0)) { leave(); enter_excl(); process(1); } leave();
+    ntk_sync_driver(0x80);
+}
+static void ntk_timers_poll(void)
+{
+    if (ntk_in_timers) return;
+    if (ntk_present_ok && idev_enabled()) { ntk_in_timers = 1; ntk_inject_script(idev_feed); idev_poll(ntk_input_fd); ntk_in_timers = 0; }
+    else if (ntk_present_ok) { ntk_in_timers = 1; ntk_input_pump(); ntk_master_timer(); ntk_in_timers = 0; }
+    { static i64 last; i64 n = ntk_now100(); if (ntk_present_ok && n - last > 160000) { last = n; ntk_in_timers = 1; ntk_sync_drain(); ntk_in_timers = 0; ntk_viewer_maybe(); } }
+    ntk_in_timers = 1; i64 now = ntk_now100();
+    for (int i = 0; i < 128; i++) if (ntk_timers[i].active && ntk_timers[i].deadline <= now) {
+        struct ktimer_ent e = ntk_timers[i]; ntk_timers[i].active = 0;
+        *(u32 *)(e.timer + 4) = 1; ntk_kick(e.timer + 4);
+        if (e.dpc) { u8 *d = e.dpc; void *fn = *(void **)(d + 0x18);
+            if (fn) { ((void MS (*)(void *, void *, void *, void *))fn)(d, *(void **)(d + 0x20), *(void **)(d + 0x28), *(void **)(d + 0x30)); } }
+    }
+    ntk_in_timers = 0;
+}
+K(KeInitializeTimer)(u8 *t) { memset(t, 0, 64); t[0] = 8; t[2] = 10; return 0; }
+K(KeSetTimer)(u8 *t, i64 due, u8 *dpc)
+{
+    int was = 0; for (int i = 0; i < 128; i++) if (ntk_timers[i].active && ntk_timers[i].timer == t) { ntk_timers[i].active = 0; was = 1; }
+    if (getenv("NT_TIMERLOG")) fprintf(stderr, "[ntk] KeSetTimer %p due=%ld dpc=%p\n", t, (long)due, dpc);
+    *(u32 *)(t + 4) = 0;
+    i64 dl = due < 0 ? ntk_now100() + (-due) : ntk_now100();
+    for (int i = 0; i < 128; i++) if (!ntk_timers[i].active) { ntk_timers[i].timer = t; ntk_timers[i].deadline = dl; ntk_timers[i].dpc = dpc; ntk_timers[i].active = 1; ntk_kick_poller(); return was; }
+    return was;
+}
+K(KeCancelTimer)(u8 *t) { int was = 0; for (int i = 0; i < 128; i++) if (ntk_timers[i].active && ntk_timers[i].timer == t) { ntk_timers[i].active = 0; was = 1; } return was; }
+
+
+/* ---------------- NT threads under a single baton ---------------- */
+#include <pthread.h>
+extern char __executable_start, etext;
+struct nthread { pthread_t th; u8 *teb; u64 fs_base; u8 *ethread; u64 w32thread; u32 tid; void (*fn)(void); char name[24]; char sel; int park;
+                 volatile int kw; int inpoll, efd, nw, wany, nfd; const void *w[64]; int fds[8]; };   /* ntk_sleep state */
+static pthread_mutex_t ntk_baton = PTHREAD_MUTEX_INITIALIZER;
+static struct nthread ntk_main_thread; static struct nthread *ntk_cur;
+static __thread struct nthread *ntk_tls_me;
+static int ntk_nthreads = 1;
+static u8 *ntk_ethread; static u64 ntk_w32_thread;
+static volatile unsigned long ntk_baton_gen;   /* bumped on every hand-over; the spin monitor (threads.inc) watches it */
+static void ntk_baton_release(struct nthread *me) { NTK_PUB(); me->w32thread = ntk_w32_thread; me->ethread = ntk_ethread; me->sel = sud_selector; pthread_mutex_unlock(&ntk_baton); }
+static void ntk_baton_acquire(struct nthread *me)
+{
+    pthread_mutex_lock(&ntk_baton); ntk_baton_gen++; ntk_cur = me; ntk_w32_thread = me->w32thread; ntk_ethread = me->ethread;
+    nt_fs_base = me->fs_base; nt_gs_base = (u64)me->teb; teb = me->teb; sud_selector = me->sel;
+}
+static void ntk_yield(void)
+{
+    ntk_timers_poll();
+    struct nthread *me = ntk_tls_me; if (!me || ntk_nthreads < 2) { usleep(1000); return; }
+    ntk_baton_release(me); usleep(200); ntk_baton_acquire(me);
+}
+
+/* ---- sleeping waits ----
+   A waiter whose objects are not signalled parks in ntk_sleep instead of cycling the baton every 200 us (dozens of idle threads doing that kept the
+   baton mutex in a permanent herd and burnt host CPU). Before sleeping it lists what it waits on: ntk_watch(addr) for a signal word, ntk_watch_fd(fd)
+   for a host fd. Every signal site (all run under the baton) calls ntk_kick(addr), which wakes the sleepers watching that word. One sleeper at a time
+   is the poller: it sleeps in ppoll() over its own eventfd, the queued async pipe reads, the other sleepers' fds and the input device, with the
+   timeout bounded by the next kernel timer, the present tick, AFD polling and audio packet ends, and on waking services them (pio_poll, aud_poll,
+   ntk_timers_poll). Callers re-check on a capped timeout anyway, so a signal nobody kicks (another process setting a shared event or releasing a
+   shared mutant) costs latency, never a hang. */
+#include <linux/futex.h>
+#include <sys/eventfd.h>
+#define NTK_MAXSLP 1024
+static struct nthread *ntk_slps[NTK_MAXSLP]; static int ntk_nslp;
+static struct nthread *ntk_poller;
+static void ntk_watch_reset(void) { struct nthread *me = ntk_tls_me; if (me) me->nw = me->nfd = me->wany = 0; }
+static void ntk_watch(const void *a) { struct nthread *me = ntk_tls_me; if (!me) return; if (me->nw < 64) me->w[me->nw++] = a; else me->wany = 1; }
+static void ntk_watch_fd(int fd) { struct nthread *me = ntk_tls_me; if (!me || fd < 0) return; if (me->nfd < 8) me->fds[me->nfd++] = fd; }
+static int ntk_sleeping(struct nthread *t) { for (int i = 0; i < ntk_nslp; i++) if (ntk_slps[i] == t) return 1; return 0; }
+static void ntk_wake_th(struct nthread *t)
+{
+    if (t->kw) return; t->kw = 1;
+    if (t->inpoll) { u64 one = 1; ssize_t r = write(t->efd, &one, 8); (void)r; }
+    else syscall(SYS_futex, &t->kw, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+static void ntk_kick(const void *a)
+{
+    for (int i = 0; i < ntk_nslp; i++) { struct nthread *t = ntk_slps[i]; if (t->kw) continue;
+        if (t->wany) { ntk_wake_th(t); continue; }
+        for (int j = 0; j < t->nw; j++) if (t->w[j] == a) { ntk_wake_th(t); break; } }
+}
+static void ntk_kick_all(void) { for (int i = 0; i < ntk_nslp; i++) ntk_wake_th(ntk_slps[i]); }
+static void ntk_kick_poller(void) { if (ntk_poller) ntk_wake_th(ntk_poller); }
+/* someone is waiting for the baton (glibc: __lock == 2 once a locker had to sleep) */
+static int ntk_contended(void) { return ntk_baton.__data.__lock > 1; }
+static int pio_pollfds(struct pollfd *pf, int max);   /* threads.inc */
+static int afd_pollfds(struct pollfd *pf, void **own, int max);                       /* afd.inc */
+static void afd_after_poll(struct pollfd *pf, void **own, int n, unsigned prog0);
+static i64 afd_bound(i64 now);
+static int afd_dirty, pio_dirty; static unsigned afd_prog;
+/* the longest the poller may sleep (100 ns units) */
+static i64 ntk_poll_bound(void)
+{
+    i64 now = ntk_now100(), b = 1000000;
+    for (int i = 0; i < 128; i++) if (ntk_timers[i].active && ntk_timers[i].deadline - now < b) b = ntk_timers[i].deadline - now;
+    if (ntk_present_ok && b > 160000) b = 160000;
+    { i64 a = afd_bound(now); if (a < b) b = a; }
+    for (int i = 0; i < AUD_MAXP; i++) if (aud_p[i].active) { i64 d = aud_p[i].sched ? aud_p[i].end - now : 0; if (d < b) b = d; }
+    return b < 0 ? 0 : b;
+}
+static void ntk_sleep(i64 us)
+{
+    struct nthread *me = ntk_tls_me;
+    if (!me || ntk_nthreads < 2) { ntk_timers_poll(); usleep(us < 1000 ? (us > 0 ? us : 1) : 1000); return; }
+    if (ntk_nslp >= NTK_MAXSLP) { ntk_yield(); return; }
+    if (me->efd <= 0) { me->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); if (me->efd <= 0) { me->efd = 0; ntk_yield(); return; } }
+    if (us < 20) us = 20;
+    me->kw = 0; me->inpoll = 0; ntk_slps[ntk_nslp++] = me;
+    /* become the poller if there is none, or take over when I bring fds of my own (the old poller would not see them) */
+    int poller = 0;
+    if (!ntk_poller) poller = 1;
+    else if (me->nfd) { ntk_wake_th(ntk_poller); poller = 1; }
+    enum { NPF = 256 }; struct pollfd pf[NPF]; struct nthread *own[NPF]; void *aown[NPF]; int npf = 0, p0 = 0, p1 = 0, a0 = 0, a1 = 0;
+    if (poller) {
+        ntk_poller = me; me->inpoll = 1;
+        { u64 v; ssize_t r = read(me->efd, &v, 8); (void)r; }
+        pf[npf] = (struct pollfd){ me->efd, POLLIN, 0 }; own[npf++] = NULL;
+        { int k = pio_pollfds(pf + npf, 64); for (int i = 0; i < k; i++) own[npf + i] = NULL; p0 = npf; npf += k; p1 = npf; }
+        { int k = afd_pollfds(pf + npf, aown + npf, 128); for (int i = 0; i < k; i++) own[npf + i] = NULL; a0 = npf; npf += k; a1 = npf; }
+        if (ntk_present_ok && ntk_input_fd >= 0 && (idev_enabled() || me == &ntk_main_thread)) { pf[npf] = (struct pollfd){ ntk_input_fd, POLLIN, 0 }; own[npf++] = NULL; }
+        for (int i = 0; i < ntk_nslp; i++) for (int j = 0; j < ntk_slps[i]->nfd && npf < NPF; j++) { pf[npf] = (struct pollfd){ ntk_slps[i]->fds[j], POLLIN, 0 }; own[npf++] = ntk_slps[i]; }
+        i64 b = ntk_poll_bound() / 10; if (us > b) us = b;
+    }
+    ntk_baton_release(me);
+    struct timespec ts = { us / 1000000, (us % 1000000) * 1000 };
+    if (poller) ppoll(pf, npf, &ts, NULL);
+    else if (!me->kw) syscall(SYS_futex, &me->kw, FUTEX_WAIT_PRIVATE, 0, &ts, NULL, 0);
+    ntk_baton_acquire(me);
+    for (int i = 0; i < ntk_nslp; i++) if (ntk_slps[i] == me) { ntk_slps[i] = ntk_slps[--ntk_nslp]; break; }
+    if (ntk_poller == me) { ntk_poller = NULL; if (ntk_nslp) ntk_wake_th(ntk_slps[0]); }
+    me->inpoll = 0; me->kw = 1;
+    if (poller) {
+        { u64 v; ssize_t r = read(me->efd, &v, 8); (void)r; }
+        for (int i = 1; i < npf; i++) if (pf[i].revents && own[i] && own[i] != me && ntk_sleeping(own[i])) ntk_wake_th(own[i]);
+        for (int i = p0; i < p1; i++) if (pf[i].revents) pio_dirty = 1;
+        for (int i = a0; i < a1; i++) if (pf[i].revents) afd_dirty = 1;
+        unsigned prog0 = afd_prog;
+        pio_poll(); aud_poll(); ntk_timers_poll();
+        if (a1 > a0) afd_after_poll(pf + a0, aown + a0, a1 - a0, prog0);
+    }
+}
+static void ntk_threads_register_main(void)
+{
+    if (ntk_tls_me) return;
+    ntk_main_thread.teb = teb; syscall(SYS_arch_prctl, ARCH_GET_FS, &ntk_main_thread.fs_base); ntk_main_thread.tid = (u32)syscall(SYS_gettid);
+    snprintf(ntk_main_thread.name, sizeof ntk_main_thread.name, "main");
+    ntk_tls_me = &ntk_main_thread; pthread_mutex_lock(&ntk_baton); ntk_cur = &ntk_main_thread;
+}
+
+static void *ntk_thread_tramp(void *a)
+{
+    struct nthread *me = a; ntk_tls_me = me; me->tid = (u32)syscall(SYS_gettid);
+    size_t asz = 8 << 20; void *as = mmap(0, asz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    stack_t ss = { as, SS_AUTODISARM, asz }; sigaltstack(&ss, NULL); alt_lo = (unsigned long)as; alt_hi = alt_lo + asz;
+    me->teb = mmap(0, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    u8 *t = me->teb;
+    pthread_attr_t at; void *sb = NULL; size_t ssz = 0; pthread_getattr_np(pthread_self(), &at); pthread_attr_getstack(&at, &sb, &ssz); pthread_attr_destroy(&at);
+    *(u64 *)(t + 0x30) = (u64)t; *(u64 *)(t + 0x60) = (u64)peb; *(u64 *)(t + 0x40) = NTID(getpid()); *(u64 *)(t + 0x48) = NTID(me->tid);
+    *(u64 *)(t + 0x08) = (u64)sb + ssz; *(u64 *)(t + 0x10) = (u64)sb;
+    *(u16 *)(t + 0x1258) = 0; *(u16 *)(t + 0x125a) = 522; *(u64 *)(t + 0x1260) = (u64)(t + 0x1268);
+    me->ethread = calloc(1, 0x2000); *(u64 *)(t + 0x188) = (u64)me->ethread;
+    syscall(SYS_arch_prctl, ARCH_SET_GS, t); syscall(SYS_arch_prctl, ARCH_GET_FS, &me->fs_base);
+    if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)&__executable_start, (unsigned long)((char *)&etext - (char *)&__executable_start), &sud_selector)) fprintf(stderr, "[ntk] SUD enable failed in thread: %s\n", strerror(errno));
+    ntk_baton_acquire(me);
+    resv_add((u64)me->teb, 0x4000);
+    if (trace) fprintf(stderr, "[ntk] thread '%s' (tid %u) running\n", me->name, me->tid);
+    me->fn();
+    if (trace) fprintf(stderr, "[ntk] thread '%s' returned\n", me->name);
+    ntk_nthreads--; ntk_baton_release(me); return NULL;
+}
+static void ntk_spawn_thread(const char *name, void (*fn)(void))
+{
+    if (getenv("NT_NOTHREADS")) return;
+    struct nthread *me = calloc(1, sizeof *me); me->fn = fn; me->sel = BLOCK; me->park = !strcmp(name, "csrss-rit") && !idev_enabled(); snprintf(me->name, sizeof me->name, "%s", name);
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 16 << 20);
+    ntk_nthreads++;
+    if (pthread_create(&me->th, &at, ntk_thread_tramp, me)) { ntk_nthreads--; fprintf(stderr, "[ntk] pthread_create failed\n"); }
+    pthread_detach(me->th);
+}
+
+/* ---- real locks (resources, push locks, fast mutexes): owner/shared tracking, contended acquirers yield ---- */
+struct klk { u64 addr; struct nthread *owner; int excl; int shared; };
+static struct klk ntk_locks[4096];
+static struct klk *ntk_lk(u64 a)
+{
+    u32 h = (u32)((a >> 3) * 2654435761u) & 4095;
+    for (int i = 0; i < 4096; i++) { struct klk *l = &ntk_locks[(h + i) & 4095]; if (l->addr == a) return l; if (!l->addr) { l->addr = a; return l; } }
+    return &ntk_locks[0];
+}
+static int ntk_nolocks = -1;
+static int ntk_lock_x(u64 a, int wait)
+{
+    if (ntk_nolocks < 0) ntk_nolocks = getenv("NT_NOLOCKS") != NULL; if (ntk_nolocks) return 1;
+    struct klk *l = ntk_lk(a); struct nthread *me = ntk_tls_me;
+    for (;;) {
+        l = ntk_lk(a);
+        if ((!l->owner || l->owner == me) && l->shared == 0) { l->owner = me; l->excl++; return 1; }
+        if (!wait) return 0;
+        ntk_watch_reset(); ntk_watch(l); ntk_sleep(4000);
+    }
+}
+static int ntk_lock_s(u64 a, int wait)
+{
+    if (ntk_nolocks) return 1;
+    struct nthread *me = ntk_tls_me;
+    for (;;) {
+        struct klk *l = ntk_lk(a);
+        if (!l->owner || l->owner == me) { l->shared++; return 1; }
+        if (!wait) return 0;
+        ntk_watch_reset(); ntk_watch(l); ntk_sleep(4000);
+    }
+}
+static void ntk_unlock(u64 a, int mode)
+{
+    if (ntk_nolocks) return;
+    struct klk *l = ntk_lk(a); struct nthread *me = ntk_tls_me;
+    if (mode == 1 || (mode == 0 && l->owner == me && l->excl > 0)) { if (l->excl > 0) { l->excl--; if (!l->excl) { l->owner = NULL; ntk_kick(l); } } }
+    else if (l->shared > 0) { l->shared--; if (!l->shared) ntk_kick(l); }
+}
+K(LockX)(u64 a) { ntk_lock_x(a, 1); return 0; }
+K(LockXTry)(u64 a, u8 wait) { return ntk_lock_x(a, wait); }
+K(LockS)(u64 a) { ntk_lock_s(a, 1); return 0; }
+K(LockSTry)(u64 a, u8 wait) { return ntk_lock_s(a, wait); }
+K(UnlockAny)(u64 a) { ntk_unlock(a, 0); return 0; }
+/* FAST_MUTEX: win32k asserts on FAST_MUTEX.Owner (+8) == KeGetCurrentThread() (ETHREAD pointer at TEB+0x188) */
+static u64 ntk_cur_ethread(void) { u64 v; __asm__ volatile("movq %%gs:0x188, %0" : "=r"(v)); return v; }
+K(FMAcquire)(u64 a) { ntk_lock_x(a, 1); *(u64 *)(a + 8) = ntk_cur_ethread(); return 0; }
+K(FMRelease)(u64 a) { *(u64 *)(a + 8) = 0; ntk_unlock(a, 0); return 0; }
+K(UnlockX)(u64 a) { ntk_unlock(a, 1); return 0; }
+K(UnlockS)(u64 a) { ntk_unlock(a, 2); return 0; }
+K(IsOwnedX)(u64 a) { struct klk *l = ntk_lk(a); return l->owner == ntk_tls_me && l->excl > 0; }
+K(ResInit)(u8 *r) { memset(r, 0, 0x68); return 0; }
+
+
+static u8 *ntk_stubs; static int ntk_nstubs; static char ntk_stub_names[1024][64];
+static u8 *w32k_img; static void ntk_init_dbg(void) { w32k_img_p = &w32k_img; }
+static u64 ntk_w32_process;
+static u8 *ntk_eprocess;
+static void *ntk_callouts;
+static u64 *ntk_ssdt; static u32 ntk_ssdt_limit; static u8 *ntk_sspt;
+static int ntk_unimpl_calls;
+static u64 ntk_objtype_blocks[16][32];
+
+void MS nt_unimpl_c(u32 idx)
+{
+    sud_selector = ALLOW;
+    fprintf(stderr, "[ntk] UNIMPLEMENTED kernel function: %s (thread %s)\n", idx < 1024 ? ntk_stub_names[idx] : "?", ntk_tls_me ? ntk_tls_me->name : "?");
+    if (++ntk_unimpl_calls > 200) { fprintf(stderr, "[ntk] too many unimplemented calls, aborting\n"); _exit(95); }
+    sud_selector = BLOCK;
+}
+extern void nt_unimpl_handler(void);
+__asm__(".text\n.globl nt_unimpl_handler\nnt_unimpl_handler:\n  pushq %rax\n  pushq %rcx\n  pushq %rdx\n  pushq %r8\n  pushq %r9\n  pushq %r10\n  pushq %r11\n"
+        "  movl %eax, %ecx\n  subq $0x20, %rsp\n  call nt_unimpl_c\n  addq $0x20, %rsp\n"
+        "  popq %r11\n  popq %r10\n  popq %r9\n  popq %r8\n  popq %rcx\n  popq %rdx\n  popq %rax\n  xorl %eax, %eax\n  ret\n");
+
+static void *ntk_make_stub(const char *name)
+{
+    if (!ntk_stubs) ntk_stubs = mmap(0, 0x10000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int idx = ntk_nstubs++; snprintf(ntk_stub_names[idx], 64, "%s", name);
+    u8 *p = ntk_stubs + idx * 32;
+    p[0] = 0xB8; *(u32 *)(p + 1) = idx;
+    p[5] = 0x49; p[6] = 0xBB; *(u64 *)(p + 7) = (u64)nt_unimpl_handler;
+    p[15] = 0x41; p[16] = 0xFF; p[17] = 0xE3;
+    return p;
+}
+
+/* ---- shim functions (MS ABI) ---- */
+#define K(n) static u64 MS k_##n
+/* ---- kernel pool: a private arena above MmUserProbeAddress, like NT's system space ---- */
+#define KPOOL_BASE  0x7ff800000000ull
+#define KPOOL_SIZE  (16ull << 30)
+#define KPOOL_PROBE 0x7ff7ffff0000ull
+static u8 *kp_base, *kp_next; static void *kp_freel[64];
+static int kp_in(const void *p) { return (u64)p >= KPOOL_BASE && (u64)p < KPOOL_BASE + KPOOL_SIZE; }
+static void *kp_alloc(u64 sz)
+{
+    if (!kp_base) { kp_base = mmap((void *)KPOOL_BASE, KPOOL_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0); if (kp_base != (u8 *)KPOOL_BASE) { fprintf(stderr, "[ntk] cannot reserve kernel pool arena\n"); _exit(96); } kp_next = kp_base; }
+    int cls = 5; while (((u64)1 << cls) < sz + 16) cls++;
+    u8 *b;
+    if (kp_freel[cls]) { b = kp_freel[cls]; kp_freel[cls] = *(void **)(b + 16); memset(b + 16, 0, sz); }
+    else { b = kp_next; kp_next += (u64)1 << cls; }
+    *(u64 *)b = cls; return b + 16;
+}
+static void kp_free(void *p)
+{
+    if (!p) return; if (!kp_in(p)) { free(p); return; }
+    u8 *b = (u8 *)p - 16; int cls = (int)*(u64 *)b; if (cls >= 17) madvise(b, (u64)1 << cls, MADV_DONTNEED);
+    *(void **)p = kp_freel[cls]; kp_freel[cls] = b;
+}
+K(ExAllocatePool)(u32 t, u64 sz) { return (u64)kp_alloc(sz ? sz : 1); }
+K(ExAllocatePoolWithTag)(u32 t, u64 sz, u32 tag) { return (u64)kp_alloc(sz ? sz : 1); }
+K(ExAllocatePoolWithQuotaTag)(u32 t, u64 sz, u32 tag) { return (u64)kp_alloc(sz ? sz : 1); }
+K(ExFreePool)(void *p) { kp_free(p); return 0; }
+K(ExFreePoolWithTag)(void *p, u32 tag) { kp_free(p); return 0; }
+K(Nop)(void) { return 0; }
+K(One)(void) { return 1; }
+K(KeInitializeEvent)(u8 *ev, u32 type, u8 st) { memset(ev, 0, 24); ev[0] = type == 1 ? 1 : 0; *(u32 *)(ev + 4) = st ? 1 : 0; ev[2] = 6; return 0; }
+K(KeSetEvent)(u8 *ev, i32 inc, u8 wait) { u32 p = *(u32 *)(ev + 4); *(u32 *)(ev + 4) = 1; ntk_kick(ev + 4); return p; }
+K(KeClearEvent)(u8 *ev) { *(u32 *)(ev + 4) = 0; return 0; }
+K(KeReadStateEvent)(u8 *ev) { return *(u32 *)(ev + 4); }
+K(KePulseEvent)(u8 *ev, i32 inc, u8 wait) { return *(u32 *)(ev + 4); }
+static int ntk_sig(u8 *o) { return (o[0] == 0 || o[0] == 1 || o[0] == 8 || o[0] == 9) ? *(u32 *)(o + 4) != 0 : 1; }
+static void ntk_consume(u8 *o) { if (o[0] == 1 || o[0] == 9 || o[0] == 8) *(u32 *)(o + 4) = 0; }
+static u64 ntk_do_wait(u32 count, u8 **objs, int any, i64p to)
+{
+    if (ntk_tls_me && ntk_tls_me->park && count >= 2 && !getenv("NT_RIT")) { if (trace) fprintf(stderr, "[ntk] raw input thread parked (no input devices yet)\n"); ntk_baton_release(ntk_tls_me); for (;;) pause(); }
+    struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (getenv("NT_WAITLOG")) { fprintf(stderr, "[ntk] wait by %s: n=%u any=%d to=%s obj0=%p type=%u state=%u\n", ntk_tls_me ? ntk_tls_me->name : "?", count, any, to ? "timed" : "inf", objs[0], objs[0] ? objs[0][0] : 99, objs[0] ? *(u32 *)(objs[0] + 4) : 99); }
+    i64 bo = 1000;
+    for (;;) {
+        u32 nsig = 0; int first = -1;
+        for (u32 i = 0; i < count; i++) if (objs[i] && ntk_sig(objs[i])) { nsig++; if (first < 0) first = i; }
+        if ((any && nsig) || (!any && nsig == count)) { if (any) ntk_consume(objs[first]); else for (u32 i = 0; i < count; i++) ntk_consume(objs[i]); return any ? (u64)first : 0; }
+        i64 left = 0; if (to) { struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1); i64 el = ((i64)(t1.tv_sec - t0.tv_sec)) * 10000000 + (t1.tv_nsec - t0.tv_nsec) / 100; i64 lim = *to < 0 ? -*to : 0; if (el >= lim) return 0x102; left = (lim - el + 9) / 10; }
+        ntk_watch_reset(); for (u32 i = 0; i < count; i++) if (objs[i]) ntk_watch(objs[i] + 4);
+        i64 us = bo; bo = bo * 2 > 16000 ? 16000 : bo * 2; if (to && left < us) us = left;
+        ntk_sleep(us);
+    }
+}
+K(KeWaitForSingleObject)(u8 *o, u32 r, u32 m, u8 a, i64p to) { return ntk_do_wait(1, &o, 1, to); }
+K(KeWaitForMultipleObjects)(u32 n, u8 **objs, u32 type, u32 r, u32 m, u8 a, i64p to, void *wb) { return ntk_do_wait(n, objs, type == 1, to); }
+K(KeDelayExecutionThread)(u32 m, u8 a, i64p iv) { if (iv && *iv < 0) { u64 us = (u64)(-*iv) / 10; if (us > 2000000) us = 2000000; if (ntk_nthreads > 1) { struct timespec a0, a1; clock_gettime(CLOCK_MONOTONIC, &a0); for (;;) { clock_gettime(CLOCK_MONOTONIC, &a1); u64 el = (u64)((a1.tv_sec - a0.tv_sec) * 1000000 + (a1.tv_nsec - a0.tv_nsec) / 1000); if (el >= us) break; ntk_watch_reset(); ntk_sleep((i64)(us - el)); } } else usleep(us); } else ntk_yield(); return 0; }
+K(KeQueryPerformanceCounter)(i64p freq) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); if (freq) *freq = 10000000; return (u64)ts.tv_sec * 10000000ull + ts.tv_nsec / 100; }
+K(KeQueryTimeIncrement)(void) { return 156250; }
+K(KeBugCheckEx)(u32 code, u64 a, u64 b, u64 c, u64 d) { sud_selector = ALLOW; fprintf(stderr, "[ntk] KeBugCheckEx %#x (%#lx,%#lx,%#lx,%#lx)\n", code, a, b, c, d); _exit(94); }
+K(KeBugCheck)(u32 code) { sud_selector = ALLOW; fprintf(stderr, "[ntk] KeBugCheck %#x\n", code); _exit(94); }
+K(KeAddSystemServiceTable)(u64 *base, u32 *cnt, u32 limit, u8 *num, u32 idx) { ntk_ssdt = base; ntk_ssdt_limit = limit; ntk_sspt = num; fprintf(stderr, "[ntk] KeAddSystemServiceTable base=%p limit=%u index=%u\n", base, limit, idx); return 1; }
+K(PsEstablishWin32Callouts)(void *c) { static u8 copy[0x100]; memcpy(copy, c, 0x88); ntk_callouts = copy; return 0; }
+K(MmPageEntireDriver)(u64 addr) { return (u64)w32k_img; }
+K(PsGetCurrentProcessId)(void) { return NTID(getpid()); }
+K(PsGetCurrentThreadId)(void) { return NTID(syscall(SYS_gettid)); }
+K(PsGetCurrentProcessWin32Process)(void) { return ntk_w32_process; }
+K(PsGetCurrentThreadWin32Thread)(void) { return ntk_w32_thread; }
+K(PsGetProcessWin32Process)(void *p) { return ntk_w32_process; }
+K(PsGetThreadWin32Thread)(void *t) { return ntk_w32_thread; }
+K(PsSetProcessWin32Process)(void *p, u64 w, u64 prev) { ntk_w32_process = w; return 0; }
+K(PsSetThreadWin32Thread)(void *t, u64 w, u64 prev) { ntk_w32_thread = w; if (t) *(u64 *)((u8 *)t + 0x1c8) = w; return 0; }
+K(IoGetCurrentProcess)(void) { return (u64)ntk_eprocess; }
+K(PsGetThreadProcess)(void *t) { return (u64)ntk_eprocess; }
+K(PsGetProcessPeb)(void *p) { return (u64)peb; }
+K(PsGetProcessPeb32)(void *p) { return wow64 ? (u64)peb32 : 0; }
+/* Non-NULL marks a WoW64 process. ntk_wow_pfn_init hides it during NtUserInitializeClientPfnArrays: the WoW64 app is also our only "csrss",
+   so its (32-bit) user32 procs and module must become gpsi->apfnClient* / hModClient or win32k never registers the server classes (desktop, menu). */
+static int ntk_wow_pfn_init;
+K(PsGetProcessWow64Process)(void *p) { return wow64 && !ntk_wow_pfn_init ? (u64)peb32 : 0; }
+K(PsGetProcessId)(void *p) { return NTID(getpid()); }
+K(PsGetThreadId)(void *t) { return NTID(syscall(SYS_gettid)); }
+K(PsGetThreadProcessId)(void *t) { return NTID(getpid()); }
+K(PsGetProcessSessionId)(void *p) { return 1; }
+K(PsGetCurrentProcessSessionId)(void) { return 1; }
+K(ExGetPreviousMode)(void) { return 1; }
+K(RtlAssert)(char *a, char *f, u32 l, char *m) { sud_selector = ALLOW; fprintf(stderr, "[ntk] ASSERT %s at %s:%u\n", a, f, l); sud_selector = BLOCK; return 0; }
+K(ExInitializePagedLookasideList)(u8 *l, void *alloc, void *fr, u32 flags, u64 size, u32 tag, u16 depth) { memset(l, 0, 0x80); *(u32 *)(l + 40) = tag; *(u32 *)(l + 44) = (u32)size; *(void **)(l + 48) = alloc ? alloc : (void *)k_ExAllocatePoolWithTag; *(void **)(l + 56) = fr ? fr : (void *)k_ExFreePoolWithTag; return 0; }
+K(ExpInterlockedPopEntrySList)(u64 *hdr) { u64 *e = (u64 *)hdr[0]; if (!e) return 0; hdr[0] = *e; return (u64)e; }
+K(ExpInterlockedPushEntrySList)(u64 *hdr, u64 *e) { u64 first = hdr[0]; *e = first; hdr[0] = (u64)e; return first; }
+K(ExQueryDepthSList)(u64 *hdr) { int n = 0; for (u64 *e = (u64 *)hdr[0]; e && n < 100000; e = (u64 *)*e) n++; return n; }
+K(MmGetSystemRoutineAddress)(struct ustr *n) { return 0; }
+K(ProbeForRead)(void *a, u64 l, u32 al) { return 0; }
+K(ProbeForWrite)(void *a, u64 l, u32 al) { return 0; }
+K(MmIsAddressValid)(void *a) { int fd = open("/dev/null", O_WRONLY); int ok = write(fd, a, 1) == 1; close(fd); return ok; }
+K(ExQueueWorkItem)(void *w, u32 q) { return 0; }
+K(InbvCheckDisplayOwnership)(void) { return 0; }
+K(InbvQueryBootScreen)(void) { return 0; }
+K(ObfReferenceObject)(void *o) { return 1; }
+K(ObfDereferenceObject)(void *o) { return 1; }
+K(ExSystemTimeToLocalTime)(u64 *s, u64 *l) { *l = *s; return 0; }
+
+
+/* ---- sections (memfd-backed so kernel and user views alias) ---- */
+struct ksec { u32 magic; int fd; u64 size; int filebacked; };
+K(MmCreateSection)(struct ksec **out, u32 acc, void *oa, i64p maxsz, u32 prot, u32 attr, u64 filehandle, u8 *fobj)
+{
+    struct ksec *k = calloc(1, sizeof *k); k->magic = 0x4B534543;
+    int ffd = -1;
+    if (fobj && *(u32 *)fobj == 0x4B46494C) ffd = *(int *)(fobj + 8);
+    else if (filehandle) { struct handle *fh = h_get(filehandle); if (fh && fh->fd >= 0) ffd = fh->fd; }
+    if (ffd >= 0) {
+        struct stat st; fstat(ffd, &st); k->fd = dup(ffd); k->size = maxsz && *maxsz ? (u64)*maxsz : (u64)st.st_size; k->filebacked = 1; *out = k; return 0;
+    }
+    k->size = maxsz ? (u64)*maxsz : 0x1000; k->fd = memfd_create("ntsec", 0);
+    if (k->fd < 0 || ftruncate(k->fd, (k->size + 0xfff) & ~0xfffull)) { free(k); return ST_NO_MEMORY; }
+    *out = k; return 0;
+}
+static u64 ntk_map_sec(struct ksec *k, u64 *pbase, u64 *psize, u64 off)
+{
+    u64 sz = (psize && *psize ? *psize : k->size); sz = (sz + 0xfff) & ~0xfffull;
+    /* WoW64: win32k hands these views (user heap, shared info) to 32-bit user32 via wow64win, which rejects pointers > 4GB */
+    int fl = k->filebacked ? MAP_PRIVATE : MAP_SHARED;
+    void *m = wow64 ? low_mmap(sz, 0x80000000ull, PROT_READ | PROT_WRITE, fl, k->fd, off) : mmap(NULL, sz, PROT_READ | PROT_WRITE, fl, k->fd, off);
+    if (m == MAP_FAILED) return (u64)(u32)ST_NO_MEMORY;
+    resv_add((u64)m, sz); *pbase = (u64)m; if (psize) *psize = sz; return 0;
+}
+K(MmMapViewInSessionSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0); }
+K(MmMapViewInSystemSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0); }
+K(MmMapViewOfSection)(struct ksec *k, void *proc, u64 *base, u64 zb, u64 commit, i64p off, u64 *size, u32 inh, u32 alloc, u32 prot) { u64 r = ntk_map_sec(k, base, size, off ? (u64)*off : 0); if (getenv("NT_MMLOG")) fprintf(stderr, "[ntk] MmMapViewOfSection k=%p size=%#lx -> %#lx\n", k, size ? *size : 0, r); return r; }
+K(MmUnmapViewOfSection)(void *proc, void *base) { return 0; }
+K(MmSecureVirtualMemory)(void *a, u64 s, u32 p) { return (u64)a ? (u64)a : 1; }
+K(MmUnsecureVirtualMemory)(void *h) { return 0; }
+
+/* ---- object manager (single address space, objects are heap blocks) ---- */
+struct kobj { u32 magic; int refs; u64 type; char name[128]; u8 obhdr[0x50]; };  /* obhdr = OBJECT_HEADER_NAME_INFO (0x20) + OBJECT_HEADER (0x30) right before the body */
+static struct kobj *ntk_named[64]; static int ntk_nnamed;
+K(ObCreateObject)(u32 mode, u64 type, struct objattr *oa, u32 own, void *pc, u32 size, u32 pcg, u32 npcg, u64 *out)
+{
+    struct kobj *h = calloc(1, sizeof *h + size + 16); h->magic = 0x4B4F424A; h->refs = 1; h->type = type;
+    if (oa && oa->name && oa->name->len) {
+        u16_to_ascii(oa->name->buf, oa->name->len / 2, h->name, sizeof h->name);
+        /* win32k reads OBJECT_HEADER_TO_NAME_INFO (UOI_NAME on window stations): leaf name, InfoMask |= OBP_NAME_INFO_MASK */
+        u32 n = oa->name->len / 2, b = 0; for (u32 i = 0; i < n; i++) if (oa->name->buf[i] == '\\') b = i + 1;
+        struct ustr *nu = (struct ustr *)(h->obhdr + 8); nu->len = nu->max = (u16)((n - b) * 2); nu->buf = malloc(nu->len + 2);
+        memcpy(nu->buf, oa->name->buf + b, nu->len); nu->buf[n - b] = 0; h->obhdr[0x20 + 0x1a] = 0x02;
+    }
+    *out = (u64)(h + 1); return 0;
+}
+static int ntk_handle_for(struct kobj *h, u64 body)
+{
+    int i = h_alloc(H_OTHER); htab[i].base = (u8 *)body; htab[i].attrs = 0x4B4F; snprintf(htab[i].path, sizeof htab[i].path, "%s", h->name); return i;
+}
+K(ObInsertObject)(u64 body, void *acc, u32 desired, u32 bias, u64 *newobj, u64 *handle)
+{
+    struct kobj *h = (struct kobj *)body - 1; if (h->name[0] && ntk_nnamed < 64) ntk_named[ntk_nnamed++] = h;
+    if (newobj) *newobj = body;
+    if (handle) *handle = I2H(ntk_handle_for(h, body)); return 0;
+}
+K(ObReferenceObjectByHandle)(u64 handle, u32 acc, u64 type, u32 mode, u64 *obj, void *hinfo)
+{
+    struct handle *hh = h_get(handle);
+    if (!hh) return ST_INVALID_HANDLE;
+    if (hh == &htab[MAXH-1]) { *obj = (u64)ntk_eprocess; return 0; }
+    if (hh == &htab[MAXH-2]) { *obj = (u64)ntk_ethread; return 0; }
+    if (hh->type == H_FILE && hh->fd >= 0) { if (!hh->base) { hh->base = calloc(1, 0x100); *(u32 *)hh->base = 0x4B46494C; *(int *)(hh->base + 8) = dup(hh->fd); } *obj = (u64)hh->base; return 0; }
+    if (hh->type == H_EVENT) { if (!hh->base) { hh->base = calloc(1, 64); hh->base[0] = hh->attrs == 1; *(u32 *)(hh->base + 4) = hh->signaled; hh->base[2] = 6; } *obj = (u64)hh->base; return 0; }
+    if (hh->attrs == 0x4B4F && hh->base) { *obj = (u64)hh->base; return 0; }
+    return ST_INVALID_HANDLE;
+}
+K(ObReferenceObjectByPointer)(u64 obj, u32 acc, u64 type, u32 mode) { return 0; }
+K(ObOpenObjectByPointer)(u64 obj, u32 attrs, void *state, u32 acc, u64 type, u32 mode, u64 *handle) { struct kobj *h = (struct kobj *)obj - 1; *handle = I2H(ntk_handle_for(h, obj)); return 0; }
+K(ObOpenObjectByName)(struct objattr *oa, u64 type, u32 mode, void *state, u32 acc, void *pc, u64 *handle)
+{
+    char n[128]; get_objname(oa, n, sizeof n);
+    if (oa && oa->root) {
+        struct handle *rh = h_get(oa->root);
+        if (rh && rh->attrs == 0x4B4F && rh->base) {
+            struct kobj *ro = (struct kobj *)rh->base - 1;
+            void **co = (void **)ntk_callouts;
+            if (co && co[14] && ro->type == (u64)ntk_objtype_blocks[2]) {
+                struct ustr remaining = *oa->name, complete = *oa->name; u64 outobj = 0;
+                struct { u64 parseobj, objtype, access; u8 mode; u32 attrs; struct ustr *complete; struct ustr *remaining; void *ctx; void *qos; u64 *object; } pp;
+                memset(&pp, 0, sizeof pp); pp.parseobj = (u64)rh->base; pp.objtype = type; pp.mode = (u8)mode; pp.attrs = oa->attrs; pp.complete = &complete; pp.remaining = &remaining; pp.ctx = pc; pp.object = &outobj;
+                NTSTATUS MS (*parse)(void *) = co[14]; NTSTATUS st = parse(&pp);
+                if (st == 0 && outobj) { struct kobj *oo = (struct kobj *)outobj - 1; *handle = I2H(ntk_handle_for(oo, outobj)); return 0; }
+                if (trace) fprintf(stderr, "[ntk] ObOpenObjectByName parse of '%s' -> %#x\n", n, (u32)st);
+                return st ? st : ST_NOT_FOUND;
+            }
+        }
+    }
+    for (int i = 0; i < ntk_nnamed; i++) if (!strcasecmp(ntk_named[i]->name, n)) { *handle = I2H(ntk_handle_for(ntk_named[i], (u64)(ntk_named[i] + 1))); return 0; }
+    if (trace) fprintf(stderr, "[ntk] ObOpenObjectByName: '%s' not found\n", n);
+    return ST_NOT_FOUND;
+}
+K(ObCloseHandle)(u64 handle, u32 mode) { struct handle *h = h_get(handle); if (h && h->type != H_NONE) h->type = H_NONE; return 0; }
+K(ObGetObjectType)(u64 body) { return ((struct kobj *)body - 1)->type; }
+K(ObSetHandleAttributes)(void) { return 0; }
+K(ObFindHandleForObject)(void) { return ST_NOT_FOUND; }
+K(PsSetProcessWindowStation)(u8 *proc, u64 h) { if (trace) fprintf(stderr, "[ntk] PsSetProcessWindowStation(%p, %#lx) eproc=%p\n", proc, h, ntk_eprocess); *(u64 *)(proc + 0x2C8) = h; return 0; }     /* EPROCESS.Win32WindowStation (amd64 offset 0x2C8 found by scanning win32k.sys for IoGetCurrentProcess()->field loads; the 0x2B8 asserted in ndk/pstypes.h is the ARM64 layout) */
+K(PsGetProcessWin32WindowStation)(u8 *proc) { return *(u64 *)(proc + 0x2C8); }
+K(PsLookupProcessByProcessId)(u64 pid, u64 *proc) { *proc = (u64)ntk_eprocess; return 0; }
+K(PsLookupThreadByThreadId)(u64 tid, u64 *th) { *th = (u64)ntk_ethread; return 0; }
+static u8 ntk_token[0x400];
+K(PsReferencePrimaryToken)(void) { return (u64)ntk_token; }
+K(PsReferenceImpersonationToken)(void) { return 0; }
+
+K(RtlGetDefaultCodePage)(u16 *ansi, u16 *oem) { *ansi = 1252; *oem = 437; return 0; }
+
+/* ---- video miniport: \Device\Video0 backed by a shared-memory framebuffer ---- */
+static u8 *ntk_load(const char *sysname, int force);
+static u8 *ntk_fb; static int ntk_fb_fd = -1;
+/* Hardware pointer: the framebuf driver hands the cursor shape/position to the miniport, which publishes it in a
+   header after the frame in the same memfd; the presenter composites it.  Layout (u32): [0] 'NTCU' [1] serial
+   [2] enable [3] col (s32) [4] row (s32) [5] w [6] h, ARGB pixels (NTK_CUR_MAX wide) at +64. */
+#define NTK_CUR_MAX 64
+#define NTK_CUR_OFF ((size_t)FB_W * FB_H * 4)
+/* Window list for the seamless viewer, after the cursor block: header u32 [0]'NTWL' [1]seq (odd while writing) [2]count [3]active hwnd,
+   then NTK_WL_MAX entries of struct ntk_wle (top of Z order first). */
+#define NTK_WL_OFF (NTK_CUR_OFF + 64 + NTK_CUR_MAX * NTK_CUR_MAX * 4)
+#define NTK_WL_MAX 32
+struct ntk_wle { u32 hwnd; i32 x, y, w, h; u32 style, exstyle, owner, pad[4]; char title[128]; };
+#define NTK_FB_TOTAL (NTK_WL_OFF + 16 + NTK_WL_MAX * sizeof(struct ntk_wle))
+static void ntk_cur_bump(void) { u32 *h = (u32 *)(ntk_fb + NTK_CUR_OFF); h[0] = 0x5543544e; __atomic_add_fetch(&h[1], 1, __ATOMIC_RELEASE); }
+static u8 ntk_video_dev[0x200], ntk_video_file[0x100];
+struct kirp { u32 magic; u32 ioctl; u8 *in; u32 inlen; u8 *out; u32 outlen; u64 *iosb; u8 *event; };
+static void ntk_spawn_viewer(void);
+static void ntk_fb_init(void)
+{
+    if (ntk_fb) return;
+    ntk_screen_cfg();
+    ntk_fb_fd = memfd_create("ntfb", 0); ftruncate(ntk_fb_fd, NTK_FB_TOTAL);
+    ntk_fb = mmap(NULL, NTK_FB_TOTAL, PROT_READ | PROT_WRITE, MAP_SHARED, ntk_fb_fd, 0); resv_add((u64)ntk_fb, NTK_FB_TOTAL);
+    /* left zero (memfd pages stay unallocated: 33 MB per process at 4K, and most processes - launcher, content - never draw); NT_FBINIT
+       fills 0x90 to show what was never drawn */
+    if (getenv("NT_FBINIT")) memset(ntk_fb, 0x90, (size_t)FB_W * FB_H * 4);
+    ntk_pubgen = (u32 *)(ntk_fb + NTK_CUR_OFF) + 7;
+}
+/* Spawn the viewer lazily, once the driver has published something other than the initial fill (the Firefox launcher process never draws). */
+static int ntk_viewer_up;
+static void ntk_viewer_maybe(void)
+{
+    if (ntk_viewer_up || !ntk_fb || !getenv("NT_PRESENT")) return;
+    u32 *p = (u32 *)ntk_fb; u32 base = getenv("NT_FBINIT") ? 0x90909090 : 0;
+    /* a 32 px grid (8k samples at 3840x2160): the desktop paint or the first window covers it, and only every 32nd row's pages get
+       touched (reading a memfd hole allocates the page) in processes that never draw */
+    for (int y = 16; y < FB_H; y += 32) for (int x = 16; x < FB_W; x += 32) if (p[(size_t)y * FB_W + x] != base) { ntk_viewer_up = 1; ntk_spawn_viewer(); return; }
+}
+/* NT_PRESENT=1: show the framebuffer in a host window by running ./ntview (X11/XWayland) with the memfd inherited. */
+static void ntk_spawn_viewer(void)
+{
+    char self[1024]; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1); if (n <= 0) return; self[n] = 0;
+    char *sl = strrchr(self, '/'); if (sl) *sl = 0;
+    char path[1100], a1[16], a2[16], a3[16]; snprintf(path, sizeof path, "%s/ntview-wl", getenv("NT_VIEWER") ? getenv("NT_VIEWER") : self);
+    if (getenv("NT_X11") || !getenv("WAYLAND_DISPLAY") || access(path, X_OK)) snprintf(path, sizeof path, "%s/ntview", getenv("NT_VIEWER") ? getenv("NT_VIEWER") : self);
+    snprintf(a1, sizeof a1, "%d", ntk_fb_fd); snprintf(a2, sizeof a2, "%d", FB_W); snprintf(a3, sizeof a3, "%d", FB_H);
+    int sp[2]; char a4[16] = "-1"; if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0) { snprintf(a4, sizeof a4, "%d", sp[1]); fcntl(sp[0], F_SETFD, FD_CLOEXEC); fcntl(sp[0], F_SETFL, O_NONBLOCK); ntk_input_fd = sp[0]; }
+    pid_t p = fork();
+    if (p == 0) { for (int s = 1; s < 32; s++) signal(s, SIG_DFL); execl(path, "ntview", a1, a2, a3, a4, (char *)NULL); _exit(127); }
+    if (ntk_input_fd >= 0) close(sp[1]);
+}
+static void ntk_fill_mode(u32 *m)
+{
+    ntk_screen_cfg();
+    memset(m, 0, 0x50);
+    m[0] = 0x50; m[1] = 0; m[2] = FB_W; m[3] = FB_H; m[4] = FB_W * 4; m[5] = 1; m[6] = 32; m[7] = 60; m[8] = 320; m[9] = 240;
+    m[10] = 8; m[11] = 8; m[12] = 8; m[13] = 0xFF0000; m[14] = 0xFF00; m[15] = 0xFF; m[16] = 0x23; m[17] = FB_W; m[18] = FB_H;
+}
+static void ntk_fb_dump_to(const char *fn) { if (!ntk_fb) return; int fd = open(fn, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd < 0) return; write(fd, ntk_fb, (size_t)FB_W * FB_H * 4); close(fd); }
+static void ntk_fb_dump(void)
+{
+    const char *p = getenv("NT_FBDUMP"); if (!p || !ntk_fb) return;
+    if (ntk_present_ok) for (int i = 0; i < 8; i++) ntk_sync_driver(0x40);
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd < 0) return; write(fd, ntk_fb, FB_W * FB_H * 4); close(fd);
+}
+/* NT_LATPROBE=<logfile>: input -> display latency probe (internal injection only, never host input). From NT_LATPROBE_T seconds (default 25)
+   after the first input poll it feeds an absolute pointer move every 500 ms, alternating x=150/750 at y=350, and logs per move (ms after the feed):
+   rit = the raw input thread's pending read completed, cur = the arrow cursor (black outline pixels) is published at the target in the framebuffer,
+   page = the pixel 60 px right/below the target shows lat.html's mousemove colour (clientX<400 red, else blue). Once a second it logs the
+   SynchronizeDriver calls, the time spent in them and the published frames (sampled checksum changes). */
+static FILE *lp_f; static int lp_state = -1; static i64 lp_t0, lp_inj, lp_rit_t, lp_cur_t, lp_page_t, lp_next, lp_sec; static int lp_x, lp_y, lp_n;
+static i64 lp_sync_n, lp_sync_ns, lp_frames, lp_ptr_n; static u64 lp_sum;
+static int lp_enabled(void)
+{
+    if (lp_state < 0) { const char *p = getenv("NT_LATPROBE"); lp_state = p && *p; if (lp_state) { char fn[512]; snprintf(fn, sizeof fn, "%s.%d", p, (int)getpid()); lp_f = fopen(fn, "w"); if (!lp_f) lp_state = 0; else setvbuf(lp_f, NULL, _IOLBF, 0); } }
+    return lp_state;
+}
+static void lp_finish(void)
+{
+    if (!lp_inj) return;
+    fprintf(lp_f, "move %d x=%d rit=%.1f cur=%.1f page=%.1f\n", lp_n, lp_x, lp_rit_t ? (lp_rit_t - lp_inj) / 1e4 : -1, lp_cur_t ? (lp_cur_t - lp_inj) / 1e4 : -1, lp_page_t ? (lp_page_t - lp_inj) / 1e4 : -1);
+    lp_inj = 0;
+}
+static void lp_tick(void)
+{
+    if (!lp_enabled()) return;
+    i64 n = ntk_now100(); if (!lp_t0) { lp_t0 = n; const char *s = getenv("NT_LATPROBE_T"); lp_next = n + (s ? atoi(s) : 25) * 10000000LL; }
+    if (n < lp_next) return;
+    if (lp_inj) lp_finish();
+    lp_next = n + 5000000; lp_n++; lp_x = (lp_n & 1) ? 150 : 750; lp_y = 350;
+    struct ntin e = { 1, lp_x, lp_y, 0 }; idev_feed(&e);
+    lp_inj = n; lp_rit_t = lp_cur_t = lp_page_t = 0;
+}
+static void lp_rit(int kind) { if (lp_state > 0 && lp_inj && kind == IDEV_MOU && !lp_rit_t) lp_rit_t = ntk_now100(); }
+static int lp_cursor_at(u32 *fb, int x, int y)
+{
+    int k = 0; for (int j = y; j < y + 19 && j < FB_H; j++) for (int i = x; i < x + 12 && i < FB_W; i++) if (!(fb[j * FB_W + i] & 0xffffff)) k++;
+    return k >= 6;
+}
+static void lp_after_sync(i64 t1, i64 t2)
+{
+    if (lp_state <= 0 || !ntk_fb) return;
+    u32 *fb = (u32 *)ntk_fb;
+    lp_sync_n++; lp_sync_ns += (t2 - t1) * 100;
+    size_t st = (size_t)FB_W * FB_H / 25000 | 1; if (st < 31) st = 31;   /* ~25k samples whatever the screen size, so the probe costs the same at 4K */
+    u64 s = 0; for (size_t i = 0; i < (size_t)FB_W * FB_H; i += st) s = s * 31 + fb[i];
+    if (s != lp_sum) { lp_sum = s; lp_frames++; }
+    if (lp_inj) {
+        if (!lp_cur_t && !((u32 *)(ntk_fb + NTK_CUR_OFF))[5] && lp_cursor_at(fb, lp_x, lp_y)) lp_cur_t = t2;
+        if (!lp_page_t) { u32 want = lp_x < 400 ? 0xff0000 : 0x0000ff; if ((fb[(lp_y + 60) * FB_W + lp_x + 60] & 0xffffff) == want) lp_page_t = t2; }
+        if (lp_cur_t && lp_page_t && lp_rit_t) lp_finish();
+    }
+    if (!lp_sec) lp_sec = t2;
+    if (t2 - lp_sec >= 10000000) {
+        fprintf(lp_f, "sec syncs=%ld sync_ms=%.1f frames=%ld ptrioctl=%ld px(%d,%d)=%06x\n", (long)lp_sync_n, lp_sync_ns / 1e6, (long)lp_frames, (long)lp_ptr_n, lp_x + 60, lp_y + 60, fb[(lp_y + 60) * FB_W + lp_x + 60] & 0xffffff);
+        static int dumps; if (dumps++ % 10 == 0) { char fn[512]; snprintf(fn, sizeof fn, "%s.%d.fb", getenv("NT_LATPROBE"), (int)getpid()); int fd = open(fn, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd >= 0) { (void)!write(fd, fb, FB_W * FB_H * 4); close(fd); } }
+        lp_sync_n = lp_sync_ns = lp_frames = lp_ptr_n = 0; lp_sec = t2;
+    }
+}
+static NTSTATUS ntk_video_ioctl(struct kirp *q, u64 *info)
+{
+    u32 code = q->ioctl; *info = 0;
+    if (lp_state > 0 && code >= 0x230438 && code <= 0x230450) { lp_ptr_n++; static int seen[8]; if (!seen[(code - 0x230438) / 4]++) fprintf(lp_f, "video pointer ioctl %#x\n", code); }
+    switch (code) {
+    case 0x23001C: { /* INIT_WIN32K_CALLBACKS */ if (q->outlen >= 0x28) { q->out[0x10] = 0; *(u64 *)(q->out + 0x18) = 0; *(u32 *)(q->out + 0x20) = 0; } *info = q->outlen; return 0; }
+    case 0x230404: if (q->outlen < 8) return ST_BUF_TOO_SMALL; ((u32 *)q->out)[0] = 1; ((u32 *)q->out)[1] = 0x50; *info = 8; return 0;
+    case 0x230400: if (q->outlen < 0x50) return ST_BUF_TOO_SMALL; ntk_fill_mode((u32 *)q->out); *info = 0x50; return 0;
+    case 0x230408: if (q->outlen < 0x50) return ST_BUF_TOO_SMALL; ntk_fill_mode((u32 *)q->out); *info = 0x50; return 0;
+    case 0x23040C: ntk_fb_init(); return 0;
+    case 0x230410: return 0;
+    case 0x230458: { ntk_fb_init(); if (q->outlen < 0x20) return ST_BUF_TOO_SMALL; memset(q->out, 0, 0x20); *(u64 *)q->out = (u64)ntk_fb; *(u32 *)(q->out + 8) = FB_W * FB_H * 4; *(u64 *)(q->out + 0x10) = (u64)ntk_fb; *(u32 *)(q->out + 0x18) = FB_W * FB_H * 4; *info = 0x20; return 0; }
+    case 0x23045C: case 0x23041C: return 0;
+    case 0x230450: /* QUERY_POINTER_CAPABILITIES: colour (ARGB) pointer up to 64x64 */
+        if (getenv("NT_SWCURSOR")) return ST_NOTIMPL; /* fall back to GDI's software cursor */
+        if (q->outlen < 20) return ST_BUF_TOO_SMALL; memset(q->out, 0, 20);
+        ((u32 *)q->out)[0] = 0x04 | 0x01; ((u32 *)q->out)[1] = NTK_CUR_MAX; ((u32 *)q->out)[2] = NTK_CUR_MAX; *info = 20; return 0;
+    case 0x230438: case 0x23043C: /* ENABLE / DISABLE_POINTER */
+        ntk_fb_init(); ((u32 *)(ntk_fb + NTK_CUR_OFF))[2] = code == 0x230438; ntk_cur_bump(); return 0;
+    case 0x230448: /* SET_POINTER_POSITION {SHORT col,row} */
+        if (q->inlen < 4) return ST_INVALID_PARAM; ntk_fb_init();
+        { u32 *h = (u32 *)(ntk_fb + NTK_CUR_OFF); h[3] = (u32)(int)((short *)q->in)[0]; h[4] = (u32)(int)((short *)q->in)[1]; ntk_cur_bump();
+          if (lp_state > 0 && lp_inj && !lp_cur_t && abs((int)h[3] - lp_x) < 40 && abs((int)h[4] - lp_y) < 40) lp_cur_t = ntk_now100(); } return 0;
+    case 0x230440: { /* SET_POINTER_ATTR: VIDEO_POINTER_ATTRIBUTES {Flags,Width,Height,WidthInBytes,Enable; SHORT Column,Row; Pixels} */
+        if (q->inlen < 24) return ST_INVALID_PARAM; ntk_fb_init();
+        u32 *a = (u32 *)q->in, w = a[1], hgt = a[2], wib = a[3]; if (w > NTK_CUR_MAX || hgt > NTK_CUR_MAX || wib < w * 4 || 24 + (size_t)wib * hgt > q->inlen) return ST_INVALID_PARAM;
+        u32 *h = (u32 *)(ntk_fb + NTK_CUR_OFF); u32 *px = h + 16;
+        for (u32 y = 0; y < hgt; y++) memcpy(px + y * NTK_CUR_MAX, q->in + 24 + (size_t)y * wib, w * 4);
+        h[5] = w; h[6] = hgt; h[2] = a[4] != 0; h[3] = (u32)(int)((short *)(q->in + 20))[0]; h[4] = (u32)(int)((short *)(q->in + 20))[1]; ntk_cur_bump(); return 0; }
+    case 0x230468: return ST_NOTIMPL;
+    default: if (trace) fprintf(stderr, "[ntk] video ioctl %#x not handled\n", code); return ST_NOTIMPL;
+    }
+}
+#include "dxgkrnl.inc"
+K(IoGetDeviceObjectPointer)(struct ustr *name, u32 acc, u64 *fobj, u64 *dobj)
+{
+    char n[128]; u16_to_ascii(name->buf, name->len / 2, n, sizeof n);
+    if (!strcasecmp(n, "\\Device\\Video0")) { *fobj = (u64)ntk_video_file; *dobj = (u64)ntk_video_dev; return 0; }
+    if (!strcasecmp(n, "\\Device\\DxgKrnl") && !getenv("NT_NODXG")) { *fobj = (u64)ntk_dxg_file; *dobj = (u64)ntk_dxg_dev; return 0; }
+    if (trace) fprintf(stderr, "[ntk] IoGetDeviceObjectPointer(%s) -> not found\n", n);
+    return ST_NOT_FOUND;
+}
+/* A fake IRP with the real x64 layout (IoSetCompletionRoutine / IoGetNextIrpStackLocation are macros that poke it): header 0xD0 bytes, two stack locations of 0x48.
+   Offsets: Type/Size 0, AssociatedIrp.SystemBuffer 0x18, IoStatus 0x30, StackCount 0x42, CurrentLocation 0x43, UserIosb 0x48, UserEvent 0x50, UserBuffer 0x78,
+   Tail.Overlay.CurrentStackLocation 0xB8. IO_STACK_LOCATION: MajorFunction 0, Control 3, DeviceIoControl {OutputBufferLength 8, InputBufferLength 0x10, IoControlCode 0x18},
+   DeviceObject 0x28, CompletionRoutine 0x38, Context 0x40. */
+K(IoBuildDeviceIoControlRequest)(u32 code, void *dev, u8 *in, u32 inlen, u8 *out, u32 outlen, u8 internal, u8 *event, u64 *iosb)
+{
+    u8 *irp = calloc(1, 0x100 + 2 * 0x48); u8 *stk = irp + 0x100;
+    *(u16 *)irp = 6; *(u16 *)(irp + 2) = (u16)(0xd0 + 2 * 0x48); irp[0x42] = 2; irp[0x43] = 2;
+    *(u64 *)(irp + 0x18) = (u64)in; *(u64 *)(irp + 0x48) = (u64)iosb; *(u64 *)(irp + 0x50) = (u64)event; *(u64 *)(irp + 0x78) = (u64)out;
+    *(u64 *)(irp + 0xb8) = (u64)(stk + 2 * 0x48);                      /* CurrentStackLocation: one past the last, "next" = stk + 0x48 */
+    u8 *next = stk + 0x48; next[0] = internal ? 0x0f : 0x0e; *(u32 *)(next + 8) = outlen; *(u32 *)(next + 0x10) = inlen; *(u32 *)(next + 0x18) = code;
+    return (u64)irp;
+}
+K(IofCallDriver)(void *dev, u8 *irp)
+{
+    u8 *cur = *(u8 **)(irp + 0xb8) - 0x48; *(u8 **)(irp + 0xb8) = cur; *(u64 *)(cur + 0x28) = (u64)dev;   /* IoCallDriver: step into the callee's stack location */
+    u32 code = *(u32 *)(cur + 0x18), inlen = *(u32 *)(cur + 0x10), outlen = *(u32 *)(cur + 8); u8 *in = *(u8 **)(irp + 0x18), *out = *(u8 **)(irp + 0x78); u64 info = 0; NTSTATUS st;
+    if (dev == ntk_video_dev) { struct kirp q = { 0x49525021, code, in, inlen, out, outlen, NULL, NULL }; st = ntk_video_ioctl(&q, &info); }
+    else if (dev == ntk_dxg_dev) st = dxg_device_ioctl(code, in, inlen, out, outlen, &info);
+    else st = ST_NOTIMPL;
+    *(u32 *)(irp + 0x30) = (u32)st; *(u64 *)(irp + 0x38) = info;
+    /* IoCompleteRequest: the completion routine registered in this location, then the I/O manager's copy to UserIosb and the event signal */
+    u8 ctl = cur[3]; int run = st >= 0 ? (ctl & 0x40) : (ctl & 0x80); NTSTATUS cs = 0;
+    if (run && *(u64 *)(cur + 0x38)) cs = ((NTSTATUS MS (*)(void *, void *, void *))*(u64 *)(cur + 0x38))(dev, irp, *(void **)(cur + 0x40));
+    if (cs != (NTSTATUS)0xC0000016) { u64 *iosb = *(u64 **)(irp + 0x48); if (iosb) { iosb[0] = (u32)*(u32 *)(irp + 0x30); iosb[1] = *(u64 *)(irp + 0x38); } u8 *ev = *(u8 **)(irp + 0x50); if (ev) { *(u32 *)(ev + 4) = 1; ntk_kick(ev + 4); } }
+    return (u32)st;
+}
+K(IoGetRelatedDeviceObject)(void *f) { return (u64)ntk_video_dev; }
+K(ZeroStatus)(void) { return 0; }
+static NTSTATUS ntk_load_gdi(u8 *info)
+{
+    struct ustr *dn = (struct ustr *)info; char n[256]; u16_to_ascii(dn->buf, dn->len / 2, n, sizeof n);
+    const char *base = basename_of(n);
+    for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, base)) { u8 *m = kmods[i].base; goto have; }
+    if (!ntk_load(base, 0)) return ST_NOT_FOUND;
+have:;
+    u8 *m = NULL; for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, base)) m = kmods[i].base;
+    u8 *opt = m + *(u32 *)(m + 0x3c) + 24; u32 ep = *(u32 *)(opt + 16), erva = *(u32 *)(opt + 112), imgsz = *(u32 *)(opt + 56);
+    *(u64 *)(info + 0x10) = (u64)m; *(u64 *)(info + 0x18) = (u64)m; *(u64 *)(info + 0x20) = (u64)(m + ep); *(u64 *)(info + 0x28) = erva ? (u64)(m + erva) : 0; *(u32 *)(info + 0x30) = imgsz;
+    if (trace) fprintf(stderr, "[ntk] loaded GDI driver %s at %p entry %p\n", base, m, m + ep);
+    return 0;
+}
+
+
+static u8 *ntk_user32_base(void) { for (int i = 0; i < nmods; i++) if (!strcasecmp(mods[i].name, "user32.dll")) return (u8 *)mods[i].base; return NULL; }
+static void ntk_csrss_user_thread(void)
+{
+    void **co = (void **)ntk_callouts; NTSTATUS MS (*tc)(void *, u32) = co ? co[1] : NULL;
+    if (tc) { NTSTATUS st = tc(ntk_ethread, 0); if (trace) fprintf(stderr, "[ntk] csrss thread callout -> %#x (w32thread=%#lx)\n", (u32)st, ntk_w32_thread); }
+    /* WoW64: the process user32 is 32-bit and cannot be called from host (64-bit) code; do what CreateSystemThreads does */
+    if (wow64) { ntk_call("NtUserCallOneParam", 2, 1, 0x22 /* ONEPARAM_ROUTINE_CREATESYSTEMTHREADS */, 0, 0, 0, 0); return; }
+    u8 *u32b = ntk_user32_base(); void *cst = u32b ? find_export(u32b, "CreateSystemThreads") : NULL;
+    if (!cst) { fprintf(stderr, "[ntk] CreateSystemThreads not found\n"); return; }
+    sud_selector = BLOCK;
+    ((u64 MS (*)(u64))cst)(0);
+    sud_selector = ALLOW;
+}
+K(LpcCsrCall)(void *port, u8 *msg)
+{
+    u32 api = *(u32 *)(msg + 0x30);
+    if (trace) fprintf(stderr, "[ntk] kernel->CSRSS call: server=%u api=%u\n", api >> 16, api & 0xffff);
+    if (api == ((3u << 16) | 1032)) { static int nth; nth++; if (getenv("NT_NORIT") && nth == 2) { if (trace) fprintf(stderr, "[ntk] RIT thread suppressed\n"); } else ntk_spawn_thread(nth == 1 ? "csrss-rit" : "csrss-desktop", ntk_csrss_user_thread); }
+    *(i32 *)(msg + 0x34) = 0; return 0;
+}
+K(LpcSendWaitReceivePort)(void *port, u32 flags, u8 *send, u8 *recv, u64 *len, void *to) { return k_LpcCsrCall(port, send); }
+
+
+/* NT's system-call dispatcher flushes the user-mode GDI batch (TEB.GdiBatchCount) before every service of a GUI thread, NtCallbackReturn included:
+   win32k's own kernel->user callbacks (UserExtTextOutW -> gdi32 ExtTextOutW, caption/menu text) queue their drawing in the batch and the kernel
+   deletes the font it selected as soon as the callback returns, so the batch has to run at the NtCallbackReturn. */
+static void ntk_gdi_flush(void)
+{
+    if (ntk_callouts && *(void **)(ntk_callouts + 0x30)) { u64 tb; __asm__ volatile("movq %%gs:0x30, %0" : "=r"(tb)); if (*(u32 *)(tb + 0x1740) > 0) ((u64 MS (*)(void))*(void **)(ntk_callouts + 0x30))(); }
+}
+/* ---- kernel -> user callbacks: direct call; NtCallbackReturn longjmps back ---- */
+#include <setjmp.h>
+static __thread jmp_buf ntk_cbjb[16]; static __thread int ntk_cbdepth;
+static __thread u64 ntk_cb_res, ntk_cb_len; static __thread NTSTATUS ntk_cb_st;
+static NTSTATUS ntk_cb_return(u64 res, u64 len, NTSTATUS st)
+{
+    if (ntk_cbdepth <= 0) return (NTSTATUS)0xC0000001;
+    ntk_gdi_flush();
+    /* Copy the result out of the callee's (about to be abandoned) user stack frame: NT's NtCallbackReturn does the same, and the kernel
+       caller reads the result only after running more code on this stack. */
+    { static __thread u8 *rb[16]; static __thread u64 rbn[16]; int d = ntk_cbdepth - 1;
+      if (res && len) { if (rbn[d] < len) { rb[d] = realloc(rb[d], len + 16); rbn[d] = len + 16; } memcpy(rb[d], (void *)res, len); res = (u64)rb[d]; } }
+    ntk_cb_res = res; ntk_cb_len = len; ntk_cb_st = st;
+    longjmp(ntk_cbjb[ntk_cbdepth - 1], 1);
+}
+K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
+{
+    u64 *tbl = *(u64 **)(peb + 0x58);
+    if (!tbl) { if (trace) fprintf(stderr, "[ntk] KeUserModeCallback(%u): no callback table\n", api); return ST_NOTIMPL; }
+    void *fn = (void *)tbl[api];
+    if (getenv("NT_CBLOG")) { fprintf(stderr, "[ntk] KeUserModeCallback api=%u inlen=%u depth=%d", api, inlen, ntk_cbdepth); if (api == 6) fprintf(stderr, " hModule=%#lx name=%.*ls", *(u64 *)in, 12, (wchar_t *)((u8 *)in + 0x10)); if (api == 0 && inlen >= 0x30) fprintf(stderr, " WNDPROC hwnd=%#lx msg=%#x wp=%#lx lp=%#lx proc=%#lx", *(u64 *)((u8 *)in + 0x10), *(u32 *)((u8 *)in + 0x18), *(u64 *)((u8 *)in + 0x20), *(u64 *)((u8 *)in + 0x28), *(u64 *)in); fprintf(stderr, "\n"); }
+    if (ntk_cbdepth >= 16) return ST_NO_MEMORY;
+    int depth = ntk_cbdepth++;
+    if (setjmp(ntk_cbjb[depth]) == 0) {
+        sud_selector = BLOCK;
+        ((NTSTATUS MS (*)(void *, u32))fn)(in, inlen);
+        sud_selector = BLOCK;
+        ntk_cbdepth = depth; if (out) *out = 0; if (outlen) *outlen = 0; return 0;
+    }
+    sud_selector = BLOCK; ntk_cbdepth = depth;
+    if (getenv("NT_CBLOG")) { fprintf(stderr, "[ntk]   callback %u returned len=%lu status=%#x", api, ntk_cb_len, (u32)ntk_cb_st); if (api == 0 && ntk_cb_len >= 0x40) fprintf(stderr, " result=%#lx", *(u64 *)((u8 *)ntk_cb_res + 0x38)); if (api == 6 && ntk_cb_len >= 8) fprintf(stderr, " result=%#lx", *(u64 *)ntk_cb_res); fprintf(stderr, "\n"); }
+    if (out) *out = ntk_cb_res; if (outlen) *outlen = (u32)ntk_cb_len;
+    return ntk_cb_st;
+}
+
+
+K(IoGetStackLimits)(u64 *lo, u64 *hi) { *lo = *(u64 *)(teb + 0x10); *hi = *(u64 *)(teb + 8); return 0; }
+K(RtlClearBit)(u8 *bm, u32 bit) { u8 *buf = *(u8 **)(bm + 8); buf[bit >> 3] &= ~(1u << (bit & 7)); return 0; }
+K(IoGetDeviceInterfaces)(const u8 *g, void *pdo, u32 flags, u16 **out)
+{   /* virtual class devices: one keyboard and one mouse interface (multi-sz of symbolic links), every other class is empty */
+    static const u8 gk[16] = { 0xc3,0x96,0x4b,0x88,0xef,0x56,0xd1,0x11,0xbc,0x8c,0x00,0xa0,0xc9,0x14,0x05,0xdd }, gm[16] = { 0x4c,0xe4,0x8d,0x37,0xef,0x56,0xd1,0x11,0xbc,0x8c,0x00,0xa0,0xc9,0x14,0x05,0xdd };
+    const char *l = NULL; if (idev_enabled()) { if (!memcmp(g, gk, 16)) l = "\\??\\ROOT#NTLAYER_KBD#0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"; else if (!memcmp(g, gm, 16)) l = "\\??\\ROOT#NTLAYER_MOU#0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"; }
+    size_t n = l ? strlen(l) : 0; u16 *w = (u16 *)kp_alloc((n + 2) * 2); memset(w, 0, (n + 2) * 2); for (size_t i = 0; i < n; i++) w[i] = (u8)l[i]; *out = w; return 0;
+}
+K(IoRegisterPlugPlayNotification)(u32 cat, u32 flags, void *g, void *drv, void *cb, void *ctx, u64 *entry) { static u8 blk[64]; if (idev_enabled()) return 0xC0000002; /* no PnP: win32k falls back to \Device\KeyboardClass0 / PointerClass0 */ *entry = (u64)blk; return 0; }
+
+
+/* kernel-pool flavours of the Rtl string helpers that allocate (ntdll's use the user heap) */
+struct astr { u16 len, max; u32 pad; u8 *buf; };
+K(RtlCreateUnicodeString)(struct ustr *d, u16 *s) { u32 n = 0; while (s[n]) n++; u16 *b = kp_alloc((n + 1) * 2); memcpy(b, s, n * 2); d->len = n * 2; d->max = (n + 1) * 2; d->buf = b; return 1; }
+K(RtlFreeUnicodeString)(struct ustr *u) { if (u->buf) kp_free(u->buf); u->buf = NULL; u->len = u->max = 0; return 0; }
+K(RtlAnsiStringToUnicodeString)(struct ustr *d, struct astr *a, u8 alloc)
+{
+    u32 n = a->len; if (alloc) { d->buf = kp_alloc((n + 1) * 2); d->max = (n + 1) * 2; } else if (d->max < n * 2) return (u64)(u32)ST_BUF_TOO_SMALL;
+    for (u32 i = 0; i < n; i++) d->buf[i] = a->buf[i]; if (d->max >= (n + 1) * 2) d->buf[n] = 0; d->len = n * 2; return 0;
+}
+K(RtlUnicodeStringToAnsiString)(struct astr *d, struct ustr *s, u8 alloc)
+{
+    u32 n = s->len / 2; if (alloc) { d->buf = kp_alloc(n + 1); d->max = n + 1; } else if (d->max < n) return (u64)(u32)ST_BUF_TOO_SMALL;
+    for (u32 i = 0; i < n; i++) d->buf[i] = s->buf[i] < 256 ? (u8)s->buf[i] : '?'; if (d->max > n) d->buf[n] = 0; d->len = n; return 0;
+}
+K(RtlFormatCurrentUserKeyPath)(struct ustr *d) { const char *p = "\\Registry\\User\\.Default"; u32 n = strlen(p); d->buf = kp_alloc((n + 1) * 2); for (u32 i = 0; i < n; i++) d->buf[i] = p[i]; d->len = n * 2; d->max = (n + 1) * 2; return 0; }
+
+static u8 ntk_fake_sd[64];
+K(ObGetObjectSecurity)(u64 obj, u64 *sd, u8 *mem) { *sd = (u64)ntk_fake_sd; *mem = 0; return 0; }
+struct kfn { const char *name; void *fn; };
+#define KF(n) { #n, (void *)k_##n }
+static const struct kfn kfns[] = {
+    KF(ExAllocatePool), KF(ExAllocatePoolWithTag), KF(ExAllocatePoolWithQuotaTag), KF(ExFreePool), KF(ExFreePoolWithTag),
+    KF(KeInitializeEvent), KF(KeSetEvent), KF(KeClearEvent), KF(KeReadStateEvent), KF(KePulseEvent), KF(KeWaitForSingleObject),
+    KF(KeDelayExecutionThread), KF(KeWaitForMultipleObjects), KF(KeQueryPerformanceCounter), KF(KeQueryTimeIncrement), KF(KeBugCheckEx), KF(KeBugCheck),
+    KF(KeAddSystemServiceTable), KF(PsEstablishWin32Callouts), KF(MmPageEntireDriver),
+    KF(PsGetCurrentProcessId), KF(PsGetCurrentThreadId), KF(PsGetCurrentProcessWin32Process), KF(PsGetCurrentThreadWin32Thread),
+    KF(PsGetProcessWin32Process), KF(PsGetThreadWin32Thread), KF(PsSetProcessWin32Process), KF(PsSetThreadWin32Thread),
+    KF(IoGetCurrentProcess), KF(PsGetThreadProcess), KF(PsGetProcessPeb), KF(PsGetProcessId), KF(PsGetThreadId), KF(PsGetThreadProcessId),
+    KF(PsGetProcessSessionId), KF(PsGetCurrentProcessSessionId), KF(ExGetPreviousMode), KF(RtlAssert), KF(ExInitializePagedLookasideList),
+    KF(ExpInterlockedPopEntrySList), KF(ExpInterlockedPushEntrySList), KF(ExQueryDepthSList), KF(MmGetSystemRoutineAddress),
+    KF(KeInitializeTimer), KF(KeSetTimer), KF(KeCancelTimer), KF(ProbeForRead), KF(ProbeForWrite), KF(MmIsAddressValid), KF(ExQueueWorkItem),
+    KF(InbvCheckDisplayOwnership), KF(InbvQueryBootScreen), KF(ObfReferenceObject), KF(ObfDereferenceObject), KF(ExSystemTimeToLocalTime),
+    
+    /* no-op family */
+    { "ExAcquireFastMutex", (void *)k_FMAcquire }, { "ExAcquireFastMutexUnsafe", (void *)k_FMAcquire }, { "ExReleaseFastMutex", (void *)k_FMRelease },
+    { "ExReleaseFastMutexUnsafe", (void *)k_FMRelease }, { "ExEnterCriticalRegionAndAcquireFastMutexUnsafe", (void *)k_FMAcquire },
+    { "ExReleaseFastMutexUnsafeAndLeaveCriticalRegion", (void *)k_FMRelease }, { "KeEnterCriticalRegion", (void *)k_Nop }, { "KeLeaveCriticalRegion", (void *)k_Nop },
+    { "ExInitializeResourceLite", (void *)k_ResInit }, { "ExDeleteResourceLite", (void *)k_Nop }, { "ExReleaseResourceLite", (void *)k_UnlockAny },
+    { "ExReleaseResourceAndLeaveCriticalRegion", (void *)k_UnlockAny }, { "ExInitializeRundownProtection", (void *)k_Nop },
+    { "ExReInitializeRundownProtection", (void *)k_Nop }, { "ExReleaseRundownProtection", (void *)k_Nop }, { "ExWaitForRundownProtectionRelease", (void *)k_Nop },
+    { "ExfAcquirePushLockExclusive", (void *)k_LockX }, { "ExfAcquirePushLockShared", (void *)k_LockS }, { "ExfReleasePushLockExclusive", (void *)k_UnlockX },
+    { "ExfReleasePushLockShared", (void *)k_UnlockS }, { "ExfTryToWakePushLock", (void *)k_Nop },
+    { "KeAttachProcess", (void *)k_Nop }, { "KeDetachProcess", (void *)k_Nop }, { "KeStackAttachProcess", (void *)k_Nop }, { "KeUnstackDetachProcess", (void *)k_Nop },
+    { "KeSetKernelStackSwapEnable", (void *)k_Nop }, { "KeSetPriorityThread", (void *)k_Nop },
+    { "ExAcquireResourceExclusiveLite", (void *)k_LockXTry }, { "ExEnterCriticalRegionAndAcquireResourceExclusive", (void *)k_LockX },
+    { "ExEnterCriticalRegionAndAcquireResourceShared", (void *)k_LockS }, { "ExIsResourceAcquiredExclusiveLite", (void *)k_IsOwnedX },
+    { "ExAcquireRundownProtection", (void *)k_One }, { "KeIsAttachedProcess", (void *)k_Nop },
+    KF(MmCreateSection), KF(MmMapViewInSessionSpace), KF(MmMapViewInSystemSpace), KF(MmMapViewOfSection), KF(MmUnmapViewOfSection),
+    KF(MmSecureVirtualMemory), KF(MmUnsecureVirtualMemory), KF(ObCreateObject), KF(ObInsertObject), KF(ObReferenceObjectByHandle),
+    KF(ObReferenceObjectByPointer), KF(ObOpenObjectByPointer), KF(ObOpenObjectByName), KF(ObCloseHandle), KF(ObGetObjectType),
+    KF(ObSetHandleAttributes), KF(ObFindHandleForObject), KF(PsLookupProcessByProcessId), KF(PsLookupThreadByThreadId),
+    KF(PsReferencePrimaryToken), KF(PsReferenceImpersonationToken),
+    KF(RtlGetDefaultCodePage), KF(RtlCreateUnicodeString), KF(RtlFreeUnicodeString), KF(RtlAnsiStringToUnicodeString), KF(RtlUnicodeStringToAnsiString), KF(RtlFormatCurrentUserKeyPath), KF(IoGetStackLimits), KF(RtlClearBit), KF(IoRegisterPlugPlayNotification), KF(IoGetDeviceInterfaces), KF(KeUserModeCallback), KF(ObGetObjectSecurity), { "LpcRequestPort", (void *)k_LpcCsrCall }, KF(LpcSendWaitReceivePort), { "ObReleaseObjectSecurity", (void *)k_Nop }, KF(IoGetDeviceObjectPointer), KF(IoBuildDeviceIoControlRequest), KF(IofCallDriver), KF(IoGetRelatedDeviceObject),
+    { "MmUnmapViewInSessionSpace", (void *)k_Nop }, { "MmUnmapViewInSystemSpace", (void *)k_Nop }, { "KdSystemDebugControl", (void *)k_Nop },
+    { "PsGetProcessWow64Process", (void *)k_PsGetProcessWow64Process }, { "PsGetCurrentProcessWow64Process", (void *)k_PsGetProcessWow64Process }, KF(PsGetProcessPeb32),
+    { "PsIsSystemProcess", (void *)k_Nop }, { "PsIsSystemThread", (void *)k_Nop }, { "PsIsThreadTerminating", (void *)k_Nop },
+    { "PsGetProcessExitProcessCalled", (void *)k_Nop }, { "InbvDiscardBootScreen", (void *)k_Nop }, { "InbvNotifyDisplayOwnershipLost", (void *)k_Nop },
+    { "PoRegisterPowerSettingCallback", (void *)k_Nop }, { "PoUnregisterPowerSettingCallback", (void *)k_Nop }, { "PoRequestShutdownEvent", (void *)k_Nop },
+    { "PsDereferencePrimaryToken", (void *)k_Nop }, { "ObAssignSecurity", (void *)k_Nop }, { "PsGetProcessJob", (void *)k_Nop },
+    { "PsGetJobUIRestrictionsClass", (void *)k_Nop }, { "PsGetProcessMitigationPolicyFlags", (void *)k_Nop }, { "PsGetThreadFreezeCount", (void *)k_Nop },
+    { "PsGetProcessSessionIdEx", (void *)k_PsGetProcessSessionId }, { "PsGetProcessSequenceNumber", (void *)k_Nop }, { "PsGetProcessCreateTimeQuadPart", (void *)k_Nop },
+    { "PsSetProcessPriorityByClass", (void *)k_Nop }, { "PsSetProcessPriorityClass", (void *)k_Nop }, { "PsGetProcessPriorityClass", (void *)k_Nop },
+    { "PsGetProcessExitStatus", (void *)k_Nop }, { "PsGetProcessImageFileName", (void *)k_Nop }, { "PsGetProcessWin32WindowStation", (void *)k_PsGetProcessWin32WindowStation },
+    { "PsSetProcessWindowStation", (void *)k_PsSetProcessWindowStation }, { "RtlSetActiveConsoleId", (void *)k_Nop },
+    { NULL, NULL }
+};
+static u64 ntk_data[16];
+static u8 *ntk_sharedusd;
+struct kdata { const char *name; u64 *slot; };
+static void *ntk_data_symbol(const char *name)
+{
+    static const char *objtypes[] = { "ExDesktopObjectType", "ExEventObjectType", "ExWindowStationObjectType", "IoFileObjectType", "LpcPortObjectType", "MmSectionObjectType", "PsJobType", "PsProcessType", "PsThreadType", NULL };
+    static u64 objtype_ptrs[16];
+    for (int i = 0; objtypes[i]; i++) if (!strcmp(name, objtypes[i])) { objtype_ptrs[i] = (u64)ntk_objtype_blocks[i]; return &objtype_ptrs[i]; }
+    if (!strcmp(name, "KdDebuggerEnabled")) { static u8 v; return &v; }
+    if (!strcmp(name, "MmHighestUserAddress")) { static u64 v = 0x7ffffffeffffull; return &v; }
+    if (!strcmp(name, "MmSystemRangeStart")) { static u64 v = 0xffff800000000000ull; return &v; }
+    if (!strcmp(name, "MmUserProbeAddress")) { static u64 v = KPOOL_PROBE; return &v; }
+    if (!strcmp(name, "MmWriteableSharedUserData")) { static u64 v; v = 0x7ffe0000; return &v; }
+    if (!strcmp(name, "NlsMbCodePageTag")) { static u8 v; return &v; }
+    if (!strcmp(name, "SeExports")) {
+        static u64 v; static u8 blk[0x400], sids[32][32]; static int init;
+        if (!init) { init = 1; v = (u64)blk;
+            for (int i = 0; i < 22; i++) { u8 *s = sids[i]; s[0] = 1; s[1] = 1; s[7] = 1; *(u32 *)(s + 8) = 0; *(u64 *)(blk + 184 + i * 8) = (u64)s; }
+            #define MKSID(idx, auth, n, a, b) { u8 *s = sids[idx]; s[0] = 1; s[1] = n; s[7] = auth; *(u32 *)(s + 8) = a; *(u32 *)(s + 12) = b; }
+            MKSID(9, 5, 1, 4, 0); MKSID(10, 5, 1, 18, 0); MKSID(11, 5, 2, 32, 544); MKSID(12, 5, 2, 32, 545); MKSID(19, 5, 1, 11, 0); } return &v; }
+    return NULL;
+}
+
+/* ExRaiseStatus / ExRaiseAccessViolation tail-jump into ntdll's RtlRaiseStatus so the exception is raised from the caller's
+   (win32k) frame and its SEH handlers (probes run inside __try) see it. */
+static void *ntk_raise_stub(const char *name)
+{
+    static u8 *pg; static int n; void *rr = find_export(ntdll_img, "RtlRaiseStatus"); if (!rr) return NULL;
+    if (!pg) pg = mmap(0, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    u8 *p = pg + n++ * 32, *q = p;
+    if (!strcmp(name, "ExRaiseAccessViolation")) { *q++ = 0xB9; *(u32 *)q = 0xC0000005; q += 4; }
+    *q++ = 0x49; *q++ = 0xBB; *(u64 *)q = (u64)rr; q += 8; *q++ = 0x41; *q++ = 0xFF; *q++ = 0xE3;
+    return p;
+}
+static void *ntk_resolve(const char *dll, const char *name)
+{
+    if (!strcmp(name, "ExRaiseStatus") || !strcmp(name, "ExRaiseAccessViolation")) { void *s = ntk_raise_stub(name); if (s) return s; }
+    for (const struct kfn *f = kfns; f->name; f++) if (!strcmp(f->name, name)) return f->fn;
+    void *d = ntk_data_symbol(name); if (d) return d;
+    for (int i = 0; i < nkmods; i++) if (strcasecmp(kmods[i].name, dll) == 0) { void *p = find_export(kmods[i].base, name); if (p) return p; }
+    void *p = find_export(ntdll_img, name); if (p) return p;
+    return ntk_make_stub(name);
+}
+
+
+/* ---- NT_BP: tiny function tracer. NT_BP="win32k.sys:1d7d0:name,framebuf.dll:139d0:name" (RVAs); logs rcx/rdx/r8/r9 on entry and rax on return ---- */
+struct ntbp { u64 addr; u8 orig; char name[48]; };
+static int ntk_readable(u64 a, u64 n) { unsigned char v[4]; u64 pg = a & ~0xfffull; if (mincore((void *)pg, 1, v)) return 0; if (((a + n - 1) & ~0xfffull) != pg && mincore((void *)((a + n - 1) & ~0xfffull), 1, v)) return 0; return 1; }
+static struct ntbp bps[64]; static int nbps; static u64 bp_pend; static u64 bp_rets[512]; static int bp_nrs; static u8 *bp_tramp;
+static void ntk_bp_install(const char *modname, u8 *base, u64 size)
+{
+    const char *e = getenv("NT_BP"); if (!e) return;
+    char *dup = strdup(e), *sv = NULL;
+    for (char *t = strtok_r(dup, ",", &sv); t; t = strtok_r(NULL, ",", &sv)) {
+        char mn[64], nm[48] = ""; unsigned long rva; if (sscanf(t, "%63[^:]:%lx:%47s", mn, &rva, nm) < 2 || strcasecmp(mn, modname) || nbps >= 64) continue;
+        if (!bp_tramp) { bp_tramp = mmap(0, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); bp_tramp[0] = 0xCC; }
+        struct ntbp *b = &bps[nbps++]; b->addr = (u64)base + rva; snprintf(b->name, sizeof b->name, "%s", nm[0] ? nm : t);
+        if (mprotect((void *)(b->addr & ~0xfffull), 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC)) { fprintf(stderr, "[bp] mprotect failed errno=%d for %s (module %s base=%p imgsize=%#lx addr=%#lx)\n", errno, b->name, modname, base, size, b->addr); nbps--; { FILE *mf = fopen("/proc/self/maps", "r"); char ml[300]; while (mf && fgets(ml, sizeof ml, mf)) if (strstr(ml, "7ff503")) fputs(ml, stderr); } continue; } b->orig = *(u8 *)b->addr; *(u8 *)b->addr = 0xCC;
+        fprintf(stderr, "[bp] %s at %#lx\n", b->name, b->addr);
+    }
+    free(dup);
+}
+static int ntk_bp_trap(greg_t *r, int si_code)
+{
+    if (bp_pend && si_code == 2 /*TRAP_TRACE*/) { *(u8 *)bp_pend = 0xCC; bp_pend = 0; r[REG_EFL] &= ~0x100; return 1; }
+    u64 pc = r[REG_RIP] - 1;
+    if (bp_tramp && pc == (u64)bp_tramp && bp_nrs > 0) { u64 ra = bp_rets[--bp_nrs]; fprintf(stderr, "[bp]   ret rax=%#llx fb(800,600)=%08x fb(10,10)=%08x\n", (unsigned long long)r[REG_RAX], ntk_fb ? ((u32 *)ntk_fb)[600 * FB_W + 800] : 0, ntk_fb ? ((u32 *)ntk_fb)[10 * FB_W + 10] : 0); r[REG_RIP] = ra; return 1; }
+    for (int i = 0; i < nbps; i++) if (bps[i].addr == pc) {
+        fprintf(stderr, "[bp] %s rcx=%#llx rdx=%#llx r8=%#llx r9=%#llx\n", bps[i].name, (unsigned long long)r[REG_RCX], (unsigned long long)r[REG_RDX], (unsigned long long)r[REG_R8], (unsigned long long)r[REG_R9]);
+        if (getenv("NT_BPDEREF")) { u64 av[4] = { (u64)r[REG_RCX], (u64)r[REG_RDX], (u64)r[REG_R8], (u64)r[REG_R9] };
+            for (int k = 0; k < 4; k++) if (av[k] > 0x10000 && av[k] < 0x7fffffff0000ull && ntk_readable(av[k], 192)) { u64 *q = (u64 *)av[k]; fprintf(stderr, "[bp]   arg%d->", k); for (int w = 0; w < 24; w++) fprintf(stderr, "%s%llx", w ? " " : "", (unsigned long long)q[w]); fprintf(stderr, "\n"); } }
+        *(u8 *)pc = bps[i].orig; r[REG_RIP] = pc; bp_pend = pc; r[REG_EFL] |= 0x100;
+        if (bp_nrs < 512) { bp_rets[bp_nrs++] = *(u64 *)r[REG_RSP]; *(u64 *)r[REG_RSP] = (u64)bp_tramp; }
+        return 1;
+    }
+    return 0;
+}
+
+static u8 *ntk_load(const char *sysname, int force)
+{
+    char path[1100]; snprintf(path, sizeof path, "c:\\windows\\system32\\%s", sysname);
+    char hp[1100]; if (nt_to_host(path, hp, sizeof hp)) snprintf(path, sizeof path, "c:\\windows\\system32\\drivers\\%s", sysname);
+    if (nt_to_host(path, hp, sizeof hp)) { fprintf(stderr, "[ntk] cannot find %s in sysroot\n", sysname); return NULL; }
+    int fd = open(hp, O_RDONLY); struct pe pe;
+    static u64 nextbase = 0x7ff500000000ull;
+    u8 *m = map_image(fd, &pe, nextbase); nextbase += 0x1000000;
+    if (!m) { fprintf(stderr, "[ntk] map failed for %s\n", sysname); return NULL; }
+    struct kmod *km = &kmods[nkmods++]; snprintf(km->name, sizeof km->name, "%s", sysname); km->base = m; km->pe = pe;
+    mod_note((u64)m, pe.size, sysname);
+    { u8 *o2 = m + *(u32 *)(m + 0x3c) + 24; u32 prva = *(u32 *)(o2 + 112 + 3 * 8), psz = *(u32 *)(o2 + 112 + 3 * 8 + 4); void *raf = find_export(ntdll_img, "RtlAddFunctionTable");
+      if (prva && raf) { ((u64 MS (*)(void *, u32, u64))raf)(m + prva, psz / 12, (u64)m); } }
+    { int npatch = 0; for (u64 o = 0; o + 8 <= pe.size; o++) { u32 hi = *(u32 *)(m + o + 4), lo = *(u32 *)(m + o); if (hi == 0xfffff780u && lo < 0x1000) { *(u64 *)(m + o) = 0x7ffe0000ull + lo; npatch++; o += 7; } }
+      if (npatch) fprintf(stderr, "[ntk] patched %d kernel shared-data references in %s\n", npatch, sysname); }
+    /* resolve imports */
+    u8 *opt = m + *(u32 *)(m + 0x3c) + 24; u32 irva = *(u32 *)(opt + 112 + 8);
+    int nres = 0, nstub0 = ntk_nstubs;
+    for (u8 *d = m + irva; *(u32 *)(d + 12); d += 20) {
+        const char *dll = (char *)m + *(u32 *)(d + 12);
+        if (strcasecmp(dll, "ntoskrnl.exe") && strcasecmp(dll, "ntdll.dll") && strcasecmp(dll, "hal.dll")) {
+            int have = 0; for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, dll)) have = 1;
+            if (!have) ntk_load(dll, 0);
+        }
+        u64 *ilt = (u64 *)(m + (*(u32 *)d ? *(u32 *)d : *(u32 *)(d + 16))), *iat = (u64 *)(m + *(u32 *)(d + 16));
+        for (; *ilt; ilt++, iat++) {
+            if (*ilt >> 63) { *iat = (u64)ntk_make_stub("<ordinal>"); continue; }
+            *iat = (u64)ntk_resolve(dll, (char *)m + (*ilt & 0x7fffffff) + 2); nres++;
+        }
+    }
+    fprintf(stderr, "[ntk] loaded %s at %p (%d imports, %d unresolved stubs)\n", sysname, m, nres, ntk_nstubs - nstub0);
+    ntk_bp_install(sysname, m, pe.size);
+    return m;
+}
+
+static void ntk_list_stubs(void) { for (int i = 0; i < ntk_nstubs; i++) fprintf(stderr, "[ntk]   stub: %s\n", ntk_stub_names[i]); }
+
+static u64 ntk_call(const char *name, int nargs, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
+{
+    for (u32 id = 0x1000; id < 0x1000 + ntk_ssdt_limit && id < 8192; id++) if (sysnames[id] && !strcmp(sysnames[id], name))
+        { u64 r = ((kfn16_t)ntk_ssdt[id - 0x1000])(a0, a1, a2, a3, a4, a5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); NTK_PUB(); return r; }
+    fprintf(stderr, "[ntk] service %s not found\n", name); return (u64)(u32)ST_NOT_FOUND;
+}
+static kfn16_t ntk_fn(const char *name)
+{
+    for (u32 id = 0x1000; id < 0x1000 + ntk_ssdt_limit && id < 8192; id++) if (sysnames[id] && !strcmp(sysnames[id], name)) return (kfn16_t)ntk_ssdt[id - 0x1000];
+    fprintf(stderr, "[ntk] service %s not found\n", name); return NULL;
+}
+/* Seamless mode: publish the visible top-level windows (rect, style, owner, title) into the memfd for ntview-wl, which shows each as its
+   own host toplevel cropped from the framebuffer, and apply its window-management requests (ntk_ctlq). Main thread, outermost syscall only. */
+static u64 ntk_hdesk;
+static void ntk_winlist_update(void)
+{
+    static i64 last; i64 n = ntk_now100(); if (n - last < 400000) return; last = n;
+    if (!ntk_fb || !ntk_hdesk) return;
+    /* NT_RESIZE_TEST=WxH[@sec]: internal host-resize test (no host input): after sec (default 20) s, queue a type 21 record (NT client := WxH)
+       for the foreground window, exactly what ntview-wl sends when the host window is resized/maximized. */
+    { static int rs; const char *s = getenv("NT_RESIZE_TEST"); if (s && !rs) { static i64 r0; i64 n = ntk_now100(); if (!r0) r0 = n;
+        int w = 0, h = 0, sec = 20; sscanf(s, "%dx%d@%d", &w, &h, &sec);
+        /* NT_RESIZE_STEPS=N[:ms]: emulate a host drag instead: N type 21 records from the start size to WxH, one every ms (default 120) */
+        static int st, stn = -1, stms = 120, sw0, sh0; static i64 slast;
+        if (stn < 0) { stn = 0; const char *q = getenv("NT_RESIZE_STEPS"); if (q) sscanf(q, "%d:%d", &stn, &stms); }
+        if (n - r0 > sec * 10000000LL && n - slast >= stms * 10000LL) { u32 fg = (u32)ntk_call("NtUserGetForegroundWindow", 0, 0, 0, 0, 0, 0, 0); if (fg) {
+            if (stn <= 1) { rs = 1; struct ntin e = { 21, (i32)fg, w, h }; ntk_ctl_push(&e); }
+            else { if (!st) { u32 wi[16] = { 0 }; i32 *cr = (i32 *)wi + 4; ntk_call("NtUserCallHwndParam", 3, fg, (u64)wi, 123, 0, 0, 0); sw0 = cr[2] - cr[0]; sh0 = cr[3] - cr[1]; }
+                st++; slast = n; struct ntin e = { 21, (i32)fg, sw0 + (w - sw0) * st / stn, sh0 + (h - sh0) * st / stn }; ntk_ctl_push(&e); if (st >= stn) rs = 1; } } } } }
+    static kfn16_t bhl, cwp, gwt; static int dbg = -1, spi;
+    if (!bhl) { bhl = ntk_fn("NtUserBuildHwndList"); cwp = ntk_fn("NtUserCallHwndParam"); gwt = ntk_fn("NtUserInternalGetWindowText"); dbg = getenv("NT_WINLOG") != NULL; if (!bhl || !cwp || !gwt) { ntk_fb = ntk_fb; return; } }
+    if (!bhl || !cwp || !gwt) return;
+    if (!spi && !getenv("NT_VIEW_DESKTOP")) { spi = 1; ntk_call("NtUserSystemParametersInfo", 4, 0x25 /*SPI_SETDRAGFULLWINDOWS*/, 1, 0, 0, 0, 0); }   /* caption drags move the real window, which the viewer turns into a host move */
+    static u64 list[128]; u32 need = 0; memset(list, 0, sizeof list);
+    u32 st = (u32)bhl(ntk_hdesk, 0, 0, 1, 0, 128, (u64)list, (u64)&need, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (st) { if (dbg) fprintf(stderr, "[winlist] BuildHwndList -> %#x\n", st); return; }
+    static struct ntk_wle cur[NTK_WL_MAX], old[NTK_WL_MAX]; static u32 oldcnt; u32 cnt = 0; memset(cur, 0, sizeof cur);
+    for (u32 i = 0; i < need && i < 128 && cnt < NTK_WL_MAX; i++) {
+        u64 h = list[i]; if (h == 0 || h == 1) break;
+        u32 style = (u32)cwp(h, (u64)-16, 118, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        if (!(style & 0x10000000) || (style & 0x20000000)) continue;            /* WS_VISIBLE, not WS_MINIMIZE */
+        i32 rc[4] = { 0 }; if (!cwp(h, (u64)rc, 120, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) continue;
+        if (rc[2] - rc[0] < 2 || rc[3] - rc[1] < 2 || rc[2] <= 0 || rc[3] <= 0 || rc[0] >= FB_W || rc[1] >= FB_H) continue;
+        struct ntk_wle *e = &cur[cnt++]; e->hwnd = (u32)h; e->x = rc[0]; e->y = rc[1]; e->w = rc[2] - rc[0]; e->h = rc[3] - rc[1]; e->style = style;
+        { u32 wi[16] = { 0 }; i32 *cr = (i32 *)wi + 4;                          /* ROS_GETWINDOWINFO: rcWindow, rcClient (screen) */
+          if (cwp(h, (u64)wi, 123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) && cr[2] > cr[0] && cr[3] > cr[1]) { e->pad[0] = cr[0]; e->pad[1] = cr[1]; e->pad[2] = cr[2] - cr[0]; e->pad[3] = cr[3] - cr[1]; }
+          else { e->pad[0] = e->x; e->pad[1] = e->y; e->pad[2] = e->w; e->pad[3] = e->h; } }
+        e->exstyle = (u32)cwp(h, (u64)-20, 118, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); e->owner = (u32)cwp(h, 4 /*GW_OWNER*/, 122, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        static u16 wt[128]; memset(wt, 0, sizeof wt); i64 nl = (i64)gwt(h, (u64)wt, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); if (nl < 0) nl = 0; if (nl > 127) nl = 127;
+        char *o = e->title, *oe = e->title + sizeof e->title - 4;                /* UTF-16 -> UTF-8 */
+        for (i64 k = 0; k < nl && o < oe; k++) { u32 c = wt[k]; if (c >= 0xd800 && c < 0xdc00 && k + 1 < nl && wt[k + 1] >= 0xdc00 && wt[k + 1] < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (wt[k + 1] - 0xdc00); k++; }
+            if (c < 0x80) *o++ = (char)c; else if (c < 0x800) { *o++ = 0xc0 | c >> 6; *o++ = 0x80 | (c & 63); } else if (c < 0x10000) { *o++ = 0xe0 | c >> 12; *o++ = 0x80 | ((c >> 6) & 63); *o++ = 0x80 | (c & 63); }
+            else { *o++ = 0xf0 | c >> 18; *o++ = 0x80 | ((c >> 12) & 63); *o++ = 0x80 | ((c >> 6) & 63); *o++ = 0x80 | (c & 63); } }
+    }
+    u32 act = (u32)ntk_call("NtUserGetForegroundWindow", 0, 0, 0, 0, 0, 0, 0);
+    u32 *hd = (u32 *)(ntk_fb + NTK_WL_OFF);
+    if (cnt == oldcnt && !memcmp(cur, old, sizeof cur) && hd[3] == act && hd[0] == 0x4c57544e) return;
+    if (dbg) { static int wa; if (!wa++) { i32 r[4] = { 0 }; ntk_call("NtUserSystemParametersInfo", 4, 0x30 /*SPI_GETWORKAREA*/, 0, (u64)r, 0, 0, 0); fprintf(stderr, "[winlist] screen %dx%d work area %d,%d-%d,%d\n", FB_W, FB_H, r[0], r[1], r[2], r[3]); }
+        fprintf(stderr, "[winlist] %u windows (of %u), active %#x\n", cnt, need, act); for (u32 i = 0; i < cnt; i++) fprintf(stderr, "[winlist]   %#x %d,%d %dx%d client=%d,%d %dx%d style=%#x ex=%#x owner=%#x '%s'\n", cur[i].hwnd, cur[i].x, cur[i].y, cur[i].w, cur[i].h, (i32)cur[i].pad[0], (i32)cur[i].pad[1], (i32)cur[i].pad[2], (i32)cur[i].pad[3], cur[i].style, cur[i].exstyle, cur[i].owner, cur[i].title); }
+    __atomic_add_fetch(&hd[1], 1, __ATOMIC_ACQ_REL);                                  /* odd: writing */
+    memcpy(hd + 4, cur, sizeof cur); hd[2] = cnt; hd[3] = act; hd[0] = 0x4c57544e;
+    __atomic_add_fetch(&hd[1], 1, __ATOMIC_ACQ_REL);
+    memcpy(old, cur, sizeof cur); oldcnt = cnt;
+}
+static void ntk_ctl_drain(void)
+{
+    while (ntk_ctl_h != ntk_ctl_t) {
+        struct ntin e = ntk_ctlq[ntk_ctl_h]; ntk_ctl_h = (ntk_ctl_h + 1) % 64; u64 h = (u32)e.a, r = 0;
+        static kfn16_t swp, cwp; if (!swp) { swp = ntk_fn("NtUserSetWindowPos"); cwp = ntk_fn("NtUserCallHwndParam"); } if (!swp || !cwp) return;
+        i32 rc[4] = { 0 }; cwp(h, (u64)rc, 120, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        if (e.type == 16) r = swp(h, 0, e.b, e.c, 0, 0, 0x15 /*NOSIZE|NOZORDER|NOACTIVATE*/, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        else if (e.type == 17) { i32 w = e.b < 64 ? 64 : e.b > FB_W ? FB_W : e.b, hh = e.c < 32 ? 32 : e.c > FB_H ? FB_H : e.c, x = rc[0], y = rc[1];
+            if (x + w > FB_W) x = FB_W - w; if (y + hh > FB_H) y = FB_H - hh; if (x < 0) x = 0; if (y < 0) y = 0;
+            r = swp(h, 0, x, y, w, hh, 0x14 /*NOZORDER|NOACTIVATE*/, 0, 0, 0, 0, 0, 0, 0, 0, 0); }
+        else if (e.type == 21) {                                                     /* host resized: make the NT CLIENT area exactly b x c */
+            u32 wi[16] = { 0 }; i32 *wr = (i32 *)wi, *cr = wr + 4; cwp(h, (u64)wi, 123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            if (cr[2] <= cr[0]) memcpy(cr, rc, 16);
+            i32 cw = e.b < 32 ? 32 : e.b > FB_W ? FB_W : e.b, ch = e.c < 16 ? 16 : e.c > FB_H ? FB_H : e.c;
+            i32 ox = cr[0] - rc[0], oy = cr[1] - rc[1], dw = (rc[2] - rc[0]) - (cr[2] - cr[0]), dh = (rc[3] - rc[1]) - (cr[3] - cr[1]);
+            i32 cx = cr[0], cy = cr[1]; if (cx + cw > FB_W) cx = FB_W - cw; if (cy + ch > FB_H) cy = FB_H - ch; if (cx < 0) cx = 0; if (cy < 0) cy = 0;
+            r = swp(h, 0, cx - ox, cy - oy, cw + dw, ch + dh, 0x14 /*NOZORDER|NOACTIVATE*/, 0, 0, 0, 0, 0, 0, 0, 0, 0); }
+        else if (e.type == 18) r = ntk_call("NtUserPostMessage", 4, h, 0x10 /*WM_CLOSE*/, 0, 0, 0, 0);
+        else if (e.type == 19) r = ntk_call("NtUserShowWindow", 2, h, e.b ? 3 : 9, 0, 0, 0, 0);
+        else if (e.type == 20) r = ntk_call("NtUserSetActiveWindow", 1, h, 0, 0, 0, 0, 0);
+        if (getenv("NT_WINLOG")) fprintf(stderr, "[winlist] ctl type=%u hwnd=%#lx b=%d c=%d -> %#lx\n", e.type, h, e.b, e.c, r);
+    }
+}
+static u64 ntk_mkname(struct objattr *oa, struct ustr *us, u16 *buf, const char *s, u64 root)
+{
+    int n = strlen(s); for (int i = 0; i < n; i++) buf[i] = s[i]; buf[n] = 0;
+    us->len = n * 2; us->max = n * 2 + 2; us->buf = buf; memset(oa, 0, sizeof *oa); oa->len = 0x30; oa->root = root; oa->name = us; oa->attrs = 0x40; return 0;
+}
+static u64 ntk_hwinsta;
+static void ntk_session_setup(void)
+{
+    struct objattr oa; struct ustr us; static u16 b1[64], b2[64];
+    { u64 off; u8 *u32b = NULL; for (int i = 0; i < nmods; i++) if (!strcasecmp(mods[i].name, "user32.dll")) u32b = (u8 *)mods[i].base;
+      void *rl = u32b && !wow64 ? find_export(u32b, "RegisterLogonProcess") : NULL;
+      if (wow64) { u64 rr = ntk_call("NtUserCallTwoParam", 3, NTID(getpid()), 1, 0x69 /* TWOPARAM_ROUTINE_REGISTERLOGONPROCESS */, 0, 0, 0); fprintf(stderr, "[ntk] RegisterLogonProcess (wow64, direct) -> %lu\n", rr); } else
+      if (rl) { u64 rr = ((u64 MS (*)(u64, u64))rl)(NTID(getpid()), 1); fprintf(stderr, "[ntk] RegisterLogonProcess -> %lu\n", rr); } else fprintf(stderr, "[ntk] RegisterLogonProcess not found\n"); }
+    { struct kobj *po = calloc(1, sizeof *po + 64); po->magic = 0x4B4F424A; po->refs = 1; po->type = (u64)ntk_objtype_blocks[4]; snprintf(po->name, sizeof po->name, "CsrApiPort");
+      u64 ph = I2H(ntk_handle_for(po, (u64)(po + 1))); u64 r2 = ntk_call("NtUserSetInformationThread", 4, (u64)-2, 10, (u64)&ph, 8, 0, 0); fprintf(stderr, "[ntk] set CSR api port -> %#lx\n", r2); }
+    ntk_mkname(&oa, &us, b1, "WinSta0", 0);
+    ntk_hwinsta = ntk_call("NtUserCreateWindowStation", 6, (u64)&oa, 0xF037F, 0, 0, 0, 0);
+    fprintf(stderr, "[ntk] NtUserCreateWindowStation -> %#lx\n", ntk_hwinsta);
+    if (!ntk_hwinsta || (ntk_hwinsta & 0xC0000000) == 0xC0000000) return;
+    u64 ok = ntk_call("NtUserSetProcessWindowStation", 1, ntk_hwinsta, 0, 0, 0, 0, 0);
+    fprintf(stderr, "[ntk] NtUserSetProcessWindowStation -> %#lx\n", ok);
+    ntk_mkname(&oa, &us, b2, "Default", ntk_hwinsta);
+    ntk_hdesk = ntk_call("NtUserCreateDesktop", 5, (u64)&oa, 0, 0, 0, 0xF01FF, 0);
+    fprintf(stderr, "[ntk] NtUserCreateDesktop -> %#lx\n", ntk_hdesk);
+    if (!ntk_hdesk) return;
+    ok = ntk_call("NtUserSetThreadDesktop", 1, ntk_hdesk, 0, 0, 0, 0, 0); fprintf(stderr, "[ntk] NtUserSetThreadDesktop -> %#lx\n", ok);
+    ok = ntk_call("NtUserSwitchDesktop", 1, ntk_hdesk, 0, 0, 0, 0, 0); fprintf(stderr, "[ntk] NtUserSwitchDesktop -> %#lx\n", ok); ntk_present_ok = 1;
+    { /* winlogon would load the user's keyboard layout; do it for US-English so keyboard input has a layout */
+      static u16 klid[] = { '0','0','0','0','0','4','0','9', 0 }; static struct ustr us = { 16, 18, 0, klid };
+      for (u32 id = 0x1000; id < 0x1000 + ntk_ssdt_limit && id < 8192; id++) if (sysnames[id] && !strcmp(sysnames[id], "NtUserLoadKeyboardLayoutEx")) {
+          u64 r = ((kfn16_t)ntk_ssdt[id - 0x1000])(0, 0, 0, 0, (u64)&us, 0x04090409, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+          fprintf(stderr, "[ntk] NtUserLoadKeyboardLayoutEx(00000409) -> %#lx\n", r); break; } }
+}
+static int ntk_booted;
+static void ntk_boot(void)
+{
+    ntk_booted = 1;
+    ntk_eprocess = calloc(1, 0x2000); ntk_ethread = calloc(1, 0x2000); *(u64 *)(teb + 0x188) = (u64)ntk_ethread; ntk_threads_register_main();
+    ntk_init_dbg(); w32k_img = ntk_load("win32k.sys", 1);
+    if (!w32k_img) return;
+    if (getenv("NT_LISTSTUBS")) ntk_list_stubs();
+    u8 *opt = w32k_img + *(u32 *)(w32k_img + 0x3c) + 24; u32 ep = *(u32 *)(opt + 16);
+    struct ustr regpath; static u16 rp[64]; const char *rps = "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Win32k"; int n = strlen(rps); for (int i = 0; i < n; i++) rp[i] = rps[i];
+    regpath.len = n * 2; regpath.max = n * 2 + 2; regpath.buf = rp;
+    static u8 drvobj[0x200]; *(u16 *)drvobj = 4; *(u16 *)(drvobj + 2) = 0x150;
+    NTSTATUS MS (*entry)(void *, void *) = (void *)(w32k_img + ep);
+    fprintf(stderr, "[ntk] calling win32k DriverEntry at %p\n", (void *)entry);
+    NTSTATUS st = entry(drvobj, &regpath);
+    fprintf(stderr, "[ntk] win32k DriverEntry returned %#x\n", (u32)st);
+    if (st) { ntk_booted = -1; return; }
+    if (ntk_callouts) {
+        void **co = (void **)ntk_callouts;
+        NTSTATUS MS (*pc)(void *, u8) = co[0]; NTSTATUS MS (*tc)(void *, u32) = co[1];
+        if (pc) { st = pc(ntk_eprocess, 1); fprintf(stderr, "[ntk] process callout -> %#x (w32process=%#lx)\n", (u32)st, ntk_w32_process); }
+        if (tc) { st = tc(ntk_ethread, 0); fprintf(stderr, "[ntk] thread callout -> %#x (w32thread=%#lx)\n", (u32)st, ntk_w32_thread); }
+    }
+
+}
+static int ntk_session_done;
+static void ntk_session_start(void)
+{
+    ntk_session_done = 1;
+    if (getenv("NT_W32K_SESSION")) {
+        for (u32 id = 0x1000; id < 0x1000 + ntk_ssdt_limit && id < 8192; id++) if (sysnames[id] && !strcmp(sysnames[id], "NtUserInitialize")) {
+            typedef u64 MS (*f3)(u64, u64, u64);
+            fprintf(stderr, "[ntk] calling NtUserInitialize (id %#x)\n", id);
+            int e1 = h_alloc(H_EVENT), e2 = h_alloc(H_EVENT); u64 r = ((f3)ntk_ssdt[id - 0x1000])(0x50000, I2H(e1), I2H(e2));
+            fprintf(stderr, "[ntk] NtUserInitialize -> %#x\n", (u32)r); if (r == 0) ntk_session_setup(); break;
+        }
+    }
+}
+typedef u64 MS (*kfn16)(u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64);
+static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
+{
+    if (!ntk_booted) ntk_boot();
+    if (ntk_booted < 0 || !ntk_ssdt) return (NTSTATUS)0xC000001C;
+    /* an NT user thread other than the first one makes its first win32k call: give it a win32k THREADINFO like PsW32ThreadCallout would at thread creation */
+    if (ntk_callouts && ntk_tls_me && !ntk_w32_thread && !ntk_is_main_thread() && !strcmp(ntk_tls_me->name, "user")) {
+        void **co = (void **)ntk_callouts; NTSTATUS MS (*tc)(void *, u32) = co[1]; if (tc) { NTSTATUS st = tc(ntk_ethread, 0); if (trace) fprintf(stderr, "[ntk] thread callout for user thread -> %#x (w32thread=%#lx)\n", (u32)st, ntk_w32_thread); }
+        if (ntk_hdesk) { u64 ok = ntk_call("NtUserSetThreadDesktop", 1, ntk_hdesk, 0, 0, 0, 0, 0); if (trace) fprintf(stderr, "[ntk] user thread attached to the desktop -> %#lx\n", ok); } }
+    u32 idx = id - 0x1000; if (idx >= ntk_ssdt_limit) return (NTSTATUS)0xC000001C;
+    kfn16 f = (kfn16)ntk_ssdt[idx];
+    { static i64 lastpoll; i64 n = ntk_now100(); if (n - lastpoll > 10000 && !ntk_in_timers) { lastpoll = n; ntk_timers_poll(); if (idev_enabled() && ntk_nthreads > 1 && ntk_tls_me && ntk_contended()) ntk_yield(); } }   /* app threads that never block in a kernel wait (PeekMessage loops) still need timers/input/present ticks */
+    /* Like NT's system-call dispatcher: a pending user-mode GDI batch (TEB.GdiBatchCount, filled by gdi32 for PatBlt/FillRect/
+       ExtTextOut and friends) is flushed through win32k's BatchFlushRoutine before the next GUI service runs. */
+    static int main_depth; int ism = ntk_is_main_thread();
+    /* Host window-control events (resize/move/show/activate/close) run SetWindowPos & co., which SEND WM_SIZE/WM_WINDOWPOSCHANGED/WM_ACTIVATE
+       straight into the app's WindowProc. Real Windows only delivers sent messages inside message-retrieval calls, and apps rely on it:
+       Gecko calls PostMessage (nsAppShell::ScheduleNativeEventCallback) while holding its TaskController/event-queue mutex, so applying a
+       host resize there re-entered Gecko on the same non-recursive lock and deadlocked the main thread for good (shrinking the window froze it,
+       and WM_CLOSE could no longer be delivered). So drain only at the syscalls where Windows would dispatch sent messages. */
+    static u8 *msgcall; if (!msgcall && ism && ntk_session_done) { msgcall = calloc(8192, 1); static const char *const mc[] = { "NtUserPeekMessage", "NtUserGetMessage", "NtUserRealInternalGetMessage",
+            "NtUserMsgWaitForMultipleObjectsEx", "NtUserWaitMessage", "NtUserRealWaitMessageEx", "NtUserWaitForMsgAndEvent" };
+        for (u32 i = 0x1000; i < 0x1000 + ntk_ssdt_limit && i < 8192; i++) if (sysnames[i]) for (unsigned j = 0; j < sizeof mc / sizeof *mc; j++) if (!strcmp(sysnames[i], mc[j])) msgcall[i] = 1; }
+    if (ism && !main_depth && ntk_present_ok && ntk_session_done) { main_depth++; if (msgcall && id < 8192 && msgcall[id]) ntk_ctl_drain(); if (ntk_viewer_up || getenv("NT_WINLOG")) ntk_winlist_update(); main_depth--; }
+    ntk_gdi_flush();
+    if (ism) main_depth++;
+    if (wow64 && sysnames[id] && !strcmp(sysnames[id], "NtUserInitializeClientPfnArrays")) ntk_wow_pfn_init = 1;
+    *ret = f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    if (ism) main_depth--;
+    ntk_wow_pfn_init = 0;
+    NTK_PUB();
+    if (!ntk_session_done && getenv("NT_W32K_SESSION") && sysnames[id] && !strcmp(sysnames[id], "NtUserInitializeClientPfnArrays")) ntk_session_start();
+    return 0;
+}
+
+static int ntk_is_main_thread(void) { return ntk_tls_me && !strcmp(ntk_tls_me->name, "main"); }

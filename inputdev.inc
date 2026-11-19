@@ -1,0 +1,108 @@
+/* inputdev.inc - virtual input class devices for win32k's raw input thread.
+   win32k opens \Device\KeyboardClass0 and \Device\PointerClass0, issues IOCTL_*_QUERY_ATTRIBUTES etc. and keeps one asynchronous
+   ZwReadFile pending per device, waiting on FILE_OBJECT.Event (offset 0x98). The host side (ntview / NT_INJECT_TEST) delivers 16-byte
+   events {type,a,b,c}; they are queued here as KEYBOARD_INPUT_DATA (12 bytes) / MOUSE_INPUT_DATA (24 bytes) and completed into the pending read.
+   type 1 absolute move (a=x,b=y fb pixels) 2 button/wheel (a=MOUSEEVENTF_*, c=data) 3 key (a=scancode,b=KEYEVENTF_ UP=2/EXT=1)
+   4 relative move (a=dx,b=dy; what games/RawInput want)                                                                              */
+struct ntin { u32 type; i32 a, b, c; };
+#define IDEV_KBD 1
+#define IDEV_MOU 2
+#define IDEV_Q 512
+static int idev_on = -1;                       /* raw input thread mode (default on; NT_LEGACY_INPUT=1 -> old SendInput injection) */
+static int idev_w = 1024, idev_h = 768;          /* set from the NT screen size by ntk_screen_cfg (ntk.inc) */
+static u8 idev_kq[IDEV_Q][12], idev_mq[IDEV_Q][24]; static int idev_kh, idev_kt, idev_mh, idev_mt;
+struct idev_pend { int active; u8 *buf; u32 len; u64 *iosb; u8 *evt; };
+static struct idev_pend idev_pend[3];
+/* Seamless (per-window) viewer control records, type >= 16: queued here and executed on the app's main thread from ntk_syscall
+   (they call NtUserSetWindowPos & co., which need the window's own thread). 16 move(a=hwnd,b=x,c=y) 17 resize(a=hwnd,b=w,c=h)
+   18 close(a=hwnd) 19 maximize(a=hwnd,b=1 max / 0 restore) 20 activate(a=hwnd) */
+static struct ntin ntk_ctlq[64]; static int ntk_ctl_h, ntk_ctl_t;
+static void ntk_ctl_push(struct ntin *e) { int n = (ntk_ctl_t + 1) % 64; if (n == ntk_ctl_h) return; ntk_ctlq[ntk_ctl_t] = *e; ntk_ctl_t = n; }
+static int idev_enabled(void) { if (idev_on < 0) idev_on = getenv("NT_LEGACY_INPUT") == NULL; return idev_on; }
+static int idev_kind_of(struct handle *h) { if (!h || h->type != H_FILE) return 0; if (!strcasecmp(h->path, "\\Device\\KeyboardClass0")) return IDEV_KBD; if (!strcasecmp(h->path, "\\Device\\PointerClass0")) return IDEV_MOU; return 0; }
+static int idev_open(const char *n, u64 *ph, u64 iosb)
+{
+    int k = !strcasecmp(n, "\\Device\\KeyboardClass0") ? IDEV_KBD : !strcasecmp(n, "\\Device\\PointerClass0") ? IDEV_MOU : 0;
+    if (!k || !idev_enabled()) return 0;
+    int i = h_alloc(H_FILE); htab[i].fd = open("/dev/null", O_RDWR); snprintf(htab[i].path, sizeof htab[i].path, "%s", n);
+    u8 *fo = calloc(1, 0x100); *(u32 *)fo = 0x4B46494C; *(int *)(fo + 8) = dup(htab[i].fd);
+    fo[0x98] = 0; fo[0x9a] = 6;                 /* FILE_OBJECT.Event: notification event, unsignalled */
+    htab[i].base = fo; *ph = I2H(i); if (iosb) { ((u64 *)iosb)[0] = 0; ((u64 *)iosb)[1] = 1; }
+    if (trace) fprintf(stderr, "[idev] opened %s\n", n);
+    return 1;
+}
+static void lp_tick(void); static void lp_rit(int kind);
+static void idev_complete(int kind, struct idev_pend *p)
+{
+    lp_rit(kind);
+    u32 n = 0;
+    if (kind == IDEV_KBD) { while (idev_kh != idev_kt && n + 12 <= p->len) { memcpy(p->buf + n, idev_kq[idev_kh], 12); idev_kh = (idev_kh + 1) % IDEV_Q; n += 12; } }
+    else { while (idev_mh != idev_mt && n + 24 <= p->len) { memcpy(p->buf + n, idev_mq[idev_mh], 24); idev_mh = (idev_mh + 1) % IDEV_Q; n += 24; } }
+    if (getenv("NT_INPUTLOG")) fprintf(stderr, "[idev] completed %s read: %u bytes\n", kind == IDEV_KBD ? "keyboard" : "pointer", n);
+    if (p->iosb) { p->iosb[0] = 0; p->iosb[1] = n; }
+    *(u32 *)(p->evt + 4) = 1; ntk_kick(p->evt + 4); p->active = 0;
+}
+static int idev_have(int kind) { return kind == IDEV_KBD ? idev_kh != idev_kt : idev_mh != idev_mt; }
+static void idev_push(int kind, const u8 *rec) { if (kind == IDEV_KBD) { memcpy(idev_kq[idev_kt], rec, 12); idev_kt = (idev_kt + 1) % IDEV_Q; } else { memcpy(idev_mq[idev_mt], rec, 24); idev_mt = (idev_mt + 1) % IDEV_Q; } }
+/* translate one host event into class-driver records */
+static void idev_feed(struct ntin *e)
+{
+    u8 r[24]; memset(r, 0, sizeof r);
+    if (e->type >= 16) { ntk_ctl_push(e); return; }
+    if (e->type == 3) { *(u16 *)(r + 2) = (u16)e->a; *(u16 *)(r + 4) = (e->b & 2 ? 1 : 0) | (e->b & 1 ? 2 : 0); idev_push(IDEV_KBD, r); return; }
+    if (e->type == 1) { *(u16 *)(r + 2) = 1 /*MOUSE_MOVE_ABSOLUTE*/; *(i32 *)(r + 12) = e->a * 65535 / (idev_w - 1); *(i32 *)(r + 16) = e->b * 65535 / (idev_h - 1); idev_push(IDEV_MOU, r); return; }
+    if (e->type == 4) { *(i32 *)(r + 12) = e->a; *(i32 *)(r + 16) = e->b; idev_push(IDEV_MOU, r); return; }
+    if (e->type == 2) {
+        static const struct { u32 ev, bf; } mp[] = { {0x2, 0x1}, {0x4, 0x2}, {0x8, 0x4}, {0x10, 0x8}, {0x20, 0x10}, {0x40, 0x20}, {0x800, 0x400}, {0x1000, 0x800} };
+        u16 bf = 0, bd = 0; u32 a = (u32)e->a;
+        for (unsigned i = 0; i < sizeof mp / sizeof *mp; i++) if (a & mp[i].ev) bf |= mp[i].bf;
+        if (a & 0x80) { bf |= e->c == 2 ? 0x100 : 0x40; } if (a & 0x100) { bf |= e->c == 2 ? 0x200 : 0x80; }
+        if (a & (0x800 | 0x1000)) bd = (u16)e->c;
+        *(u16 *)(r + 4) = bf; *(u16 *)(r + 6) = bd; idev_push(IDEV_MOU, r);
+    }
+}
+static void idev_poll(int input_fd)
+{
+    if (!idev_enabled()) return;
+    lp_tick();
+    static i64 t0; static int stage;
+    if (getenv("NT_INJECT_TEST")) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); i64 n = (i64)ts.tv_sec * 10000000 + ts.tv_nsec / 100; if (!t0) t0 = n; i64 dt = n - t0;
+        struct ntin seq[] = { {1, 300, 250, 0}, {2, 0x2, 0, 0}, {2, 0x4, 0, 0}, {3, 0x1e, 0, 0}, {3, 0x1e, 0x2, 0}, {1, 700, 500, 0}, {4, 5, -3, 0} };
+        static const i64 at[] = { 30000000, 31000000, 32000000, 33000000, 34000000, 35000000, 36000000 };
+        while (stage < 7 && dt > at[stage]) idev_feed(&seq[stage++]); }
+    /* NT_INJECT_KEYS="23,12,..." taps these scancodes (hex; 0xNN with high bit-free, "+38" holds, "-38" releases) from 6 s on, one every 80 ms */
+    { static const char *kl; static int ki; static i64 kt; if (!kl) { kl = getenv("NT_INJECT_KEYS"); if (!kl) kl = ""; }
+      if (*kl && ki >= 0) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); i64 n = ((i64)ts.tv_sec * 10000000 + ts.tv_nsec / 100); if (!t0) t0 = n;
+        if (n - t0 > 60000000 && n - kt > 800000) { kt = n; const char *p = kl + ki; char mode = 0; if (*p == 'M' || *p == 'L' || *p == 'R') {   /* M<x>:<y> absolute mouse move, L left click, R right click (tokens separated by commas) */
+            if (*p == 'M') { int x = (int)strtol(p + 1, (char **)&p, 10); int y = 0; if (*p == ':') y = (int)strtol(p + 1, (char **)&p, 10); struct ntin e = { 1, x, y, 0 }; idev_feed(&e); }
+            else { int left = *p == 'L'; p++; struct ntin d = { 2, left ? 0x2 : 0x8, 0, 0 }, u = { 2, left ? 0x4 : 0x10, 0, 0 }; idev_feed(&d); idev_feed(&u); }
+            if (*p == ',') p++; ki = (int)(p - kl); kt = n - 400000; }
+        else if (*p == 'w') { kt = n + 20000000; ki = (int)(p + 1 - kl); if (kl[ki] == ',') ki++; return_after_wait: ; } else {
+            if (*p == '+' || *p == '-') mode = *p++; if (*p == 'E') p++, mode |= 0x40;   /* E prefix = extended key */
+            if (!*p) ki = -1; else { int sc = (int)strtol(p, (char **)&p, 16), ext = (mode & 0x40) ? 1 : 0; if (*p == ',') p++;
+                if (mode != '-') { struct ntin e = { 3, sc, ext, 0 }; idev_feed(&e); } if (mode == 0 || (mode & 0x3f) == '-') { struct ntin e = { 3, sc, ext | 2, 0 }; idev_feed(&e); }
+                ki = (int)(p - kl); } } } } }
+    if (input_fd >= 0) { struct ntin e; while (read(input_fd, &e, sizeof e) == sizeof e) { if (getenv("NT_INPUTLOG")) fprintf(stderr, "[idev] host event type=%u a=%d b=%d c=%d\n", e.type, e.a, e.b, e.c); idev_feed(&e); } }
+    for (int k = IDEV_KBD; k <= IDEV_MOU; k++) if (idev_pend[k].active && idev_have(k)) idev_complete(k, &idev_pend[k]);
+}
+/* NtReadFile on an input device: returns 0 if not ours, else the NTSTATUS in *st */
+static int idev_read(struct handle *h, u64 iosb, u8 *buf, u32 len, NTSTATUS *st)
+{
+    int k = idev_kind_of(h); if (!k) return 0;
+    struct idev_pend *p = &idev_pend[k]; p->buf = buf; p->len = len; p->iosb = (u64 *)iosb; p->evt = h->base + 0x98;
+    *(u32 *)(p->evt + 4) = 0;
+    if (idev_have(k)) { idev_complete(k, p); *st = ST_OK; return 1; }
+    p->active = 1; *st = 0x103; return 1;       /* STATUS_PENDING; completed from idev_poll */
+}
+static int idev_ioctl(struct handle *h, u32 code, u8 *out, u32 outlen, u64 *info, NTSTATUS *st)
+{
+    int k = idev_kind_of(h); if (!k) return 0;
+    *info = 0; *st = ST_OK;
+    switch (code) {
+    case 0x000B0000: if (outlen >= 0x1c) { memset(out, 0, 0x1c); out[0] = 4; *(u16 *)(out + 2) = 1; *(u16 *)(out + 4) = 12; *(u16 *)(out + 6) = 3; *(u16 *)(out + 8) = 101; *(u32 *)(out + 12) = 100; *(u16 *)(out + 18) = 2; *(u16 *)(out + 20) = 500; *(u16 *)(out + 24) = 30; *(u16 *)(out + 26) = 1000; *info = 0x1c; } break;   /* KEYBOARD_ATTRIBUTES */
+    case 0x000F0000: if (outlen >= 12) { memset(out, 0, 12); *(u16 *)(out + 0) = 2; *(u16 *)(out + 2) = 3; *(u16 *)(out + 4) = 60; *(u32 *)(out + 8) = 100; *info = 12; } break;                                              /* MOUSE_ATTRIBUTES: 3 buttons */
+    case 0x000B0040: if (outlen >= 4) { memset(out, 0, 4); *info = 4; } break;                                                                                                                                                    /* indicators: all LEDs off */
+    default: break;                              /* SET_INDICATORS / SET_TYPEMATIC / ...: accepted and ignored */
+    }
+    return 1;
+}

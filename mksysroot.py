@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+# Build sysroot/c from LiberNT's own image file list (dest=src), as symlinks.
+import os, sys, shutil
+build = sys.argv[1] if len(sys.argv) > 1 else '/home/mino/src/LiberNT/output-Clang-amd64-debug'
+root = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sysroot', 'c')
+shutil.rmtree(root, ignore_errors=True)
+n = 0
+for line in open(os.path.join(build, 'boot', 'bootcd.effective.lst')):
+    line = line.rstrip('\n')
+    if '=' not in line: continue
+    dest, src = line.split('=', 1)
+    if dest.split('/')[0].lower() in ('efi', 'loader', 'boot', 'bootmgr') or not os.path.isfile(src): continue
+    p = os.path.join(root, dest.lstrip('/'))
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    if not os.path.lexists(p): os.symlink(src, p); n += 1
+import glob
+tdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tests')
+sysd = os.path.join(root, 'Windows', 'system32')
+for f in glob.glob(os.path.join(tdir, '*.exe')):
+    shutil.copy(f, os.path.join(sysd, os.path.basename(f))); n += 1
+print(n, 'files linked/copied into', root)
+
+# user profile + common folders (a logged-on Windows has them; SHGetFolderPath fails with ERROR_FILE_NOT_FOUND for folders that do not exist, which
+# makes programs such as Notepad++ fall back to relative paths)
+root = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sysroot', 'c')
+for d in ['Users/Default/Desktop', 'Users/Default/Documents', 'Users/Default/Downloads', 'Users/Default/Music', 'Users/Default/Pictures', 'Users/Default/Videos', 'Users/Default/AppData/Roaming/Microsoft/Windows/Start Menu/Programs',
+          'Users/Default/AppData/Roaming/Microsoft/Windows/Templates', 'Users/Default/AppData/Local/Temp', 'Users/Default/AppData/Local/Microsoft/Windows/INetCache', 'Users/Public/Desktop', 'Users/Public/Documents',
+          'ProgramData/Microsoft/Windows/Start Menu/Programs', 'Program Files/Common Files', 'Windows/Temp']:
+    os.makedirs(os.path.join(root, d), exist_ok=True)
+# third-party test applications: every directory under apps/ is copied to C:\<name> (e.g. apps/npp -> C:\npp; downloaded, not part of this repo's sources)
+apps = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'apps')
+if os.path.isdir(apps):
+    for a in sorted(os.listdir(apps)):
+        if os.path.isdir(os.path.join(apps, a)): shutil.copytree(os.path.join(apps, a), os.path.join(root, a), symlinks=True)
+# files seeded into the image (per-app configuration the real program would have created or an installer would have written)
+seed = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'seed', 'c')
+if os.path.isdir(seed): shutil.copytree(seed, root, dirs_exist_ok=True)
+
+# software 3D: Mesa LLVMpipe (OpenGL ICD) and Lavapipe (Vulkan ICD) from LiberNT's pinned release payload (apps/mesa_x, see README); symlinked, read-only
+mx = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'payloads', 'mesa_x', 'system32')
+if os.path.isdir(mx):
+    for f in os.listdir(mx):
+        d = os.path.join(root, 'Windows', 'system32', f)
+        if not os.path.lexists(d): os.symlink(os.path.join(mx, f), d)
+# 32-bit LLVMpipe ICD for SysWOW64 (Wow6432Node MSOGL -> mesa_llvmpipe.dll), built locally by payloads/mesa32/build-mesa.sh; replaces the softpipe-only fallback link
+m32 = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'payloads', 'mesa32', 'out', 'mesa_llvmpipe.dll')
+if os.path.isfile(m32) and os.path.isdir(os.path.join(root, 'Windows', 'SysWOW64')):
+    d = os.path.join(root, 'Windows', 'SysWOW64', 'mesa_llvmpipe.dll')
+    if os.path.lexists(d): os.unlink(d)
+    os.symlink(m32, d)

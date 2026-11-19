@@ -1,0 +1,384 @@
+/* ntview-wl: native Wayland presenter for ntlayer (wl_shm + xdg-shell). Same CLI as ntview: argv = memfd W H [input-fd].
+   Default: seamless mode -- every visible NT top-level window (window list published by ntlayer after the cursor block in the memfd)
+   becomes its own xdg_toplevel (popups/menus reaching outside their owner become xdg_popups), cropped from the framebuffer, titled from
+   the NT window; input is offset to the window position; host close/resize/maximize/focus go back as control records 16..20.
+   NT_VIEW_DESKTOP=1: old single window showing the whole NT desktop.
+   Build: see Makefile line in PLAN.md (wayland-scanner generates xdg-shell-*.{h,c}). Input records match ntview (type 1 move, 2 button/wheel, 3 key). */
+#define _GNU_SOURCE
+#include <sys/stat.h>
+#include <wayland-client.h>
+#include "xdg-shell-client.h"
+#include "xdg-decoration-client.h"
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <linux/input-event-codes.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <time.h>
+struct ev { unsigned type; int a, b, c; };
+static int ifd = -1, W, H, running = 1, configured;
+static unsigned *fb, *prev;
+static pid_t parent;
+static struct zxdg_decoration_manager_v1 *deco;
+static struct wl_compositor *comp; static struct wl_shm *shm; static struct xdg_wm_base *wm; static struct wl_seat *seat;
+static struct wl_surface *surf; static struct wl_pointer *ptr; static struct wl_keyboard *kbd;
+static struct { struct wl_buffer *b; unsigned *px; int busy; } bufs[2];
+static double px_, py_; static int focused;
+static void send_ev(unsigned t, int a, int b, int c) { struct ev e = { t, a, b, c }; if (ifd >= 0) (void)!write(ifd, &e, sizeof e); }
+/* evdev keycode -> PC set-1 scancode (+extended flag) */
+static int key_scan(unsigned k, int *ext)
+{
+    *ext = 0;
+    switch (k) { case KEY_KPENTER: *ext = 1; return 0x1c; case KEY_RIGHTCTRL: *ext = 1; return 0x1d; case KEY_KPSLASH: *ext = 1; return 0x35; case KEY_RIGHTALT: *ext = 1; return 0x38;
+        case KEY_HOME: *ext = 1; return 0x47; case KEY_UP: *ext = 1; return 0x48; case KEY_PAGEUP: *ext = 1; return 0x49; case KEY_LEFT: *ext = 1; return 0x4b; case KEY_RIGHT: *ext = 1; return 0x4d;
+        case KEY_END: *ext = 1; return 0x4f; case KEY_DOWN: *ext = 1; return 0x50; case KEY_PAGEDOWN: *ext = 1; return 0x51; case KEY_INSERT: *ext = 1; return 0x52; case KEY_DELETE: *ext = 1; return 0x53;
+        case KEY_LEFTMETA: *ext = 1; return 0x5b; case KEY_RIGHTMETA: *ext = 1; return 0x5c; case KEY_COMPOSE: *ext = 1; return 0x5d; }
+    return k >= 1 && k < 0x59 ? (int)k : 0;
+}
+static void wm_ping(void *d, struct xdg_wm_base *w, uint32_t s) { xdg_wm_base_pong(w, s); }
+static const struct xdg_wm_base_listener wml = { wm_ping };
+static void xs_conf(void *d, struct xdg_surface *x, uint32_t s) { xdg_surface_ack_configure(x, s); configured = 1; }
+static const struct xdg_surface_listener xsl = { xs_conf };
+static void tl_conf(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *s) {}
+static void tl_close(void *d, struct xdg_toplevel *t) { running = 0; }
+static const struct xdg_toplevel_listener tll = { tl_conf, tl_close };
+static void b_rel(void *d, struct wl_buffer *b) { *(int *)d = 0; }
+static const struct wl_buffer_listener bl = { b_rel };
+/* seamless mode: pointer coordinates are surface-local; (pofx, pofy) maps them into the framebuffer. While a button is held the offset
+   stays frozen, so an NT-side move/size loop does not feed back into the pointer position. */
+static int seamless, pofx, pofy, btn_held; static struct wl_surface *psurf; static uint32_t press_serial;
+static void sm_pointer_enter(struct wl_surface *f);
+static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *f, wl_fixed_t x, wl_fixed_t y) { wl_pointer_set_cursor(p, s, NULL, 0, 0); psurf = f; if (seamless && !btn_held) sm_pointer_enter(f); px_ = wl_fixed_to_double(x); py_ = wl_fixed_to_double(y); send_ev(1, pofx + (int)px_, pofy + (int)py_, 0); }
+static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *f) { if (psurf == f) psurf = NULL; }
+static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) { px_ = wl_fixed_to_double(x); py_ = wl_fixed_to_double(y); send_ev(1, pofx + (int)px_, pofy + (int)py_, 0); }
+static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st)
+{
+    int dn = st == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (seamless) { if (dn) { if (!btn_held && psurf) sm_pointer_enter(psurf); btn_held |= 1 << (b & 7); press_serial = s; } else { btn_held &= ~(1 << (b & 7)); } }
+    send_ev(1, pofx + (int)px_, pofy + (int)py_, 0);
+    if (b == BTN_LEFT) send_ev(2, dn ? 0x2 : 0x4, 0, 0); else if (b == BTN_MIDDLE) send_ev(2, dn ? 0x20 : 0x40, 0, 0); else if (b == BTN_RIGHT) send_ev(2, dn ? 0x8 : 0x10, 0, 0);
+}
+static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v)
+{ if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) { double dv = wl_fixed_to_double(v); if (dv) send_ev(2, 0x800, 0, dv < 0 ? 120 : -120); } }
+static void p_noop() {}
+static const struct wl_pointer_listener pl = { p_enter, p_leave, p_motion, p_button, p_axis, p_noop, p_noop, p_noop, p_noop, p_noop, p_noop };
+static void k_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t sz) { close(fd); }
+static void sm_kbd_enter(struct wl_surface *f);
+static void k_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys) { focused = 1; if (seamless) sm_kbd_enter(sf); }
+static void k_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf)
+{   /* release nothing tracked: modifiers could stick, so send key-ups for common modifiers */
+    focused = 0; static const int mods[] = { 0x2a, 0x36, 0x1d, 0x38 }; for (int i = 0; i < 4; i++) send_ev(3, mods[i], 2, 0); send_ev(3, 0x1d, 3, 0); send_ev(3, 0x38, 3, 0); }
+static void k_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st)
+{ int ext, sc = key_scan(key, &ext); if (sc) send_ev(3, sc, (ext ? 1 : 0) | (st == WL_KEYBOARD_KEY_STATE_RELEASED ? 2 : 0), 0); }
+static const struct wl_keyboard_listener kl = { k_keymap, k_enter, k_leave, k_key, p_noop, p_noop };
+static void s_caps(void *d, struct wl_seat *s, uint32_t c)
+{
+    if ((c & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &pl, NULL); }
+    if ((c & WL_SEAT_CAPABILITY_KEYBOARD) && !kbd) { kbd = wl_seat_get_keyboard(s); wl_keyboard_add_listener(kbd, &kl, NULL); }
+}
+static const struct wl_seat_listener sl = { s_caps, p_noop };
+static void reg(void *d, struct wl_registry *r, uint32_t id, const char *i, uint32_t v)
+{
+    if (!strcmp(i, "wl_compositor")) comp = wl_registry_bind(r, id, &wl_compositor_interface, 4);
+    else if (!strcmp(i, "wl_shm")) shm = wl_registry_bind(r, id, &wl_shm_interface, 1);
+    else if (!strcmp(i, "xdg_wm_base")) { wm = wl_registry_bind(r, id, &xdg_wm_base_interface, 1); xdg_wm_base_add_listener(wm, &wml, NULL); }
+    else if (!strcmp(i, "zxdg_decoration_manager_v1")) deco = wl_registry_bind(r, id, &zxdg_decoration_manager_v1_interface, 1);
+    else if (!strcmp(i, "wl_seat")) { seat = wl_registry_bind(r, id, &wl_seat_interface, 5); wl_seat_add_listener(seat, &sl, NULL); }
+}
+static const struct wl_registry_listener rl = { reg, p_noop };
+static int desktop_main(int fd)
+{
+    struct stat st; size_t fbsz = (size_t)W * H * 4, cursz = 64 + 64 * 64 * 4; int hascur = fstat(fd, &st) == 0 && (size_t)st.st_size >= fbsz + cursz;
+    fb = mmap(NULL, fbsz + (hascur ? cursz : 0), PROT_READ, MAP_SHARED, fd, 0); if (fb == MAP_FAILED) { perror("ntview-wl mmap"); return 1; }
+    volatile unsigned *cur = hascur ? (volatile unsigned *)((char *)fb + fbsz) : NULL;
+    prev = calloc((size_t)W * H, 4);
+    struct wl_display *dp = wl_display_connect(NULL); if (!dp) { fprintf(stderr, "ntview-wl: no wayland display\n"); return 1; }
+    wl_registry_add_listener(wl_display_get_registry(dp), &rl, NULL); wl_display_roundtrip(dp);
+    if (!comp || !shm || !wm) { fprintf(stderr, "ntview-wl: missing globals\n"); return 1; }
+    size_t sz = (size_t)W * H * 4; int pf = memfd_create("ntview-pool", 0); ftruncate(pf, sz * 2);
+    unsigned *pool_px = mmap(NULL, sz * 2, PROT_READ | PROT_WRITE, MAP_SHARED, pf, 0);
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, pf, sz * 2);
+    for (int i = 0; i < 2; i++) { bufs[i].px = pool_px + (size_t)i * W * H; bufs[i].b = wl_shm_pool_create_buffer(pool, i * sz, W, H, W * 4, WL_SHM_FORMAT_XRGB8888); wl_buffer_add_listener(bufs[i].b, &bl, &bufs[i].busy); }
+    surf = wl_compositor_create_surface(comp);
+    struct xdg_surface *xs = xdg_wm_base_get_xdg_surface(wm, surf); xdg_surface_add_listener(xs, &xsl, NULL);
+    struct xdg_toplevel *tl = xdg_surface_get_toplevel(xs); xdg_toplevel_add_listener(tl, &tll, NULL);
+    xdg_toplevel_set_title(tl, "LiberNT on Linux (ntlayer)"); xdg_toplevel_set_app_id(tl, "ntlayer");
+    xdg_toplevel_set_min_size(tl, W, H); xdg_toplevel_set_max_size(tl, W, H);
+    wl_surface_commit(surf);
+    int first = 1; unsigned cser = 0; int ox = 0, oy = 0, ow = 0, oh = 0; /* last drawn cursor rect */
+    while (running) {
+        while (wl_display_prepare_read(dp) != 0) wl_display_dispatch_pending(dp);
+        wl_display_flush(dp);
+        struct pollfd pfd = { wl_display_get_fd(dp), POLLIN, 0 };
+        if (poll(&pfd, 1, 8) > 0) wl_display_read_events(dp); else wl_display_cancel_read(dp);
+        wl_display_dispatch_pending(dp);
+        if (getppid() != parent) break;
+        if (!configured) continue;
+        const unsigned *f = fb; int y0 = H, y1 = -1;
+        if (first) y0 = 0, y1 = H - 1;
+        else for (int y = 0; y < H; y++) if (memcmp(prev + (size_t)y * W, f + (size_t)y * W, (size_t)W * 4)) { if (y0 == H) y0 = y; y1 = y; }
+        unsigned ns = cur && cur[0] == 0x5543544e ? __atomic_load_n(&cur[1], __ATOMIC_ACQUIRE) : 0;
+        int cmoved = ns != cser;
+        if (y1 < 0 && !cmoved) continue;
+        int i = !bufs[0].busy ? 0 : !bufs[1].busy ? 1 : -1; if (i < 0) continue;
+        if (y1 >= 0) memcpy(prev + (size_t)y0 * W, f + (size_t)y0 * W, (size_t)(y1 - y0 + 1) * W * 4);
+        unsigned *d = bufs[i].px; memcpy(d, prev, sz);
+        int nx = 0, ny = 0, nw = 0, nh = 0;
+        if (ns && cur[2]) {
+            nx = (int)cur[3]; ny = (int)cur[4]; nw = cur[5] > 64 ? 64 : cur[5]; nh = cur[6] > 64 ? 64 : cur[6];
+            const volatile unsigned *cp = cur + 16;
+            for (int cy = 0; cy < nh; cy++) { int yy = ny + cy; if (yy < 0 || yy >= H) continue;
+                for (int cx = 0; cx < nw; cx++) { int xx = nx + cx; if (xx < 0 || xx >= W) continue;
+                    unsigned s = cp[cy * 64 + cx], a = s >> 24; if (!a) continue; unsigned *o = d + (size_t)yy * W + xx;
+                    if (a == 255) *o = s; else { unsigned b = *o, r = (((s >> 16) & 255) * a + ((b >> 16) & 255) * (255 - a)) / 255, g = (((s >> 8) & 255) * a + ((b >> 8) & 255) * (255 - a)) / 255, bl = ((s & 255) * a + (b & 255) * (255 - a)) / 255; *o = r << 16 | g << 8 | bl; } } }
+        }
+        cser = ns; bufs[i].busy = 1;
+        wl_surface_attach(surf, bufs[i].b, 0, 0);
+        /* the other buffer may be a frame behind, but the copy above is complete; damage is relative to the last commit */
+        if (y1 >= 0) wl_surface_damage_buffer(surf, 0, y0, W, y1 - y0 + 1);
+        if (ow) wl_surface_damage_buffer(surf, ox, oy, ow, oh);
+        if (nw) wl_surface_damage_buffer(surf, nx, ny, nw, nh);
+        ox = nx; oy = ny; ow = nw; oh = nh;
+        wl_surface_commit(surf); first = 0;
+    }
+    kill(parent, SIGTERM);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ seamless mode ------------------------------------------------------------------ */
+struct wle { unsigned hwnd; int x, y, w, h; unsigned style, exstyle, owner, pad[4]; char title[128]; };
+#define WL_MAX 32
+struct win {
+    unsigned hwnd; int used, popup, configured, cx, cy, cw, ch;        /* crop rect (clipped to the framebuffer) */
+    int nx, ny;                                                        /* raw NT origin */
+    struct wl_surface *s; struct xdg_surface *xs; struct xdg_toplevel *tl; struct xdg_popup *pp; struct zxdg_toplevel_decoration_v1 *dec;
+    struct wl_shm_pool *pool; int pfd; unsigned *px; size_t psz; int bw, bh; struct { struct wl_buffer *b; int busy; } buf[2];
+    int dirty, ocx, ocy, ocw, och, cur_drawn; int pend_w, pend_h; long last_req; int req_w, req_h, maxed, req_max, ntmax; char title[128]; struct win *parent;
+};
+static struct win wins[WL_MAX]; static struct wle wl[WL_MAX]; static int nwl;
+static volatile unsigned *wlh; static const unsigned *fbp;
+static struct win *win_by_surf(struct wl_surface *f) { for (int i = 0; i < WL_MAX; i++) if (wins[i].used && wins[i].s == f) return &wins[i]; return NULL; }
+static struct win *win_by_hwnd(unsigned h) { for (int i = 0; i < WL_MAX; i++) if (wins[i].used && wins[i].hwnd == h) return &wins[i]; return NULL; }
+static void sm_pointer_enter(struct wl_surface *f) { struct win *w = win_by_surf(f); if (w) { pofx = w->cx; pofy = w->cy; } }
+static void sm_kbd_enter(struct wl_surface *f) { struct win *w = win_by_surf(f); if (w && !w->popup) send_ev(20, (int)w->hwnd, 0, 0); }
+static void sxs_conf(void *d, struct xdg_surface *x, uint32_t s) { struct win *w = d; xdg_surface_ack_configure(x, s); w->configured = 1; w->dirty = 1; }
+static const struct xdg_surface_listener sxsl = { sxs_conf };
+static long now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000L + t.tv_nsec / 1000000; }
+/* host size changes arrive as a flood while dragging; keep only the latest and send it at most every 120 ms, once NT caught up */
+static void flush_resize(void)
+{
+    long t = now_ms();
+    for (int i = 0; i < WL_MAX; i++) { struct win *w = &wins[i];
+        if (!w->used || w->pend_w <= 0 || t - w->last_req < 120) continue;
+        if (w->pend_w == w->cw && w->pend_h == w->ch) { w->pend_w = 0; continue; }
+        w->req_w = w->pend_w; w->req_h = w->pend_h; w->pend_w = 0; w->last_req = t; send_ev(21, (int)w->hwnd, w->req_w, w->req_h); }
+}
+static void stl_conf(void *d, struct xdg_toplevel *t, int32_t cw, int32_t ch, struct wl_array *st)
+{
+    struct win *w = d; int mx = 0; uint32_t *p; wl_array_for_each(p, st) if (*p == XDG_TOPLEVEL_STATE_MAXIMIZED || *p == XDG_TOPLEVEL_STATE_FULLSCREEN) mx = 1;
+    w->maxed = mx;   /* maximize = fit NT client to the host content size (never the 4K NT screen) */
+    if (cw > 0 && ch > 0 && (cw != w->cw || ch != w->ch) && (cw != w->req_w || ch != w->req_h)) { w->pend_w = cw; w->pend_h = ch; }
+}
+static void stl_close(void *d, struct xdg_toplevel *t) { struct win *w = d; send_ev(18, (int)w->hwnd, 0, 0); }
+static const struct xdg_toplevel_listener stll = { stl_conf, stl_close };
+static void spp_conf(void *d, struct xdg_popup *p, int32_t x, int32_t y, int32_t w, int32_t h) {}
+static void spp_done(void *d, struct xdg_popup *p) {}
+static const struct xdg_popup_listener sppl = { spp_conf, spp_done };
+static void win_free_bufs(struct win *w)
+{
+    for (int i = 0; i < 2; i++) if (w->buf[i].b) { wl_buffer_destroy(w->buf[i].b); w->buf[i].b = NULL; w->buf[i].busy = 0; }
+    if (w->pool) { wl_shm_pool_destroy(w->pool); w->pool = NULL; } if (w->px) { munmap(w->px, w->psz); w->px = NULL; } if (w->pfd >= 0) { close(w->pfd); w->pfd = -1; }
+}
+static void win_destroy(struct win *w)
+{
+    win_free_bufs(w);
+    if (w->dec) zxdg_toplevel_decoration_v1_destroy(w->dec); if (w->pp) xdg_popup_destroy(w->pp); if (w->tl) xdg_toplevel_destroy(w->tl);
+    if (w->xs) xdg_surface_destroy(w->xs); if (w->s) wl_surface_destroy(w->s);
+    if (psurf == w->s) psurf = NULL;
+    memset(w, 0, sizeof *w); w->pfd = -1;
+}
+static void win_bufs(struct win *w)
+{
+    if (w->px && w->bw == w->cw && w->bh == w->ch) return;
+    win_free_bufs(w); w->bw = w->cw; w->bh = w->ch; size_t one = (size_t)w->bw * w->bh * 4; w->psz = one * 2;
+    w->pfd = memfd_create("ntview-win", 0); ftruncate(w->pfd, w->psz); w->px = mmap(NULL, w->psz, PROT_READ | PROT_WRITE, MAP_SHARED, w->pfd, 0);
+    w->pool = wl_shm_create_pool(shm, w->pfd, w->psz);
+    for (int i = 0; i < 2; i++) { w->buf[i].b = wl_shm_pool_create_buffer(w->pool, i * one, w->bw, w->bh, w->bw * 4, WL_SHM_FORMAT_XRGB8888); wl_buffer_add_listener(w->buf[i].b, &bl, &w->buf[i].busy); }
+    w->dirty = 1;
+}
+static int is_toplevel(const struct wle *e) { return (e->style & 0xC00000) == 0xC00000 || (!(e->style & 0x80000000u) && !e->owner && !(e->exstyle & 0x80)); }
+static int inside(const struct wle *a, const struct win *p) { return a->x >= p->nx && a->y >= p->ny && a->x + a->w <= p->nx + p->cw + (p->cx - p->nx) && a->y + a->h <= p->ny + p->ch + (p->cy - p->ny); }
+static void clip(const struct wle *e, int *x, int *y, int *w, int *h)
+{ int x0 = e->x < 0 ? 0 : e->x, y0 = e->y < 0 ? 0 : e->y, x1 = e->x + e->w > W ? W : e->x + e->w, y1 = e->y + e->h > H ? H : e->y + e->h; *x = x0; *y = y0; *w = x1 - x0; *h = y1 - y0; }
+/* toplevels show only the NT client area (pad[] = client rect in screen coords): the host decoration replaces the NT caption and frame */
+static void clipc(const struct wle *e, int *x, int *y, int *w, int *h)
+{ struct wle c = *e; if ((int)e->pad[2] > 0 && (int)e->pad[3] > 0) { c.x = (int)e->pad[0]; c.y = (int)e->pad[1]; c.w = (int)e->pad[2]; c.h = (int)e->pad[3]; } clip(&c, x, y, w, h); }
+static void host_title(const char *t, char *o, size_t n)
+{
+    static const char *suf[] = { " \xe2\x80\x94 Mozilla Firefox", " - Mozilla Firefox", " \xe2\x80\x93 Mozilla Firefox" };
+    snprintf(o, n, "%s", t[0] ? t : "ntlayer"); size_t l = strlen(o);
+    for (int i = 0; i < 3; i++) { size_t k = strlen(suf[i]); if (l > k && !strcmp(o + l - k, suf[i])) { o[l - k] = 0; break; } }
+}
+static int read_winlist(void)
+{
+    static unsigned lastseq = ~0u; unsigned s1 = __atomic_load_n(&wlh[1], __ATOMIC_ACQUIRE);
+    if (wlh[0] != 0x4c57544e || (s1 & 1) || s1 == lastseq) return 0;
+    struct wle tmp[WL_MAX]; unsigned n = wlh[2]; if (n > WL_MAX) n = WL_MAX; memcpy(tmp, (const void *)(wlh + 4), sizeof tmp);
+    if (__atomic_load_n(&wlh[1], __ATOMIC_ACQUIRE) != s1) return 0;
+    lastseq = s1; memcpy(wl, tmp, sizeof tmp); nwl = (int)n; for (int i = 0; i < nwl; i++) wl[i].title[127] = 0; return 1;
+}
+static struct win *win_new(unsigned h) { for (int i = 0; i < WL_MAX; i++) if (!wins[i].used) { struct win *w = &wins[i]; memset(w, 0, sizeof *w); w->pfd = -1; w->used = 1; w->hwnd = h; return w; } return NULL; }
+/* reconcile host surfaces with the NT window list */
+static void sync_windows(void)
+{
+    static int had_windows; static unsigned popsig;
+    /* toplevels first (create/update), then popups (all recreated whenever the popup set or geometry changes) */
+    int keep[WL_MAX] = { 0 };
+    for (int i = 0; i < nwl; i++) {
+        struct wle *e = &wl[i]; int cx, cy, cw, ch; clipc(e, &cx, &cy, &cw, &ch); if (cw < 2 || ch < 2) continue;
+        int top = is_toplevel(e); if (!top) { int anytop = 0; for (int j = 0; j < nwl; j++) if (is_toplevel(&wl[j])) anytop = 1; if (anytop) continue; }
+        struct win *w = win_by_hwnd(e->hwnd);
+        if (w && w->popup) { win_destroy(w); w = NULL; }
+        if (!w) {
+            w = win_new(e->hwnd); if (!w) continue;
+            w->s = wl_compositor_create_surface(comp); w->xs = xdg_wm_base_get_xdg_surface(wm, w->s); xdg_surface_add_listener(w->xs, &sxsl, w);
+            w->tl = xdg_surface_get_toplevel(w->xs); xdg_toplevel_add_listener(w->tl, &stll, w); xdg_toplevel_set_app_id(w->tl, "ntlayer");
+            if (deco) { w->dec = zxdg_decoration_manager_v1_get_toplevel_decoration(deco, w->tl); zxdg_toplevel_decoration_v1_set_mode(w->dec, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE); }
+            xdg_toplevel_set_max_size(w->tl, W, H); w->title[0] = 1;
+            wl_surface_commit(w->s);
+        }
+        if (strcmp(w->title, e->title)) { snprintf(w->title, sizeof w->title, "%s", e->title); char ht[128]; host_title(e->title, ht, sizeof ht); xdg_toplevel_set_title(w->tl, ht); }
+        if (cw != w->cw || ch != w->ch || cx != w->cx || cy != w->cy) w->dirty = 1;
+        /* NT moved the window while the user holds the left button on it: that is a caption drag; end NT's move loop and let the host move it */
+        if ((btn_held & 1 << (BTN_LEFT & 7)) && psurf == w->s && cw == w->cw && ch == w->ch && (e->x != w->nx || e->y != w->ny) && w->configured && seat) {
+            send_ev(2, 0x4, 0, 0); btn_held = 0; xdg_toplevel_move(w->tl, seat, press_serial); }
+        w->cx = cx; w->cy = cy; w->cw = cw; w->ch = ch; w->nx = e->x; w->ny = e->y;
+        int mx = (e->style & 0x01000000) != 0;   /* follow NT's maximize state only when it changes on the NT side */
+        if (mx != w->ntmax) { w->ntmax = mx; w->req_max = mx; if (mx != w->maxed) { if (mx) xdg_toplevel_set_maximized(w->tl); else xdg_toplevel_unset_maximized(w->tl); } }
+        if (psurf == w->s && !btn_held) { pofx = cx; pofy = cy; }
+        keep[w - wins] = 1;
+    }
+    /* popups: owned/tool/popup windows that stick out of their parent's crop */
+    unsigned sig = 2166136261u; struct { int i; struct win *p; } pl_[WL_MAX]; int npl = 0;
+    for (int i = nwl - 1; i >= 0; i--) {                                   /* bottom-up, so later popups stack above */
+        struct wle *e = &wl[i]; if (is_toplevel(e)) continue; int cx, cy, cw, ch; clip(e, &cx, &cy, &cw, &ch); if (cw < 2 || ch < 2) continue;
+        struct win *p = win_by_hwnd(e->owner); if (!p || p->popup || !keep[p - wins]) { p = NULL; for (int j = 0; j < nwl && !p; j++) if (is_toplevel(&wl[j])) { struct win *q = win_by_hwnd(wl[j].hwnd); if (q && keep[q - wins]) p = q; } }
+        if (!p) continue;                                                  /* no toplevel at all: shown as a toplevel above */
+        if (cx >= p->cx && cy >= p->cy && cx + cw <= p->cx + p->cw && cy + ch <= p->cy + p->ch) continue;   /* already visible in the owner's crop */
+        pl_[npl].i = i; pl_[npl].p = p; npl++;
+        unsigned v[6] = { e->hwnd, (unsigned)cx, (unsigned)cy, (unsigned)cw, (unsigned)ch, (unsigned)(p - wins) }; for (int k = 0; k < 6; k++) sig = (sig ^ v[k]) * 16777619u;
+    }
+    for (int i = 0; i < WL_MAX; i++) if (wins[i].used && wins[i].popup && sig != popsig) win_destroy(&wins[i]);   /* (reverse order not needed without grabs) */
+    if (sig != popsig) for (int k = 0; k < npl; k++) {
+        struct wle *e = &wl[pl_[k].i]; struct win *p = pl_[k].p; if (!p->configured) { sig = 0; continue; }
+        int cx, cy, cw, ch; clip(e, &cx, &cy, &cw, &ch);
+        struct win *w = win_new(e->hwnd); if (!w) break; w->popup = 1; w->parent = p; w->cx = cx; w->cy = cy; w->cw = cw; w->ch = ch; w->nx = e->x; w->ny = e->y;
+        w->s = wl_compositor_create_surface(comp); w->xs = xdg_wm_base_get_xdg_surface(wm, w->s); xdg_surface_add_listener(w->xs, &sxsl, w);
+        struct xdg_positioner *pos = xdg_wm_base_create_positioner(wm); xdg_positioner_set_size(pos, cw, ch);
+        xdg_positioner_set_anchor_rect(pos, cx - p->cx, cy - p->cy, 1, 1); xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT); xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+        w->pp = xdg_surface_get_popup(w->xs, p->xs, pos); xdg_positioner_destroy(pos); xdg_popup_add_listener(w->pp, &sppl, w);
+        wl_surface_commit(w->s);
+    }
+    if (sig != popsig) popsig = sig;
+    for (int i = 0; i < WL_MAX; i++) if (wins[i].used && wins[i].popup) keep[i] = 1;
+    for (int i = 0; i < WL_MAX; i++) if (wins[i].used && wins[i].popup && (!wins[i].parent || !keep[wins[i].parent - wins])) { win_destroy(&wins[i]); }
+    for (int i = 0; i < WL_MAX; i++) if (wins[i].used && !wins[i].popup && !keep[i]) {
+        for (int j = 0; j < WL_MAX; j++) if (wins[j].used && wins[j].popup && wins[j].parent == &wins[i]) win_destroy(&wins[j]);
+        win_destroy(&wins[i]); popsig = 0; }
+    int any = 0; for (int i = 0; i < WL_MAX; i++) if (wins[i].used) any = 1; if (any) had_windows = 1;
+}
+static void blend_cursor(unsigned *d, int bw, int bh, int ox, int oy, volatile unsigned *cur, int nx, int ny, int nw, int nh)
+{
+    const volatile unsigned *cp = cur + 16;
+    for (int cy = 0; cy < nh; cy++) { int yy = ny + cy - oy; if (yy < 0 || yy >= bh) continue;
+        for (int cx = 0; cx < nw; cx++) { int xx = nx + cx - ox; if (xx < 0 || xx >= bw) continue;
+            unsigned s = cp[cy * 64 + cx], a = s >> 24; if (!a) continue; unsigned *o = d + (size_t)yy * bw + xx;
+            if (a == 255) *o = s; else { unsigned b = *o, r = (((s >> 16) & 255) * a + ((b >> 16) & 255) * (255 - a)) / 255, g = (((s >> 8) & 255) * a + ((b >> 8) & 255) * (255 - a)) / 255, bl2 = ((s & 255) * a + (b & 255) * (255 - a)) / 255; *o = r << 16 | g << 8 | bl2; } } }
+}
+static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhdr, struct wl_display *dp)
+{
+    wlh = wlhdr; seamless = 1; fbp = fb;
+    for (int i = 0; i < WL_MAX; i++) wins[i].pfd = -1;
+    unsigned cser = 0, last_pg = 0; int lcx = 0, lcy = 0, lcw = 0, lch = 0, first = 1, ever = 0, quiet_ticks = 0; long idle_empty = 0;
+    while (running) {
+        while (wl_display_prepare_read(dp) != 0) wl_display_dispatch_pending(dp);
+        wl_display_flush(dp);
+        struct pollfd pfd = { wl_display_get_fd(dp), POLLIN, 0 };
+        if (poll(&pfd, 1, 8) > 0) wl_display_read_events(dp); else wl_display_cancel_read(dp);
+        if (wl_display_dispatch_pending(dp) < 0) { fprintf(stderr, "ntview-wl: wayland connection error %d\n", wl_display_get_error(dp)); break; }
+        flush_resize();
+        if (getppid() != parent) break;
+        if (read_winlist()) sync_windows();
+        int any = 0; for (int i = 0; i < WL_MAX; i++) if (wins[i].used) any = 1;
+        if (any) ever = 1, idle_empty = 0; else if (ever && ++idle_empty > 125 * 30) break;   /* all NT windows gone for 30 s */
+        /* changed rows inside each shown window's crop since the last pass. Only the window rects are compared/copied (the NT screen is
+           large, e.g. 3840x2160, and mostly empty desktop): all bands are found first, then copied into prev, so overlapping windows all
+           see a change. A window that is (re)configured, moved or resized (dirty) re-copies its whole rect, since prev is stale outside
+           the rects scanned so far. */
+        /* ntlayer bumps the publish generation (cursor header word [7]) after anything that may have written the frame; unchanged means
+           nothing to diff (a full pass still runs every ~100 ms as a safety net). Read before scanning, so a write during the pass shows up
+           as a new generation on the next tick. */
+        unsigned pg = cur ? __atomic_load_n(&cur[7], __ATOMIC_ACQUIRE) : 0; int scan = first || !cur || pg != last_pg || ++quiet_ticks >= 12;
+        if (scan) last_pg = pg, quiet_ticks = 0;
+        int wy0[WL_MAX], wy1[WL_MAX];
+        for (int i = 0; i < WL_MAX; i++) {
+            struct win *w = &wins[i]; wy0[i] = H; wy1[i] = -1; if (!w->used || !w->configured || w->cw <= 0 || w->ch <= 0) continue;
+            if (first || w->dirty) { wy0[i] = w->cy; wy1[i] = w->cy + w->ch - 1; continue; }
+            if (!scan) continue;
+            const unsigned *p = prev + (size_t)w->cy * W + w->cx, *f = fbp + (size_t)w->cy * W + w->cx; size_t n = (size_t)w->cw * 4;
+            int a = 0, b = w->ch - 1;
+            while (a <= b && !memcmp(p + (size_t)a * W, f + (size_t)a * W, n)) a++;
+            if (a > b) continue;
+            while (b > a && !memcmp(p + (size_t)b * W, f + (size_t)b * W, n)) b--;
+            wy0[i] = w->cy + a; wy1[i] = w->cy + b;
+        }
+        for (int i = 0; i < WL_MAX; i++) if (wy1[i] >= 0) { struct win *w = &wins[i];
+            for (int y = wy0[i]; y <= wy1[i]; y++) memcpy(prev + (size_t)y * W + w->cx, fbp + (size_t)y * W + w->cx, (size_t)w->cw * 4); }
+        first = 0;
+        unsigned ns = cur && cur[0] == 0x5543544e ? __atomic_load_n(&cur[1], __ATOMIC_ACQUIRE) : 0;
+        int ncx = 0, ncy = 0, ncw = 0, nch = 0; if (ns && cur[2]) { ncx = (int)cur[3]; ncy = (int)cur[4]; ncw = cur[5] > 64 ? 64 : cur[5]; nch = cur[6] > 64 ? 64 : cur[6]; }
+        int cmoved = ns != cser || ncx != lcx || ncy != lcy;
+        for (int i = 0; i < WL_MAX; i++) {
+            struct win *w = &wins[i]; if (!w->used || !w->configured) continue;
+            int y0 = wy0[i], y1 = wy1[i], band = y1 >= 0;
+            int cin = cmoved && ((lcw && lcx < w->cx + w->cw && lcx + lcw > w->cx && lcy < w->cy + w->ch && lcy + lch > w->cy) || (ncw && ncx < w->cx + w->cw && ncx + ncw > w->cx && ncy < w->cy + w->ch && ncy + nch > w->cy));
+            if (!band && !cin && !w->dirty) continue;
+            win_bufs(w);
+            int b = !w->buf[0].busy ? 0 : !w->buf[1].busy ? 1 : -1; if (b < 0) continue;
+            unsigned *d = w->px + (size_t)b * w->bw * w->bh;
+            for (int y = 0; y < w->ch; y++) memcpy(d + (size_t)y * w->bw, prev + (size_t)(w->cy + y) * W + w->cx, (size_t)w->cw * 4);
+            if (ncw) blend_cursor(d, w->bw, w->bh, w->cx, w->cy, cur, ncx, ncy, ncw, nch);
+            w->buf[b].busy = 1; wl_surface_attach(w->s, w->buf[b].b, 0, 0);
+            if (w->dirty) wl_surface_damage_buffer(w->s, 0, 0, w->bw, w->bh);
+            else {
+                if (band) { int a0 = y0 < w->cy ? 0 : y0 - w->cy, a1 = (y1 >= w->cy + w->ch ? w->ch - 1 : y1 - w->cy); wl_surface_damage_buffer(w->s, 0, a0, w->bw, a1 - a0 + 1); }
+                if (lcw) wl_surface_damage_buffer(w->s, lcx - w->cx, lcy - w->cy, lcw, lch);
+                if (ncw) wl_surface_damage_buffer(w->s, ncx - w->cx, ncy - w->cy, ncw, nch);
+            }
+            w->dirty = 0; wl_surface_commit(w->s);
+        }
+        cser = ns; lcx = ncx; lcy = ncy; lcw = ncw; lch = nch;
+    }
+    kill(parent, SIGTERM);
+    return 0;
+}
+int main(int argc, char **argv)
+{
+    if (argc < 4) return 2;
+    int fd = atoi(argv[1]); W = atoi(argv[2]); H = atoi(argv[3]); if (argc > 4) ifd = atoi(argv[4]);
+    parent = getppid(); prctl(PR_SET_PDEATHSIG, SIGTERM); if (getppid() != parent) return 0;
+    struct stat st; size_t fbsz = (size_t)W * H * 4, cursz = 64 + 64 * 64 * 4, wlsz = 16 + WL_MAX * sizeof(struct wle);
+    int hascur = fstat(fd, &st) == 0 && (size_t)st.st_size >= fbsz + cursz, haswl = hascur && (size_t)st.st_size >= fbsz + cursz + wlsz;
+    const char *dm = getenv("NT_VIEW_DESKTOP"); if (dm && *dm && *dm != '0') haswl = 0;
+    if (!haswl) return desktop_main(fd);
+    fb = mmap(NULL, fbsz + cursz + wlsz, PROT_READ, MAP_SHARED, fd, 0); if (fb == MAP_FAILED) { perror("ntview-wl mmap"); return 1; }
+    prev = calloc((size_t)W * H, 4);
+    struct wl_display *dp = wl_display_connect(NULL); if (!dp) { fprintf(stderr, "ntview-wl: no wayland display\n"); return 1; }
+    wl_registry_add_listener(wl_display_get_registry(dp), &rl, NULL); wl_display_roundtrip(dp);
+    if (!comp || !shm || !wm) { fprintf(stderr, "ntview-wl: missing globals\n"); return 1; }
+    return seamless_main(fd, (volatile unsigned *)((char *)fb + fbsz), (volatile unsigned *)((char *)fb + fbsz + cursz), dp);
+}
