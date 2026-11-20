@@ -115,6 +115,12 @@ with open(os.path.join(os.path.dirname(out), 'registry.d', '10-mesa.db'), 'w') a
     vk = '\\Registry\\Machine\\SOFTWARE\\Khronos\\Vulkan\\Drivers'
     o.write('%s\t-\t1\t\n%s\t=C:\\windows\\system32\\lvp_icd.json\t4\t00000000\n' % (vk, vk))
 
+# GPU bridge ICD (gpu/nekovk.dll): enumerated before lvp_icd.json (05 < 10; the loader uses the first ICD that negotiates). Without NT_GPU nekovk
+# refuses to negotiate, so Vulkan apps get Lavapipe exactly as before.
+with open(os.path.join(os.path.dirname(out), 'registry.d', '05-nekovk.db'), 'w') as o:
+    vk = '\\Registry\\Machine\\SOFTWARE\\Khronos\\Vulkan\\Drivers'
+    o.write('%s\t-\t1\t\n%s\t=C:\\windows\\system32\\nekovk_icd.json\t4\t00000000\n' % (vk, vk))
+
 # fonts: Windows lists installed fonts as values of HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts ("<full name> (TrueType)" = file name); DirectWrite and GDI+
 # enumerate them from there. Built from the font files LiberNT installs (Windows/Fonts in its image list).
 try:

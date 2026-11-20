@@ -42,6 +42,12 @@ if os.path.isdir(mx):
     for f in os.listdir(mx):
         d = os.path.join(root, 'Windows', 'system32', f)
         if not os.path.lexists(d): os.symlink(os.path.join(mx, f), d)
+# GPU bridge (gpu/build.sh): the guest Vulkan ICD and its manifest, symlinked like the Mesa payload
+gd = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gpu', 'out')
+for f in ('nekovk.dll', 'nekovk_icd.json'):
+    if os.path.isfile(os.path.join(gd, f)):
+        d = os.path.join(root, 'Windows', 'system32', f)
+        if not os.path.lexists(d): os.symlink(os.path.join(gd, f), d)
 # 32-bit LLVMpipe ICD for SysWOW64 (Wow6432Node MSOGL -> mesa_llvmpipe.dll), built locally by payloads/mesa32/build-mesa.sh; replaces the softpipe-only fallback link
 m32 = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'payloads', 'mesa32', 'out', 'mesa_llvmpipe.dll')
 if os.path.isfile(m32) and os.path.isdir(os.path.join(root, 'Windows', 'SysWOW64')):
