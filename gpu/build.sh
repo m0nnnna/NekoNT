@@ -28,6 +28,7 @@ if [ -x $CC32 ] && [ -d $LIB32 ]; then
   printf '{"file_format_version":"1.0.0","ICD":{"library_path":"C:\\\\windows\\\\SysWOW64\\\\nekovk.dll","api_version":"1.3.0"}}\n' > out32/nekovk_icd.json
   $CC32 $CF32 -Wl,-entry,mainCRTStartup $LF32 -o ../tests/vkfill32.exe ../tests/vkfill.c $LL32
   $CC32 $CF32 -Wl,-entry,mainCRTStartup $LF32 -o ../tests/vkpresent32.exe ../tests/vkpresent.c -luser32 -lgdi32 $LL32
-  echo "gpu: out32/nekovk.dll, out32/nekovk_icd.json, tests/vkfill32.exe, tests/vkpresent32.exe"
+  $CC32 $CF32 -Wno-unused -Wl,-entry,WinMainCRTStartup,--subsystem,windows $LF32 -o ../tests/d3d9_32.exe ../tests/w11/d3d9.c -luser32 -lgdi32 $LL32   # 32-bit build of the w11 d3d9 test
+  echo "gpu: out32/nekovk.dll, out32/nekovk_icd.json, tests/vkfill32.exe, tests/vkpresent32.exe, tests/d3d9_32.exe"
 fi
 echo "gpu: ntgpu, out/nekovk.dll, out/nekovk_icd.json, tests/vkfill.exe, tests/vkpresent.exe"

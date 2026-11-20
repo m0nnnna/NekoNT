@@ -59,6 +59,15 @@ if os.path.isfile(m32) and os.path.isdir(os.path.join(root, 'Windows', 'SysWOW64
     if os.path.lexists(d): os.unlink(d)
     os.symlink(m32, d)
 
+# DXVK (opt-in, NT_DXVK=1, see dxvk_redirect in ntlayer.c): Proton-GE's DXVK DLLs symlinked into sysroot/dxvk/{x64,i386}, outside C:, so the
+# wined3d DLLs in system32/SysWOW64 stay the default
+dx = os.path.expanduser('~/.steam/steam/compatibilitytools.d/Proton-GE Latest/files/lib/wine/dxvk')
+dd = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sysroot', 'dxvk'); shutil.rmtree(dd, ignore_errors=True)
+for a, s in (('x64', 'x86_64-windows'), ('i386', 'i386-windows')):
+    for f in ('d3d9.dll', 'dxgi.dll', 'd3d11.dll', 'd3d10core.dll', 'd3d8.dll'):
+        if os.path.isfile(os.path.join(dx, s, f)):
+            os.makedirs(os.path.join(dd, a), exist_ok=True); os.symlink(os.path.realpath(os.path.join(dx, s, f)), os.path.join(dd, a, f))
+
 # registry: LiberNT's built hives (boot/bootdata, from its own hive INF files) are mounted by the hive engine (regcm.inc); copied, so a rebuild
 # of LiberNT does not change a running sysroot underneath. registry.db / registry.d/*.db are applied on top at start-up.
 hd = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sysroot', 'hives'); os.makedirs(hd, exist_ok=True)

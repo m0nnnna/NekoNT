@@ -33,6 +33,7 @@ static __thread unsigned long alt_lo, alt_hi;   /* this thread's sigaltstack (SS
 #include <sys/stat.h>
 #include <sys/random.h>
 #include <asm/prctl.h>
+#include <ctype.h>
 
 #define PR_SET_SYSCALL_USER_DISPATCH 59
 #define PR_SYS_DISPATCH_ON 1
@@ -331,17 +332,31 @@ static int resolve_ci(const char *root, const char *ntpath, char *out, size_t ou
     return 0;
 }
 
+/* NT_DXVK=1 (opt-in, ours): C:\Windows\system32\<x>.dll and SysWOW64\<x>.dll resolve to <sysroot>/dxvk/{x64,i386}/<x>.dll when that file exists
+   (mksysroot.py links Proton-GE's DXVK d3d9/dxgi/d3d11/d3d10core/d3d8 there). Unset: the wined3d DLLs in the image stay the default. */
+static int dxvk_redirect(const char *rel, char *out, size_t outsz)
+{
+    static int on = -1; if (on < 0) { const char *e = getenv("NT_DXVK"); on = e && *e && strcmp(e, "0"); }
+    if (!on) return 0;
+    while (*rel == '\\' || *rel == '/') rel++;
+    const char *arch = !strncasecmp(rel, "windows\\system32\\", 17) ? "x64" : !strncasecmp(rel, "windows\\syswow64\\", 17) ? "i386" : NULL;
+    if (!arch || strpbrk(rel + 17, "\\/") || strlen(rel + 17) > 64) return 0;
+    char f[80]; int i; for (i = 0; rel[17 + i]; i++) f[i] = tolower((unsigned char)rel[17 + i]); f[i] = 0;
+    snprintf(out, outsz, "%s/dxvk/%s/%s", sysroot, arch, f);
+    return access(out, F_OK) == 0;
+}
 static int nt_to_host(const char *nt, char *out, size_t outsz)
 {
     char root[1024]; snprintf(root, sizeof root, "%s/c", sysroot);
     const char *p = nt;
     if (!strncmp(p, "\\??\\", 4)) p += 4;
-    else if (!strncmp(p, "\\SystemRoot\\", 12)) { char t[1024]; snprintf(t, sizeof t, "windows\\%s", p + 12); return resolve_ci(root, t, out, outsz); }
+    else if (!strncmp(p, "\\SystemRoot\\", 12)) { char t[1024]; snprintf(t, sizeof t, "windows\\%s", p + 12); if (dxvk_redirect(t, out, outsz)) return 0; return resolve_ci(root, t, out, outsz); }
     else if (!strncasecmp(p, "\\DosDevices\\", 12)) p += 12;
     if (p[0] && p[1] == ':') {   /* NT_DRIVE_<letter>=/host/dir maps another drive letter onto a host directory (C: stays the sysroot) */
         char ev[16]; snprintf(ev, sizeof ev, "NT_DRIVE_%c", p[0] >= 'a' && p[0] <= 'z' ? p[0] - 32 : p[0]);
         const char *hd = getenv(ev); if (hd && *hd && ev[9] != 'C') snprintf(root, sizeof root, "%s", hd);
         p += 2;
+        if (!hd || !*hd || ev[9] == 'C') { if (dxvk_redirect(p, out, outsz)) return 0; }
     }
     return resolve_ci(root, p, out, outsz);
 }
