@@ -1677,6 +1677,7 @@ static void nt_tmap_set(u32 tid, u64 fs, u64 gs, int del)
 }
 static void nt_tmap_self(u64 gs, int del) { u64 fs = 0; syscall(SYS_arch_prctl, ARCH_GET_FS, &fs); nt_tmap_set((u32)syscall(SYS_gettid), fs, gs, del); }
 static int nt_baton_enter(void); static void nt_baton_leave(int took);
+static NTSTATUS ntgpu_syscall(struct sc *c);   /* gpu.inc: private service 0xFEE (GPU bridge transport) */
 extern char nt_stub_start[], nt_stub_end[];
 __asm__(".data\n.globl nt_fs_base\nnt_fs_base: .quad 0\n.globl nt_gs_base\nnt_gs_base: .quad 0\n"
         ".globl nt_tm_tid\n.align 64\nnt_tm_tid: .fill 4096,4,0\n.globl nt_tm_fs\nnt_tm_fs: .fill 4096,8,0\n.globl nt_tm_gs\nnt_tm_gs: .fill 4096,8,0\n"
@@ -1798,6 +1799,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
     const char *name = id < 8192 && sysnames[id] ? sysnames[id] : "NtUnknown";
     NTSTATUS st; u64 kret = 0; int kdone = 0;
     if (id >= 0x1000) { if (!getenv("NT_WIN32K")) st = (NTSTATUS)0xC000001C; else { sud_selector = BLOCK; st = ntk_syscall(id, c.a, &kret); sud_selector = ALLOW; if (st == 0) { kdone = 1; } } }
+    else if (id == 0xFEE) st = ntgpu_syscall(&c);
     else { h_cursys = name; h_cursp = sp; h_allocfail = 0; st = do_syscall(name, &c, uc); if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
     if (st == (NTSTATUS)0x7fffffff) { if (trace) fprintf(stderr, "[sys] %s -> context switch rip=%#llx\n", name, (unsigned long long)r[REG_RIP]); }
     else {
@@ -2034,6 +2036,7 @@ static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx)
     jobs_on_exit(); _exit(139);
 }
 #include "ntk.inc"
+#include "gpu.inc"      /* GPU bridge transport: guest Vulkan ICD (gpu/nekovk.dll) <-> host replayer (gpu/ntgpu.c) */
 #include "threads.inc"
 static void excall_dump(void)
 {
