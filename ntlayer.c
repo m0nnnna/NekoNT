@@ -1735,16 +1735,29 @@ static void prof_start(void)
     struct sigevent ev; memset(&ev, 0, sizeof ev); ev.sigev_notify = SIGEV_SIGNAL; ev.sigev_signo = SIGPROF; timer_t tm;
     if (timer_create(CLOCK_PROCESS_CPUTIME_ID, &ev, &tm) == 0) { struct itimerspec it = { { 0, 2000000 }, { 0, 2000000 } }; timer_settime(tm, 0, &it, NULL); write(2, "[prof] on\n", 10); }
 }
+/* NT_SCSTAT=1: cumulative per-service counts of the syscalls that took the baton, on stderr every 10 s (services seen more than 1500 times),
+   then fast:N = the calls ut_fast served without it. Every id of both tables (win32k ids are 0x1000+; an unnamed one prints as w32k#id). */
+static void nt_scstat(u32 id, int fast)
+{
+    static u32 cnt[8192], nfast; static time_t last; static int on = -1; if (on < 0) on = getenv("NT_SCSTAT") != NULL; if (!on) return;
+    __atomic_add_fetch(fast ? &nfast : &cnt[id & 8191], 1, __ATOMIC_RELAXED); time_t t = time(0), l = __atomic_load_n(&last, __ATOMIC_RELAXED);
+    if (t - l < 10 || !__atomic_compare_exchange_n(&last, &l, t, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    static char b[32768]; int n = 0;
+    for (int i = 0; i < 8192 && n < (int)sizeof b - 128; i++) { u32 c = __atomic_load_n(&cnt[i], __ATOMIC_RELAXED); if (c <= 1500) continue;
+        if (sysnames[i]) n += snprintf(b + n, sizeof b - n, "%s:%u ", sysnames[i], c); else n += snprintf(b + n, sizeof b - n, "%s#%x:%u ", i >= 0x1000 ? "w32k" : "nt", i, c); }
+    n += snprintf(b + n, sizeof b - n, "fast:%u\n", __atomic_load_n(&nfast, __ATOMIC_RELAXED)); write(2, "[scstat] ", 9); write(2, b, n);
+}
+static int ut_fast(u32 id, greg_t *r);   /* threads.inc: the hot synchronisation services, served without the baton */
 static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
 {
     ucontext_t *uc = ctx; greg_t *r = uc->uc_mcontext.gregs;
     sud_selector = ALLOW;
+    { u32 id0 = (u32)r[REG_RAX]; if (ut_fast(id0, r)) { nt_scstat(id0, 1); sud_selector = BLOCK; return; } nt_scstat(id0, 0); }
     int took = nt_baton_enter();   /* guest user code runs without the baton; every syscall takes it (NtCallbackReturn longjmps out still holding it) */
     ut_note_regs(r);
     ut_preempt();
     u64 save_sb = *(u64 *)(teb + 8), save_sl = *(u64 *)(teb + 0x10); user_sb = save_sb; user_sl = save_sl; if (alt_hi) { *(u64 *)(teb + 8) = alt_hi; *(u64 *)(teb + 0x10) = alt_lo; }
     u32 id = (u32)r[REG_RAX];
-    { static u32 cnt[2048]; static time_t last; static int on=-1; if (on<0) on=getenv("NT_SCSTAT")!=NULL; if (on) { cnt[id&2047]++; time_t t=time(0); if (t-last>=10) { last=t; char b[8192]; int n=0; for (int i=0;i<2048;i++) if (cnt[i]>1500) n+=snprintf(b+n,sizeof b-n,"%s:%u ",sysnames[i]?sysnames[i]:"?",cnt[i]); n+=snprintf(b+n,sizeof b-n,"\n"); write(2,"[scstat] ",9); write(2,b,n); } } }
     if (getenv("NT_ENTRY")) { char b[80]; int n = snprintf(b, sizeof b, "ENTRY id=%#x rip=%#llx rsp=%#llx\n", id, (unsigned long long)r[REG_RIP], (unsigned long long)r[REG_RSP]); write(2, b, n); }
     { extern void wle_arm_ext(u64); static int wa = -1; if (wa < 0) wa = getenv("NT_WATCHLE32") != NULL; if (wa && teb && *(u64 *)(teb + 0x1488)) wle_arm_ext((u64)teb); }
     { extern void wrd_arm_ext(u64); if (teb && *(u64 *)(teb + 0x1488)) wrd_arm_ext((u64)teb); }

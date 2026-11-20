@@ -5,13 +5,13 @@
    Included after ntk.inc; ut_syscall() is called first thing from do_syscall().
    Services: NtCreateThread / NtCreateThreadEx (this process), NtTerminateThread, Suspend/Resume, OpenThread, QueryInformationThread, Alert/WaitForAlertByThreadId,
    NtYieldExecution, NtDelayExecution, and real blocking NtWaitForSingleObject/MultipleObjects (events, semaphores, mutants with owners, threads) once a second thread exists. */
-struct uthread { greg_t *volatile regs; u32 tid; u8 *teb; volatile int exited; u32 status; volatile int alert; volatile int suspended; volatile int kill_req; int is_main; struct nthread *nth; u8 ctx[0x4d0]; u8 itcb[0x28]; };
+struct uthread { greg_t *volatile regs; u32 tid; u8 *teb; volatile int exited; u32 status; volatile int alert; volatile int suspended; volatile int kill_req; volatile int fw; int is_main; struct nthread *nth; u8 ctx[0x4d0]; u8 itcb[0x28]; };
 #define UT_MAX 1024
 static struct uthread *uthreads[UT_MAX]; static int nuthreads;
 static u32 ut_next_tid;
 static i64 ut_slice_start;
 static u32 ut_cur_tid(void) { u64 t; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(t)); return (u32)t; }
-static struct uthread *ut_by_tid(u32 tid) { for (int i = 0; i < nuthreads; i++) if (uthreads[i]->tid == tid) return uthreads[i]; return NULL; }
+static struct uthread *ut_by_tid(u32 tid) { for (int i = 0, n = __atomic_load_n(&nuthreads, __ATOMIC_ACQUIRE); i < n; i++) if (uthreads[i]->tid == tid) return uthreads[i]; return NULL; }
 static struct uthread *ut_cur(void) { return ut_by_tid(ut_cur_tid()); }
 static struct uthread *ut_of_handle(struct handle *h) { return h && h->type == H_THREAD && h->attrs == 0x55544852 ? (struct uthread *)h->base : NULL; }
 /* guest register snapshot of each thread's current syscall (for the SIGUSR2 thread dump) */
@@ -74,7 +74,7 @@ static void stackon_dump(const u8 *buf, u32 len)
 static void ut_register_main(void)
 {
     if (nuthreads) return; ntk_threads_register_main();
-    struct uthread *m = calloc(1, sizeof *m); m->tid = ut_cur_tid(); m->teb = teb; m->is_main = 1; m->nth = ntk_tls_me; uthreads[nuthreads++] = m; ut_alive = 1; ut_next_tid = (u32)NTID(getpid()) + 4;
+    struct uthread *m = calloc(1, sizeof *m); m->tid = ut_cur_tid(); m->teb = teb; m->is_main = 1; m->nth = ntk_tls_me; uthreads[nuthreads] = m; __atomic_store_n(&nuthreads, nuthreads + 1, __ATOMIC_RELEASE); ut_alive = 1; ut_next_tid = (u32)NTID(getpid()) + 4;
     ut_slice_start = ntk_now100();
 }
 void ut_exit(u32 status);
@@ -95,7 +95,7 @@ static void ut_preempt(void)
 }
 /* block until kicked (see ntk_sleep) or for the next backoff step: 1 ms, doubling up to cap (NT_WAITCAP us, default 16 ms) and never past a deadline.
    The caller has registered what it waits on with ntk_watch*; the thread's own kill/suspend words are added here. */
-static void ut_sleep_bo(i64 *bo, int timed, i64 deadline, i64 cap)
+static void ut_sleep_bo_nx(i64 *bo, int timed, i64 deadline, i64 cap)   /* without acting on a kill request (the caller must unlink itself first) */
 {
     static i64 wcap = -1; if (wcap < 0) { const char *e = getenv("NT_WAITCAP"); wcap = e ? atoll(e) : 16000; if (wcap < 100) wcap = 100; }
     if (cap <= 0 || cap > wcap) cap = wcap;
@@ -103,7 +103,11 @@ static void ut_sleep_bo(i64 *bo, int timed, i64 deadline, i64 cap)
     if (timed) { i64 left = (deadline - ntk_now100() + 9) / 10; if (left < us) us = left > 0 ? left : 1; }
     struct uthread *u = ut_cur(); if (u) { ntk_watch((const void *)&u->kill_req); ntk_watch((const void *)&u->suspended); }
     ntk_sleep(us); ut_slice_start = ntk_now100();
-    if (u && u->kill_req && !u->is_main) ut_exit(0xC000013A);
+}
+static void ut_sleep_bo(i64 *bo, int timed, i64 deadline, i64 cap)
+{
+    ut_sleep_bo_nx(bo, timed, deadline, cap);
+    struct uthread *u = ut_cur(); if (u && u->kill_req && !u->is_main) ut_exit(0xC000013A);
 }
 /* user-mode preemption. ut_preempt only runs on syscalls, so guest code that spins without any (Firefox's Socket Thread at shutdown: IsNetTearingDown()
    makes DoPollIteration skip Poll(), and the loop only takes uncontended SRW locks/critical sections) keeps the baton forever and starves the thread
@@ -214,7 +218,7 @@ static NTSTATUS ut_create(u64 *phandle, u64 *cid, const u8 *ctx, const u8 *itcb,
         wow_init_teb32(tb, s32, s32 + ssz, (u32)NTID(getpid()), ut->tid); }
         if (ut_wow_stk) { u64 top64 = *(u64 *)(tb + 0x08); wow_init_cpu(tb, &top64, (u32)(u64)find_export(ntdll32_img, "RtlUserThreadStart"), ut_wow_start, ut_wow_arg, (u32)(u64)(s32 + ssz - 12)); *(u64 *)(tb + 0x08) = top64; }
         ut_wow_stk = NULL; }
-    ut->nth->sel = BLOCK; snprintf(ut->nth->name, sizeof ut->nth->name, "user"); uthreads[nuthreads++] = ut; ut_alive++; ntk_nthreads++;
+    ut->nth->sel = BLOCK; snprintf(ut->nth->name, sizeof ut->nth->name, "user"); uthreads[nuthreads] = ut; __atomic_store_n(&nuthreads, nuthreads + 1, __ATOMIC_RELEASE);   /* read without the baton (ut_fast) */ ut_alive++; ntk_nthreads++;
     ut_spin_monitor_start();
     struct ut_start *s = malloc(sizeof *s); s->ut = ut; s->nth = ut->nth;
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20);
@@ -331,17 +335,102 @@ static NTSTATUS ut_wait(u32 cnt, u64 *hs, int any, i64p tmo)
         ut_sleep_bo(&bo, dtimed, dl, cap);
     }
 }
-/* keyed events (critical sections under contention): Wait blocks until a Release for the same key pairs with it, and Release blocks until a waiter is there */
-/* Slots are per key while anyone is inside Wait/Release for it (users > 0) and are recycled afterwards. The old fixed 256-entry table aliased every
-   key past the 256th onto slot 0, so a critical-section release could grant a waiter of a DIFFERENT critical section: two threads inside one CS
-   (Wow.exe heap corruption / LoadSectorTable failures once its worker threads had contended on >256 distinct CSs). */
-struct kev { u64 key; int waiters, grants, users; }; static struct kev kevs[4096]; static int nkevs;
-static struct kev *kev_get(u64 key)
+/* ---- baton-free synchronisation (the hottest services: they run from sigsys_handler before the baton, see ut_fast) ----
+   Every uthread has one futex word fw. Whatever should wake a thread (an alert, a keyed-event partner, NtTerminateThread) changes the state first,
+   then bumps fw and FUTEX_WAKEs it (ut_poke). A waiter reads fw, checks its condition, and sleeps only while fw still holds what it read. Holding the
+   baton (NT_SERIAL=1, nested entries) the same code sleeps in ut_sleep_bo_nx watching &fw instead, and a baton-holding poke also ntk_kicks &fw;
+   a poke without the baton cannot kick, so such a sleeper sees it at its next backoff step (<= NT_WAITCAP). */
+static void ut_poke(struct uthread *u)
 {
-    int fr = -1; for (int i = 0; i < nkevs; i++) { if (kevs[i].users && kevs[i].key == key) return &kevs[i]; if (fr < 0 && !kevs[i].users) fr = i; }
-    if (fr < 0) { if (nkevs == 4096) { fprintf(stderr, "[ut] keyed event table full\n"); _exit(70); } fr = nkevs++; }
-    { static u64 nk; if (!(++nk & (nk - 1)) && nk >= 64 && getenv("NT_KEVLOG")) fprintf(stderr, "[ut] keyed event: %llu key bindings, %d slots\n", (unsigned long long)nk, nkevs); }
-    kevs[fr].key = key; kevs[fr].waiters = kevs[fr].grants = 0; return &kevs[fr];
+    __atomic_add_fetch(&u->fw, 1, __ATOMIC_SEQ_CST); syscall(SYS_futex, &u->fw, FUTEX_WAKE_PRIVATE, 0x7fffffff, NULL, NULL, 0);
+    if (ntk_held) ntk_kick((const void *)&u->fw);
+}
+/* a pending NtTerminateThread of this (non-main) thread: exit now (takes the baton for ut_exit) */
+static void ut_kill_check(struct uthread *u) { if (u->kill_req && !u->is_main) { if (!ntk_held) nt_baton_enter(); ut_exit(0xC000013A); } }
+/* sleep while fw == seq, at most until the deadline */
+static void ut_fw_wait(struct uthread *u, int seq, int timed, i64 deadline, i64 *bo)
+{
+    if (ntk_held) { if (!ut_multi()) { usleep(1000); return; } ntk_watch_reset(); ntk_watch((const void *)&u->fw); ut_sleep_bo_nx(bo, timed, deadline, 0); return; }
+    struct timespec ts, *tp = NULL;
+    if (timed) { i64 left = deadline - ntk_now100(); if (left <= 0) return; ts.tv_sec = left / 10000000; ts.tv_nsec = (left % 10000000) * 100; tp = &ts; }
+    syscall(SYS_futex, &u->fw, FUTEX_WAIT_PRIVATE, seq, tp, NULL, 0);
+}
+/* NtWaitForAlertByThreadId: the alert is a sticky per-thread bit, consumed by the wait that sees it (KeWaitForAlertByThreadId, LiberNT ntos/ke/waitobj.c) */
+static NTSTATUS ut_wait_alert(struct uthread *u, i64p tmo)
+{
+    i64 deadline; int timed = tmo_deadline(tmo, &deadline);
+    for (i64 bo = 0;;) {
+        int seq = __atomic_load_n(&u->fw, __ATOMIC_SEQ_CST);
+        if (__atomic_exchange_n(&u->alert, 0, __ATOMIC_SEQ_CST)) return ST_OK;
+        ut_kill_check(u);
+        if (tmo && *tmo == 0) return (NTSTATUS)0x102;
+        if (timed && ntk_now100() >= deadline) return (NTSTATUS)0x102;
+        if (!ut_multi() && !timed) return (NTSTATUS)0x102;        /* nothing could ever alert us */
+        ut_fw_wait(u, seq, timed, deadline, &bo);
+    }
+}
+static NTSTATUS ut_alert_tid(u32 tid)
+{
+    struct uthread *u = ut_by_tid(tid); if (!u) return (NTSTATUS)0xC000000B;
+    __atomic_store_n(&u->alert, 1, __ATOMIC_SEQ_CST); ut_poke(u); return ST_OK;
+}
+/* keyed events (critical sections / SRW locks under contention): not one event but a meeting place. A thread arrives naming a key and leaves as soon as
+   a thread arrives from the other side naming the same key; Wait blocks until a Release pairs with it and Release blocks until a waiter is there.
+   Lifted from LiberNT ntos/ex/exevent.c (ExpMeetOnKeyedEvent): hashed buckets, each with a lock and FIFO lists of waiter and releaser blocks that live
+   on the arriving thread's stack. The handle is not looked at (keys are process-wide addresses, as before). */
+#define KEV_NB 256
+struct kwb { struct kwb *next; u64 key; struct uthread *u; volatile int done; };
+static struct { pthread_mutex_t m; struct kwb *l[2]; } kev_b[KEV_NB];   /* l[0] waiters, l[1] releasers; zero = PTHREAD_MUTEX_INITIALIZER */
+static int kwb_unlink(struct kwb **pp, struct kwb *w) { for (; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; return 1; } return 0; }
+static NTSTATUS ut_kev_meet(struct uthread *u, u64 key, int rel, i64p tmo)
+{
+    i64 deadline; int timed = tmo_deadline(tmo, &deadline);
+    unsigned b = (unsigned)((key >> 1) % KEV_NB);
+    pthread_mutex_lock(&kev_b[b].m);
+    for (struct kwb **pp = &kev_b[b].l[!rel]; *pp; pp = &(*pp)->next)
+        if ((*pp)->key == key) {   /* the partner's block is on its stack: read what we need before marking it done */
+            struct kwb *p = *pp; struct uthread *pu = p->u; *pp = p->next; __atomic_store_n(&p->done, 1, __ATOMIC_SEQ_CST);
+            pthread_mutex_unlock(&kev_b[b].m); ut_poke(pu); return ST_OK; }
+    if ((tmo && *tmo == 0) || (!ut_multi() && !timed)) { pthread_mutex_unlock(&kev_b[b].m); return (NTSTATUS)0x102; }   /* nobody could ever pair with us */
+    struct kwb me = { NULL, key, u, 0 }, **tail = &kev_b[b].l[rel]; while (*tail) tail = &(*tail)->next; *tail = &me;
+    pthread_mutex_unlock(&kev_b[b].m);
+    for (i64 bo = 0;;) {
+        int seq = __atomic_load_n(&u->fw, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&me.done, __ATOMIC_SEQ_CST)) return ST_OK;
+        int killed = u->kill_req && !u->is_main;
+        if (killed || (timed && ntk_now100() >= deadline)) {
+            /* the wait ends on its own terms; the partner may have taken the block meanwhile (it marks it done under the lock) */
+            pthread_mutex_lock(&kev_b[b].m); int listed = kwb_unlink(&kev_b[b].l[rel], &me); pthread_mutex_unlock(&kev_b[b].m);
+            if (!listed) return ST_OK;
+            ut_kill_check(u); return (NTSTATUS)0x102; }
+        ut_fw_wait(u, seq, timed, deadline, &bo);
+    }
+}
+/* NtQueryPerformanceCounter: CLOCK_MONOTONIC at 10 MHz (the same clock as ntk_now100 and KeQueryPerformanceCounter) */
+static NTSTATUS ut_qpc(u64 *cnt, u64 *freq) { *cnt = (u64)ntk_now100(); if (freq) *freq = 10000000; return ST_OK; }
+/* called first thing in sigsys_handler, without the baton: returns 1 when the syscall was served. Only for registered NT threads in parallel mode,
+   not holding the baton; everything else (and the first calls before any uthread exists) takes the normal path, which runs the same functions. */
+static u32 ut_fid[5] = { ~0u, ~0u, ~0u, ~0u, ~0u };
+static void ut_fast_init(void)
+{
+    static const char *nm[5] = { "NtQueryPerformanceCounter", "NtAlertThreadByThreadId", "NtWaitForAlertByThreadId", "NtWaitForKeyedEvent", "NtReleaseKeyedEvent" };
+    for (u32 i = 0; i < 0x1000; i++) if (sysnames[i]) for (int k = 0; k < 5; k++) if (!strcmp(sysnames[i], nm[k])) ut_fid[k] = i;
+}
+static int ut_fast(u32 id, greg_t *r)
+{
+    static int on = -1; if (on < 0) { on = ntk_par() && !getenv("NT_NOFAST"); if (on) ut_fast_init(); }
+    if (!on || ntk_held || !__atomic_load_n(&nuthreads, __ATOMIC_ACQUIRE)) return 0;
+    int k = 0; while (k < 5 && ut_fid[k] != id) k++; if (k == 5) return 0;
+    static __thread struct uthread *me; if (!me) me = ut_cur(); if (!me) return 0;
+    u64 a0 = r[REG_R10], a1 = r[REG_RDX], a3 = r[REG_R9]; NTSTATUS st;
+    ut_kill_check(me);
+    switch (k) {
+    case 0: st = ut_qpc((u64 *)a0, (u64 *)a1); break;
+    case 1: st = ut_alert_tid((u32)a0); break;
+    case 2: st = ut_wait_alert(me, (i64p)a1); break;
+    default: st = ut_kev_meet(me, a1, k == 4, (i64p)a3); break;
+    }
+    r[REG_RAX] = (greg_t)(u32)st; return 1;
 }
 /* I/O completion ports: a FIFO of {Key, ApcContext, Status, Information} packets; only NtSetIoCompletion queues packets (no file I/O is ever completed through a port).
    Firefox's sandbox broker (Chromium BrokerServicesBase::Init) creates one for its job-event thread and refuses to start without it. */
@@ -415,7 +504,7 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
         struct handle *h = h_get(UA(0)); u32 status = (u32)UA(1);
         if (UA(0) == 0 || (h && h == &htab[MAXH-2])) { ut_register_main(); ut_exit(status); return 0; }     /* NULL and the -2 pseudo handle both mean the calling thread */
         struct uthread *u = ut_of_handle(h);
-        if (u) { if (u->tid == ut_cur_tid()) ut_exit(status); u->status = status; u->kill_req = 1; u->suspended = 0; ntk_kick((const void *)&u->kill_req); return ST_OK; }
+        if (u) { if (u->tid == ut_cur_tid()) ut_exit(status); u->status = status; u->kill_req = 1; u->suspended = 0; ntk_kick((const void *)&u->kill_req); ut_poke(u); return ST_OK; }
         if (!nuthreads) { *handled = 0; return 0; }                         /* single-threaded old behaviour */
         return ST_INVALID_HANDLE; }
     if (!strcmp(name, "NtResumeThread") || !strcmp(name, "NtSuspendThread")) {
@@ -444,24 +533,16 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
         if (!u) u = ut_cur();
         if (cls == 0) { if (len < 48) return ST_INFO_LEN; memset(buf, 0, 48); *(u32 *)buf = u && u->exited ? u->status : 0x103; *(u64 *)(buf + 8) = u ? (u64)u->teb : 0; *(u64 *)(buf + 16) = NTID(getpid()); *(u64 *)(buf + 24) = u ? u->tid : 0; *(u32 *)(buf + 0x20) = 0; *(u32 *)(buf + 0x24) = 8; if (ret) *ret = 48; return ST_OK; }
         *handled = 0; return 0; }
-    if (!strcmp(name, "NtAlertThreadByThreadId")) { ut_register_main(); struct uthread *u = ut_by_tid((u32)UA(0)); if (!u) return (NTSTATUS)0xC000000B; u->alert = 1; ntk_kick((const void *)&u->alert); return ST_OK; }
-    if (!strcmp(name, "NtWaitForAlertByThreadId")) {
-        ut_register_main(); struct uthread *u = ut_cur(); if (!u) return ST_OK; i64p tmo = (i64p)UA(1); i64 deadline; int timed = tmo_deadline(tmo, &deadline);
-        for (i64 bo = 0;;) { if (u->alert) { u->alert = 0; return ST_OK; } if (tmo && *tmo == 0) return (NTSTATUS)0x102; if (timed && ntk_now100() >= deadline) return (NTSTATUS)0x102;
-            if (!ut_multi() && !timed) return (NTSTATUS)0x102;        /* nothing could ever alert us */
-            if (ut_multi()) { ntk_watch_reset(); ntk_watch((const void *)&u->alert); ut_sleep_bo(&bo, timed, deadline, 0); } else usleep(1000); } }
+    /* the hot synchronisation services: normally served by ut_fast before the baton; this is the same code for the calls that come here
+       (NT_SERIAL=1, a thread holding the baton, threads not registered yet) */
+    if (!strcmp(name, "NtAlertThreadByThreadId")) { ut_register_main(); return ut_alert_tid((u32)UA(0)); }
+    if (!strcmp(name, "NtWaitForAlertByThreadId")) { ut_register_main(); struct uthread *u = ut_cur(); if (!u) return ST_OK; return ut_wait_alert(u, (i64p)UA(1)); }
     if (!strcmp(name, "NtCreateKeyedEvent") || !strcmp(name, "NtOpenKeyedEvent")) { int i = h_alloc(H_OTHER); htab[i].fd = -1; snprintf(htab[i].path, sizeof htab[i].path, "keyedevent"); *(u64 *)UA(0) = I2H(i); return ST_OK; }
     if (!strcmp(name, "NtWaitForKeyedEvent") || !strcmp(name, "NtReleaseKeyedEvent")) {
-        int rel = !strcmp(name, "NtReleaseKeyedEvent"); u64 key = UA(1); i64p tmo = (i64p)UA(3); i64 deadline; int timed = tmo_deadline(tmo, &deadline); ut_register_main(); struct kev *e = kev_get(key); e->users++;
-        if (trace) fprintf(stderr, "[ut] keyed %s key=%#lx tmo=%s%ld multi=%d\n", rel ? "release" : "wait", key, tmo ? "" : "null ", tmo ? (long)*tmo : 0L, ut_multi());
-        if (!rel) { e->waiters++; ntk_kick(e); }
-        for (i64 bo = 0;;) {
-            if (!rel) { if (e->grants > 0) { e->grants--; e->waiters--; ntk_kick(e); e->users--; return ST_OK; } }
-            else if (e->waiters - e->grants > 0) { e->grants++; ntk_kick(e); e->users--; return ST_OK; }
-            if (tmo && *tmo == 0) { if (!rel) e->waiters--; e->users--; return (NTSTATUS)0x102; }
-            if (timed && ntk_now100() >= deadline) { if (!rel) e->waiters--; e->users--; return (NTSTATUS)0x102; }
-            if (!ut_multi() && !timed) { if (!rel) e->waiters--; e->users--; return (NTSTATUS)0x102; }     /* nobody could ever pair with us */
-            if (ut_multi()) { ntk_watch_reset(); ntk_watch(e); ut_sleep_bo(&bo, timed, deadline, 0); } else usleep(1000); } }
+        int rel = !strcmp(name, "NtReleaseKeyedEvent"); ut_register_main(); struct uthread *u = ut_cur();
+        if (trace) fprintf(stderr, "[ut] keyed %s key=%#lx tmo=%s%ld multi=%d\n", rel ? "release" : "wait", (unsigned long)UA(1), UA(3) ? "" : "null ", UA(3) ? (long)*(i64p)UA(3) : 0L, ut_multi());
+        if (!u) { static struct uthread anon; anon.is_main = 1; u = &anon; }   /* not an NT thread: no kill request can reach it; shares one wake word */
+        return ut_kev_meet(u, UA(1), rel, (i64p)UA(3)); }
     if (!strcmp(name, "NtYieldExecution")) { if (ut_multi()) ut_yield(); return ST_OK; }
     if (!strcmp(name, "NtDelayExecution")) {
         if (!ut_multi()) { *handled = 0; return 0; }
