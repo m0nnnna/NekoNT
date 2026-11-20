@@ -12,7 +12,9 @@ static PFN_vkGetInstanceProcAddr gipa;
 static LRESULT CALLBACK wp(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcA(h, m, w, l); }
 int main(void){
   WNDCLASSA wc={0}; wc.lpfnWndProc=wp; wc.hInstance=GetModuleHandleA(0); wc.lpszClassName="vkp"; wc.hCursor=LoadCursor(0,IDC_ARROW); RegisterClassA(&wc);
-  HWND hw=CreateWindowA("vkp","vkpresent",WS_OVERLAPPEDWINDOW,40,40,336,279,0,0,wc.hInstance,0);
+  RECT wr={0,0,320,240}; if(getenv("VKP_SIZE")) sscanf(getenv("VKP_SIZE"),"%ldx%ld",&wr.right,&wr.bottom);   /* VKP_SIZE=WxH client size (default 320x240) */
+  AdjustWindowRect(&wr,WS_OVERLAPPEDWINDOW,FALSE);
+  HWND hw=CreateWindowA("vkp","vkpresent",WS_OVERLAPPEDWINDOW,40,40,wr.right-wr.left,wr.bottom-wr.top,0,0,wc.hInstance,0);
   if(!hw){printf("FAIL CreateWindow\n");return 1;}
   ShowWindow(hw,SW_SHOW); UpdateWindow(hw);
   HMODULE vk=LoadLibraryA("vulkan-1.dll"); if(!vk){printf("FAIL no vulkan-1.dll\n");return 1;}
@@ -54,7 +56,7 @@ int main(void){
   VkCommandPoolCreateInfo pc={VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,0,VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,gq}; VkCommandPool pool; CK(vkCreateCommandPool(dev,&pc,0,&pool));
   VkCommandBufferAllocateInfo ca={VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,0,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1}; VkCommandBuffer cb; CK(vkAllocateCommandBuffers(dev,&ca,&cb));
   VkSemaphoreCreateInfo sm={VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; VkSemaphore acq,done; CK(vkCreateSemaphore(dev,&sm,0,&acq)); CK(vkCreateSemaphore(dev,&sm,0,&done));
-  const int frames=8;
+  const int frames=getenv("VKP_FRAMES")&&atoi(getenv("VKP_FRAMES"))>1?atoi(getenv("VKP_FRAMES")):8;   /* VKP_FRAMES=N: sustained present load (nekovk stats) */
   for(int f=0;f<frames;f++){
     MSG msg; while(PeekMessageA(&msg,0,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageA(&msg);}
     uint32_t idx; CK(vkAcquireNextImageKHR(dev,swc,UINT64_MAX,acq,0,&idx));
@@ -72,7 +74,7 @@ int main(void){
     VkSubmitInfo si={VK_STRUCTURE_TYPE_SUBMIT_INFO,0,1,&acq,&ws,1,&cb,1,&done}; CK(vkQueueSubmit(q,1,&si,0));
     VkResult pres; VkPresentInfoKHR pi={VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,0,1,&done,1,&swc,&idx,&pres}; CK(vkQueuePresentKHR(q,&pi));
     CK(vkQueueWaitIdle(q));   /* the command buffer is reused next frame */
-    printf("frame %d image %u present %d\n",f,idx,pres);
+    if(f<8||f==frames-1) printf("frame %d image %u present %d\n",f,idx,pres);
   }
   HDC dcw=GetDC(hw); COLORREF px=GetPixel(dcw,caps.currentExtent.width/2,caps.currentExtent.height/2); ReleaseDC(hw,dcw);
   int ok=px==RGB(0x20,0xC0,0x40);

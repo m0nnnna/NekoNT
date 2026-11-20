@@ -336,6 +336,7 @@ struct wswap {
     VkImage img[SC_MAX]; VkDeviceMemory imem[SC_MAX];
     VkBuffer rb; VkDeviceMemory rbmem; void *map;   /* readback buffer in the shared heap: present is synchronous, so one serves all images */
     VkCommandPool pool; VkCommandBuffer cb[SC_MAX]; VkFence fence;
+    HBITMAP dib; HDC mdc; void *bits;   /* persistent DIB section the readback is copied into, BitBlt'd to the window (see present1) */
 };
 static int memtype(VkPhysicalDevice pd, uint32_t bits, VkMemoryPropertyFlags want)
 {
@@ -346,6 +347,8 @@ static int memtype(VkPhysicalDevice pd, uint32_t bits, VkMemoryPropertyFlags wan
 static void sc_free(struct wswap *s)
 {
     VkDevice d = s->dev;
+    if (s->mdc) DeleteDC(s->mdc);
+    if (s->dib) DeleteObject(s->dib);
     if (s->fence) G_vkDestroyFence(d, s->fence, NULL);
     if (s->pool) { W_vkFreeCommandBuffers(d, s->pool, s->n, s->cb); G_vkDestroyCommandPool(d, s->pool, NULL); }
     if (s->rb) G_vkDestroyBuffer(d, s->rb, NULL);
@@ -408,6 +411,9 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkCreateSwapchainKHR(VkDevice d, const VkSwapch
     }
     VkFenceCreateInfo fc = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     SCK(G_vkCreateFence(d, &fc, NULL, &s->fence));
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), (LONG)s->w, -(LONG)s->h, 1, 32, BI_RGB } };
+    s->dib = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &s->bits, NULL, 0); s->mdc = CreateCompatibleDC(NULL);
+    if (!s->dib || !s->mdc || !SelectObject(s->mdc, s->dib)) { sc_free(s); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     *psc = (VkSwapchainKHR)s; return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL G_vkDestroySwapchainKHR(VkDevice d, VkSwapchainKHR sc, const VkAllocationCallbacks *a) { (void)d; (void)a; if (sc) sc_free((struct wswap *)sc); }
@@ -455,9 +461,11 @@ static VkResult present1(VkQueue q, struct wswap *s, uint32_t i, const VkPresent
     G_vkResetFences(s->dev, 1, &s->fence);
     if (r != VK_SUCCESS) return r;
     uint64_t t1 = t0 ? __rdtsc() : 0;
-    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), (LONG)s->w, -(LONG)s->h, 1, 32, BI_RGB } };
+    /* memcpy into the swapchain's DIB section + BitBlt, not SetDIBitsToDevice(s->map): win32k's SetDIBitsToDevice wraps the caller's bits
+       in a temporary surface every call and costs ~4x a plain memcpy + surface-to-surface blit (1920x1080: ~6 ms vs ~1.5 ms, NEKOVK_STATS) */
     HDC dc = GetDC(s->hwnd); if (!dc) return VK_ERROR_SURFACE_LOST_KHR;
-    SetDIBitsToDevice(dc, 0, 0, s->w, s->h, 0, 0, 0, s->h, s->map, &bi, DIB_RGB_COLORS);
+    GdiFlush(); memcpy(s->bits, s->map, (size_t)s->w * s->h * 4);   /* flush: no batched blit may still be reading the DIB */
+    BitBlt(dc, 0, 0, s->w, s->h, s->mdc, 0, 0, SRCCOPY);
     ReleaseDC(s->hwnd, dc);
     if (t0) stats_frame(t0, t1, __rdtsc());
     RECT rc; if (GetClientRect(s->hwnd, &rc) && ((uint32_t)(rc.right - rc.left) != s->w || (uint32_t)(rc.bottom - rc.top) != s->h)) return VK_SUBOPTIMAL_KHR;
