@@ -120,17 +120,6 @@ static void reg(void *d, struct wl_registry *r, uint32_t id, const char *i, uint
     else if (!strcmp(i, "wl_seat")) { seat = wl_registry_bind(r, id, &wl_seat_interface, 5); wl_seat_add_listener(seat, &sl, NULL); }
 }
 static const struct wl_registry_listener rl = { reg, p_noop };
-/* A display mode smaller than the framebuffer is packed at its own stride from the start of the memfd (cursor block [11] w, [12] h; ntk.inc
-   ntk_fill_mode): unpack it into the top-left of a W x H staging image, the rest black. The native mode is returned as-is. */
-static const unsigned *mode_view(const unsigned *fb, const volatile unsigned *cur, int W, int H)
-{
-    static unsigned *stage, lw, lh; unsigned mw = cur && cur[0] == 0x5543544e ? cur[11] : 0, mh = cur && mw ? cur[12] : 0;
-    if (!mw || !mh || mw > (unsigned)W || mh > (unsigned)H || (mw == (unsigned)W && mh == (unsigned)H)) return fb;
-    if (!stage) stage = calloc((size_t)W * H, 4); if (!stage) return fb;
-    if (mw != lw || mh != lh) { memset(stage, 0, (size_t)W * H * 4); lw = mw; lh = mh; }
-    for (unsigned y = 0; y < mh; y++) memcpy(stage + (size_t)y * W, fb + (size_t)y * mw, (size_t)mw * 4);
-    return stage;
-}
 static int desktop_main(int fd)
 {
     struct stat st; size_t fbsz = (size_t)W * H * 4, cursz = 64 + 64 * 64 * 4; int hascur = fstat(fd, &st) == 0 && (size_t)st.st_size >= fbsz + cursz;
@@ -150,7 +139,7 @@ static int desktop_main(int fd)
     xdg_toplevel_set_title(tl, "LiberNT on Linux (ntlayer)"); xdg_toplevel_set_app_id(tl, "ntlayer");
     xdg_toplevel_set_min_size(tl, W, H); xdg_toplevel_set_max_size(tl, W, H);
     wl_surface_commit(surf);
-    int first = 1; unsigned cser = 0; int ox = 0, oy = 0, ow = 0, oh = 0; /* last drawn cursor rect */
+    int CW = W, CH = H; int first = 1; unsigned cser = 0; int ox = 0, oy = 0, ow = 0, oh = 0; /* last drawn cursor rect */
     while (running) {
         while (wl_display_prepare_read(dp) != 0) wl_display_dispatch_pending(dp);
         wl_display_flush(dp);
@@ -160,28 +149,33 @@ static int desktop_main(int fd)
         if (getppid() != parent) break;
         relmode_tick(cur);
         if (!configured) continue;
-        const unsigned *f = mode_view(fb, cur, W, H); int y0 = H, y1 = -1;
-        if (first) y0 = 0, y1 = H - 1;
-        else for (int y = 0; y < H; y++) if (memcmp(prev + (size_t)y * W, f + (size_t)y * W, (size_t)W * 4)) { if (y0 == H) y0 = y; y1 = y; }
+        { unsigned mw = cur && cur[0] == 0x5543544e ? cur[11] : 0, mh = mw ? cur[12] : 0;
+          if (mw >= 64 && mh >= 64 && mw <= (unsigned)W && mh <= (unsigned)H && ((int)mw != CW || (int)mh != CH)) {   /* display mode switch: window follows the mode */
+            CW = (int)mw; CH = (int)mh; sz = (size_t)CW * CH * 4; memset(prev, 0, (size_t)W * H * 4);
+            for (int k = 0; k < 2; k++) { wl_buffer_destroy(bufs[k].b); bufs[k].busy = 0; bufs[k].px = pool_px + (size_t)k * W * H; bufs[k].b = wl_shm_pool_create_buffer(pool, (size_t)k * W * H * 4, CW, CH, CW * 4, WL_SHM_FORMAT_XRGB8888); wl_buffer_add_listener(bufs[k].b, &bl, &bufs[k].busy); }
+            xdg_toplevel_set_min_size(tl, CW, CH); xdg_toplevel_set_max_size(tl, CW, CH); first = 1; cser = ~0u; ox = oy = ow = oh = 0; } }
+        const unsigned *f = fb; int y0 = CH, y1 = -1;
+        if (first) y0 = 0, y1 = CH - 1;
+        else for (int y = 0; y < CH; y++) if (memcmp(prev + (size_t)y * CW, f + (size_t)y * CW, (size_t)CW * 4)) { if (y0 == CH) y0 = y; y1 = y; }
         unsigned ns = cur && cur[0] == 0x5543544e ? __atomic_load_n(&cur[1], __ATOMIC_ACQUIRE) : 0;
         int cmoved = ns != cser;
         if (y1 < 0 && !cmoved) continue;
         int i = !bufs[0].busy ? 0 : !bufs[1].busy ? 1 : -1; if (i < 0) continue;
-        if (y1 >= 0) memcpy(prev + (size_t)y0 * W, f + (size_t)y0 * W, (size_t)(y1 - y0 + 1) * W * 4);
+        if (y1 >= 0) memcpy(prev + (size_t)y0 * CW, f + (size_t)y0 * CW, (size_t)(y1 - y0 + 1) * CW * 4);
         unsigned *d = bufs[i].px; memcpy(d, prev, sz);
         int nx = 0, ny = 0, nw = 0, nh = 0;
         if (ns && cur[2]) {
             nx = (int)cur[3]; ny = (int)cur[4]; nw = cur[5] > 64 ? 64 : cur[5]; nh = cur[6] > 64 ? 64 : cur[6];
             const volatile unsigned *cp = cur + 16;
-            for (int cy = 0; cy < nh; cy++) { int yy = ny + cy; if (yy < 0 || yy >= H) continue;
-                for (int cx = 0; cx < nw; cx++) { int xx = nx + cx; if (xx < 0 || xx >= W) continue;
-                    unsigned s = cp[cy * 64 + cx], a = s >> 24; if (!a) continue; unsigned *o = d + (size_t)yy * W + xx;
+            for (int cy = 0; cy < nh; cy++) { int yy = ny + cy; if (yy < 0 || yy >= CH) continue;
+                for (int cx = 0; cx < nw; cx++) { int xx = nx + cx; if (xx < 0 || xx >= CW) continue;
+                    unsigned s = cp[cy * 64 + cx], a = s >> 24; if (!a) continue; unsigned *o = d + (size_t)yy * CW + xx;
                     if (a == 255) *o = s; else { unsigned b = *o, r = (((s >> 16) & 255) * a + ((b >> 16) & 255) * (255 - a)) / 255, g = (((s >> 8) & 255) * a + ((b >> 8) & 255) * (255 - a)) / 255, bl = ((s & 255) * a + (b & 255) * (255 - a)) / 255; *o = r << 16 | g << 8 | bl; } } }
         }
         cser = ns; bufs[i].busy = 1;
         wl_surface_attach(surf, bufs[i].b, 0, 0);
         /* the other buffer may be a frame behind, but the copy above is complete; damage is relative to the last commit */
-        if (y1 >= 0) wl_surface_damage_buffer(surf, 0, y0, W, y1 - y0 + 1);
+        if (y1 >= 0) wl_surface_damage_buffer(surf, 0, y0, CW, y1 - y0 + 1);
         if (ow) wl_surface_damage_buffer(surf, ox, oy, ow, oh);
         if (nw) wl_surface_damage_buffer(surf, nx, ny, nw, nh);
         ox = nx; oy = ny; ow = nw; oh = nh;
