@@ -10,6 +10,7 @@ extern unsigned rk_gen;   /* bumped on every key delete; handles re-resolve thei
 
 int rk_init(const char *hivedir);   /* mount system/software/default/sam/security; returns how many came from files */
 int rk_open(const char *path, int create, int *created, rk_t *out);
+void rk_canon(char *path, unsigned sz);   /* rewrite registry-link prefixes (CurrentControlSet, Wow6432Node\Classes, ...) to their targets */
 int rk_valid(rk_t k);
 /* tail = last path component, used as the name of hive root keys (whose stored name is "$$$PROTO.HIV") */
 int rk_query_key(rk_t k, int cls, void *buf, unsigned len, unsigned *res, const char *tail);

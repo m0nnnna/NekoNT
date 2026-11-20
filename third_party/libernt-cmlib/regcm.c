@@ -58,6 +58,80 @@ static int rk_mount(const char *dir, const char *file, PCWSTR path, PCMHIVE h, P
     return 1;
 }
 
+/* Registry links (REG_LINK keys in NT) as engine reparse points. The table keeps their paths so the glue can give a
+   handle the canonical (target) name, which is what NtQueryKey(KeyNameInformation) returns on Windows and what
+   wow64.dll's redirection compares against. */
+static struct { char *link, *target; } rk_links[64];
+static int rk_nlinks;
+static int rk_wpath(const char *s, WCHAR *w, size_t cap) { size_t i = 0; for (; s[i] && i + 1 < cap; i++) w[i] = (unsigned char)s[i]; w[i] = 0; return (int)i; }
+static int rk_exists(const char *path) { WCHAR w[512]; HKEY k; rk_wpath(path, w, 512); if (RegpCreateOrOpenKey(NULL, w, FALSE, FALSE, &k) != ERROR_SUCCESS) return 0; RegCloseKey(k); return 1; }
+/* As CmpCreateBootLink, but an existing key is shadowed rather than an error: the saved hives carry the stub keys. */
+static void rk_link(const char *link, const char *target)
+{
+    WCHAR wl[512], wt[512]; HKEY t;
+    if (rk_nlinks == 64) return;
+    rk_wpath(link, wl, 512); rk_wpath(target, wt, 512);
+    if (RegpCreateOrOpenKey(NULL, wt, FALSE, FALSE, &t) != ERROR_SUCCESS) return;
+    if (CreateSymLink(wl, NULL, t)) { rk_links[rk_nlinks].link = strdup(link); rk_links[rk_nlinks].target = strdup(target); rk_nlinks++; }
+    RegCloseKey(t);
+}
+/* Rewrite a link prefix to its target (case-insensitive, whole elements), repeatedly, so paths through links are canonical. */
+void rk_canon(char *p, unsigned sz)
+{
+    for (int pass = 0, hit = 1; hit && pass < 8; pass++) {
+        hit = 0;
+        for (int i = 0; i < rk_nlinks; i++) {
+            size_t n = strlen(rk_links[i].link), tn = strlen(rk_links[i].target), pn = strlen(p);
+            if (pn < n || strncasecmp(p, rk_links[i].link, n) || (p[n] && p[n] != '\\') || pn - n + tn >= sz) continue;
+            memmove(p + tn, p + n, pn - n + 1); memcpy(p, rk_links[i].target, tn); hit = 1;
+        }
+    }
+}
+
+/* Lifted from LiberNT ntos/config/cmstartup.c CmpCreateWow64Links/CmpLinkWow64SharedKey (the shared keys of
+   "Registry Keys Affected by WOW64"): Wow6432Node\Classes is the 32-bit HKCR view, a few class trees and the
+   shared SOFTWARE keys are one tree for both views. */
+static void rk_wow64_links(void)
+{
+    static const char *SharedClasses[] = { "AppID", "Protocols", "TypeLib" };
+    static const char *SharedKeys[] = {
+        "Clients", "Microsoft\\COM3", "Microsoft\\Cryptography\\Calais\\Current", "Microsoft\\Cryptography\\Calais\\Readers",
+        "Microsoft\\Cryptography\\Services", "Microsoft\\CTF\\SystemShared", "Microsoft\\CTF\\TIP", "Microsoft\\DFS",
+        "Microsoft\\Driver Signing", "Microsoft\\EnterpriseCertificates", "Microsoft\\EventSystem", "Microsoft\\MSMQ",
+        "Microsoft\\Non-Driver Signing", "Microsoft\\Notepad\\DefaultFonts", "Microsoft\\OLE", "Microsoft\\RAS", "Microsoft\\RPC",
+        "Microsoft\\SystemCertificates", "Microsoft\\TermServLicensing", "Microsoft\\Transaction Server",
+        "Microsoft\\Windows\\CurrentVersion\\App Paths", "Microsoft\\Windows\\CurrentVersion\\Control Panel\\Cursors\\Schemes",
+        "Microsoft\\Windows\\CurrentVersion\\Explorer\\AutoplayHandlers", "Microsoft\\Windows\\CurrentVersion\\Explorer\\DriveIcons",
+        "Microsoft\\Windows\\CurrentVersion\\Explorer\\KindMap", "Microsoft\\Windows\\CurrentVersion\\Group Policy",
+        "Microsoft\\Windows\\CurrentVersion\\Policies", "Microsoft\\Windows\\CurrentVersion\\PreviewHandlers",
+        "Microsoft\\Windows\\CurrentVersion\\Setup", "Microsoft\\Windows\\CurrentVersion\\Telephony\\Locations",
+        "Microsoft\\Windows NT\\CurrentVersion\\Console", "Microsoft\\Windows NT\\CurrentVersion\\FontDpi",
+        "Microsoft\\Windows NT\\CurrentVersion\\FontLink", "Microsoft\\Windows NT\\CurrentVersion\\FontMapper",
+        "Microsoft\\Windows NT\\CurrentVersion\\Fonts", "Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes",
+        "Microsoft\\Windows NT\\CurrentVersion\\Gre_Initialize", "Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options",
+        "Microsoft\\Windows NT\\CurrentVersion\\LanguagePack", "Microsoft\\Windows NT\\CurrentVersion\\NetworkCards",
+        "Microsoft\\Windows NT\\CurrentVersion\\Perflib", "Microsoft\\Windows NT\\CurrentVersion\\Ports",
+        "Microsoft\\Windows NT\\CurrentVersion\\Print", "Microsoft\\Windows NT\\CurrentVersion\\ProfileList",
+        "Microsoft\\Windows NT\\CurrentVersion\\Time Zones", "Policies", "RegisteredApplications",
+    };
+    char l[512], t[512]; HKEY k;
+    if (RegCreateKeyW(NULL, L"Registry\\Machine\\SOFTWARE\\Wow6432Node", &k) != ERROR_SUCCESS) return;
+    RegCloseKey(k);
+    if (RegCreateKeyW(NULL, L"Registry\\Machine\\SOFTWARE\\Classes\\Wow6432Node", &k) != ERROR_SUCCESS) return;
+    RegCloseKey(k);
+    rk_link("\\Registry\\Machine\\SOFTWARE\\Wow6432Node\\Classes", "\\Registry\\Machine\\SOFTWARE\\Classes\\Wow6432Node");
+    for (unsigned i = 0; i < sizeof SharedClasses / sizeof *SharedClasses; i++) {
+        snprintf(l, sizeof l, "\\Registry\\Machine\\SOFTWARE\\Classes\\Wow6432Node\\%s", SharedClasses[i]);
+        snprintf(t, sizeof t, "\\Registry\\Machine\\SOFTWARE\\Classes\\%s", SharedClasses[i]);
+        rk_link(l, t);
+    }
+    for (unsigned i = 0; i < sizeof SharedKeys / sizeof *SharedKeys; i++) {
+        snprintf(t, sizeof t, "\\Registry\\Machine\\SOFTWARE\\%s", SharedKeys[i]);
+        snprintf(l, sizeof l, "\\Registry\\Machine\\SOFTWARE\\Wow6432Node\\%s", SharedKeys[i]);
+        if (rk_exists(t)) rk_link(l, t);   /* CreateSymLink creates the missing parents of the link key */
+    }
+}
+
 int rk_init(const char *hivedir)
 {
     static const char *files[] = { "system", "software", "default", "sam", "security" };
@@ -71,7 +145,9 @@ int rk_init(const char *hivedir)
         n += rk_mount(hivedir, files[i], e->HiveRegistryPath, e->CmHive, e->SecurityDescriptor, e->SecurityDescriptorLength);
     }
     HKEY cs;   /* as RegInitializeRegistry: CurrentControlSet is a volatile link to ControlSet001 */
-    if (RegCreateKeyW(NULL, L"Registry\\Machine\\SYSTEM\\ControlSet001", &cs) == ERROR_SUCCESS) { CreateSymLink(L"Registry\\Machine\\SYSTEM\\CurrentControlSet", NULL, cs); RegCloseKey(cs); }
+    if (RegCreateKeyW(NULL, L"Registry\\Machine\\SYSTEM\\ControlSet001", &cs) == ERROR_SUCCESS) RegCloseKey(cs);
+    rk_link("\\Registry\\Machine\\SYSTEM\\CurrentControlSet", "\\Registry\\Machine\\SYSTEM\\ControlSet001");
+    rk_wow64_links();
     return n;
 }
 

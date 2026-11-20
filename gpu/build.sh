@@ -11,6 +11,7 @@ x86_64-w64-mingw32-gcc -O2 -Wall -shared -static-libgcc -Iout/inc -o out/nekovk.
 printf '{"file_format_version":"1.0.0","ICD":{"library_path":"C:\\\\windows\\\\system32\\\\nekovk.dll","api_version":"1.3.0"}}\n' > out/nekovk_icd.json
 x86_64-w64-mingw32-gcc -O2 -Iout/inc -o ../tests/vkfill.exe ../tests/vkfill.c
 x86_64-w64-mingw32-gcc -O2 -Iout/inc -o ../tests/vkpresent.exe ../tests/vkpresent.c -lgdi32
+x86_64-w64-mingw32-gcc -O2 -o ../tests/wasapi.exe ../tests/wasapi.c -lole32   # WASAPI render test (not GPU; lives here for the shared 32-bit toolchain)
 # 32-bit (WoW64) ICD + tests: same sources, LiberNT's i686 ReactOS SDK toolchain (rosbe clang, flags from LiberNT
 # submodules/reactos-sdk-flags.cmake, as payloads/mesa32/build-mesa.sh); no i686 mingw gcc on this host. Output out32/ -> SysWOW64.
 CC32=/home/mino/.local/opt/rosbe/llvm/bin/clang; L=/home/mino/src/LiberNT; B=$L/output-Clang-amd64-debug/_wow64_i386
@@ -29,6 +30,7 @@ if [ -x $CC32 ] && [ -d $LIB32 ]; then
   $CC32 $CF32 -Wl,-entry,mainCRTStartup $LF32 -o ../tests/vkfill32.exe ../tests/vkfill.c $LL32
   $CC32 $CF32 -Wl,-entry,mainCRTStartup $LF32 -o ../tests/vkpresent32.exe ../tests/vkpresent.c -luser32 -lgdi32 $LL32
   $CC32 $CF32 -Wno-unused -Wl,-entry,WinMainCRTStartup,--subsystem,windows $LF32 -o ../tests/d3d9_32.exe ../tests/w11/d3d9.c -luser32 -lgdi32 $LL32   # 32-bit build of the w11 d3d9 test
-  echo "gpu: out32/nekovk.dll, out32/nekovk_icd.json, tests/vkfill32.exe, tests/vkpresent32.exe, tests/d3d9_32.exe"
+  $CC32 $CF32 -Wl,-entry,mainCRTStartup $LF32 -o ../tests/wasapi32.exe ../tests/wasapi.c -lole32 $LL32
+  echo "gpu: out32/nekovk.dll, out32/nekovk_icd.json, tests/vkfill32.exe, tests/vkpresent32.exe, tests/d3d9_32.exe, tests/wasapi32.exe"
 fi
-echo "gpu: ntgpu, out/nekovk.dll, out/nekovk_icd.json, tests/vkfill.exe, tests/vkpresent.exe"
+echo "gpu: ntgpu, out/nekovk.dll, out/nekovk_icd.json, tests/vkfill.exe, tests/vkpresent.exe, tests/wasapi.exe"

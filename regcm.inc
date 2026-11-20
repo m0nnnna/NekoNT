@@ -5,16 +5,17 @@
    and does every structural operation and the NT information-class formatting. This file is only the syscall glue:
    key handles (path + cached hive/cell, re-resolved by path after any key delete), the seeding that ntlayer adds on top
    (registry.db fills values the hives lack, the registry.d .db files override, then the dynamic host values), and NT_REG_SAVE.
-   Writes live in the process (not persisted, not shared with child processes). "CurrentControlSet" is normalised to
-   ControlSet001 in handle paths (the engine also has the link). */
+   Writes live in the process (not persisted, not shared with child processes). Handle paths are canonical: a path through
+   a registry link (CurrentControlSet, the WoW64 links) names the link target, as NtQueryKey does on Windows. */
 static int reg_ready, reg_seeded;
 #define sysroot_dir sysroot
 static void aud_reg_seed(void);
-/* normalize a path in place: strip trailing '\', CurrentControlSet -> ControlSet001 */
+/* normalize a path in place (buffers are 1100+ bytes): strip trailing '\', then link prefixes -> their targets (the engine's
+   link table: CurrentControlSet -> ControlSet001, SOFTWARE\Wow6432Node\Classes -> SOFTWARE\Classes\Wow6432Node, ...) */
 static void reg_norm(char *p)
 {
     size_t n = strlen(p); while (n > 1 && p[n - 1] == '\\') p[--n] = 0;
-    for (char *q = p; (q = strcasestr(q, "\\CurrentControlSet")); q += 1) { char *e = q + 18; if (*e == '\\' || !*e) { memmove(q + 14, e, strlen(e) + 1); memcpy(q + 1, "ControlSet001", 13); } }
+    rk_canon(p, 1100);
 }
 static u32 reg_w16(const char *s, u16 *w, u32 cap) { u32 n = 0; for (; s[n] && n < cap; n++) w[n] = (u8)s[n]; return n * 2; }
 /* NT_REG_SAVE log: keys created and values set after seeding (path, ASCII value name or NULL for a key) */

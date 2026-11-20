@@ -51,6 +51,9 @@ NekoNT files (glue, not lifted)
                           CmCheckRegistry purge-volatiles/validate), path lookup with the
                           \Registry\Machine|User mounts and the CurrentControlSet link,
                           create/set/delete/enumerate, CmpAllocate/Free/File* host callbacks.
+                          rk_wow64_links: tables and logic lifted from ntos/config/cmstartup.c
+                          (CmpCreateWow64Links/CmpLinkWow64SharedKey); rk_canon rewrites link
+                          prefixes so handle names report the target, as on Windows.
   cmlib_all.c             unity TU (include order + the renames above).
   shim/*.h                minimal kernel/intrinsic headers the lifted files expect.
   build.sh                compile with -fshort-wchar, then objcopy --keep-global-symbol='rk_*'.
