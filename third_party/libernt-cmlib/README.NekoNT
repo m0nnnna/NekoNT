@@ -1,0 +1,63 @@
+libernt-cmlib: LiberNT's registry hive engine, vendored into NekoNT
+====================================================================
+
+Source: /home/mino/src/LiberNT at commit ec233ba2a70c991ebbfd41e290bad59f2c5735a5
+(LiberNT is ReactOS-derived). Built by build.sh into one object, cmlib.o, which
+ntlayer links statically. Only the rk_* glue API (regcm.h) stays global.
+
+Licences
+--------
+The vendored files keep their own headers, which are one of:
+  "GPL - See COPYING in the top level directory" (ReactOS headers; LiberNT's
+  top-level COPYING is GPL-3.0), GPL-2.0-or-later / GPL-2.0+, or
+  GPL-3.0-or-later. COPYING (GPL-3.0) and COPYING2 (GPL-2.0) are copied
+  unchanged from the LiberNT tree. NekoNT is GPL-3.0, which all of these allow.
+The NekoNT files listed at the end are GPL-3.0-or-later, like the rest of NekoNT.
+
+Lifted files (byte-identical to LiberNT unless listed under "Patches")
+-----------------------------------------------------------------------
+  cmlib/*                 <- sdk/lib/cmlib/*          (hive cells, bins, index, check/heal, values, names, write)
+  mkhive/cmi.c cmi.h mkhive.h registry.c registry.h rtl.c
+                          <- sdk/tools/mkhive/        (host-mode hive glue: CmiInitializeHive, CmiAddSubKey, ...)
+  config/cmbigdata.c      <- ntos/config/cmbigdata.c  (big-data value cells)
+  rtl/bitmap.c            <- sdk/lib/rtl/bitmap.c
+  include/typedefs.h include/debug.h include/guiddef.h include/wine/unicode.h
+                          <- sdk/include/host/
+  psdk/guiddef.h          <- sdk/include/psdk/guiddef.h
+  config/cmquery.c        verbatim excerpts, no edits inside them (GPL-3.0-or-later, Ahmed ARIF):
+                            ntos/config/cmkeyapi.c     lines 16-67, 98-225, 531-651
+                            ntos/config/cmvaluecache.c lines 16-43, 238-474
+                          (CmpQueryKeyData, CmpQueryKeyValueData, CmpSetValueKeyNew/Existing:
+                           the NT information-class formatting and value writes)
+  shim/cmquery.h          kernel types lifted from sdk/include/xdk/cmtypes.h and
+                          ntos/include/internal/cm.h (line ranges in its header);
+                          NekoNT additions are marked there.
+
+Patches to lifted files
+-----------------------
+  mkhive/rtl.c line 168   KeBugCheckEx prints with fprintf(stderr, ...) instead of printf:
+                          stdout is the guest's console under ntlayer.
+  include/typedefs.h      DPRINT1 / UNIMPLEMENTED / UNIMPLEMENTED_ONCE write to stderr (same reason).
+
+Renames (in cmlib_all.c, not in the files)
+------------------------------------------
+  mkhive/rtl.c's RtlCompareUnicodeString (reads one WCHAR past both strings and ignores
+  length), KeQuerySystemTime (returns 0) and DbgPrint (stdout) are compiled as
+  mkhive_* and so are dead; regcm.c provides the first two. Nothing in host mode calls DbgPrint.
+
+NekoNT files (glue, not lifted)
+-------------------------------
+  regcm.c regcm.h         rk_* API: mount the five hives (HvInitialize HINIT_MEMORY +
+                          CmCheckRegistry purge-volatiles/validate), path lookup with the
+                          \Registry\Machine|User mounts and the CurrentControlSet link,
+                          create/set/delete/enumerate, CmpAllocate/Free/File* host callbacks.
+  cmlib_all.c             unity TU (include order + the renames above).
+  shim/*.h                minimal kernel/intrinsic headers the lifted files expect.
+  build.sh                compile with -fshort-wchar, then objcopy --keep-global-symbol='rk_*'.
+The NT syscall side (handles, NtQueryKey classes 3-7, seeding, NT_REG_SAVE) is
+/home/mino/src/ntlayer-spike/regcm.inc.
+
+Updating
+--------
+Re-copy the lifted files from a newer LiberNT, re-apply the two stderr patches, rerun
+build.sh, and run tests/w11/run_ntlayer.sh + compare.py.

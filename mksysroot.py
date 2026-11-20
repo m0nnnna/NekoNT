@@ -48,3 +48,11 @@ if os.path.isfile(m32) and os.path.isdir(os.path.join(root, 'Windows', 'SysWOW64
     d = os.path.join(root, 'Windows', 'SysWOW64', 'mesa_llvmpipe.dll')
     if os.path.lexists(d): os.unlink(d)
     os.symlink(m32, d)
+
+# registry: LiberNT's built hives (boot/bootdata, from its own hive INF files) are mounted by the hive engine (regcm.inc); copied, so a rebuild
+# of LiberNT does not change a running sysroot underneath. registry.db / registry.d/*.db are applied on top at start-up.
+hd = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sysroot', 'hives'); os.makedirs(hd, exist_ok=True)
+for h in ('system', 'software', 'default', 'sam', 'security'):
+    s = os.path.join(build, 'boot', 'bootdata', h)
+    if os.path.isfile(s): shutil.copyfile(s, os.path.join(hd, h))
+    else: print('missing hive', s)

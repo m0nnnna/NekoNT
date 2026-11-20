@@ -227,7 +227,7 @@ enum { H_NONE, H_FILE, H_DIR, H_SECTION, H_EVENT, H_KEY, H_PROCESS, H_THREAD, H_
    whose process is gone is treated as abandoned: the next wait takes ownership and returns STATUS_ABANDONED_WAIT_0 + index. */
 struct mstate { u64 owner; int count; int pad; };
 static u64 mut_me(void) { u64 t; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(t)); return (u64)getpid() << 32 | (u32)t; }
-struct handle { int type; int fd; char path[512]; u32 attrs; u8 *base; struct pe pe; int signaled; char **dnames; int dn, dpos; char dpat[260]; int dstarted; int pid, ctl, exited; u32 exit_status; u64 child_peb; int inherit; int delete_on_close; u64 secsize; int secanon; int *sigp; int async; u64 iocp, iocp_key; int imptoken; int fdsock; struct mstate *ms; };
+struct handle { int type; int fd; char path[512]; u32 attrs; u8 *base; struct pe pe; int signaled; char **dnames; int dn, dpos; char dpat[260]; int dstarted; int pid, ctl, exited; u32 exit_status; u64 child_peb; int inherit; int delete_on_close; u64 secsize; int secanon; int *sigp; int async; u64 iocp, iocp_key; int imptoken; int fdsock; struct mstate *ms; void *rk_hive; u32 rk_cell, rk_gen; };
 #define MAXH 32768
 #define INJ_BASE 24576  /* handle indices >= INJ_BASE are chosen by a parent that duplicates an object into this process (see inject_handle) */
 #define H_RESV 15       /* injected slot reserved by the parent (written into this process's htab with process_vm_writev) until its inj_msg is drained */
@@ -419,32 +419,6 @@ static const struct regent regtab[] = {
     { NULL, NULL, 0, NULL }
 };
 static NTSTATUS ntk_load_gdi(u8 *info);
-static int reg_key_exists(const char *p)
-{
-    { size_t pl = strlen(p); for (const struct regent *e = regtab; e->key; e++) if (!strcasecmp(e->key, p) || (!strncasecmp(e->key, p, pl) && e->key[pl] == '\\')) return 1; }
-    char cp[600]; snprintf(cp, sizeof cp, "%s\\CodePage", NLSKEY);
-    if (!strcasecmp(p, TCPKEY) || !strcasecmp(p, "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Tcpip") || !strcasecmp(p, "\\Registry\\Machine\\System\\CurrentControlSet\\Services") || !strcasecmp(p, "\\Registry\\Machine\\System\\CurrentControlSet") || !strcasecmp(p, "\\Registry\\Machine\\System")) return 1;
-    return !strcasecmp(p, "\\Registry\\Machine") || !strcasecmp(p, "\\Registry") || !strcasecmp(p, NLSKEY) || !strcasecmp(p, cp);
-}
-static int reg_value(const char *path, const char *name, char *out, int outsz, u32 *type)
-{
-    for (const struct regent *e = regtab; e->key; e++) if (!strcasecmp(e->key, path) && !strcasecmp(e->name, name)) { *type = e->type; snprintf(out, outsz, "%s", e->data); return 1; }
-    char cp[600]; snprintf(cp, sizeof cp, "%s\\CodePage", NLSKEY);
-    if (!strcasecmp(path, TCPKEY)) {
-        *type = 1;
-        if (!strcasecmp(name, "Hostname") || !strcasecmp(name, "NV Hostname")) { gethostname(out, outsz); return 1; }
-        if (!strcasecmp(name, "Domain") || !strcasecmp(name, "NV Domain")) { out[0] = 0; return 1; }
-        return 0;
-    }
-    if (strcasecmp(path, cp)) return 0;
-    *type = 1;
-    if (!strcasecmp(name, "ACP")) { snprintf(out, outsz, "1252"); return 1; }
-    if (!strcasecmp(name, "OEMCP")) { snprintf(out, outsz, "437"); return 1; }
-    if (!strcasecmp(name, "MACCP")) { snprintf(out, outsz, "10000"); return 1; }
-    char f[1100], nt[128]; snprintf(nt, sizeof nt, "c:\\windows\\system32\\c_%s.nls", name);
-    if (name[0] >= '0' && name[0] <= '9' && !nt_to_host(nt, f, sizeof f) && access(f, R_OK) == 0) { snprintf(out, outsz, "c_%s.nls", name); return 1; }
-    return 0;
-}
 
 struct modrec { u64 base, size; char name[64]; };
 static struct modrec mods[128]; static int nmods;
@@ -794,7 +768,7 @@ static void ntk_kick(const void *a);   /* ntk.inc: wake the sleeping waiters wat
 static void ntk_kick_poller(void);
 #include "console.inc"
 #include "inputdev.inc"
-#include "registry.inc"
+#include "regcm.inc"      /* registry: LiberNT's cmlib hive engine (third_party/libernt-cmlib) + NekoNT handle/syscall glue */
 #include "audiodev.inc"
 /* Anonymous/named pipes (CreatePipe uses \Device\NamedPipe\Win32Pipes.*): host pipe()/socketpair() pairs keyed by name */
 struct npipe { char name[256]; int cfd; unsigned seq; };
@@ -1080,31 +1054,6 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (cls == 0xc4 || cls == 0xc8) { if (len < 0x80) return ST_INFO_LEN; memset(buf, 0, 0x80); if (ret) *ret = 0x80; return ST_OK; }
         if (cls == 0x15 || cls == 0x62 || cls == 0xa4) { if (ret) *ret = 0; return ST_OK; }
         return ST_NOTIMPL;
-    }
-    if (IS("NtOpenKey") || IS("NtOpenKeyEx") || IS("NtCreateKey")) {
-        char n[512]; struct objattr *oa = (struct objattr *)A(2); get_objname(oa, n, sizeof n);
-        if (oa && oa->root) { struct handle *rh = h_get(oa->root); if (rh && rh->type == H_KEY) { char t[1100]; snprintf(t, sizeof t, "%s\\%s", rh->path, n); snprintf(n, sizeof n, "%s", t); } }
-        int ok = reg_key_exists(n);
-        if (trace) fprintf(stderr, "   key: %s -> %s\n", n, ok ? "found" : "missing");
-        if (!ok) return ST_NOT_FOUND;
-        int i = h_alloc(H_KEY); snprintf(htab[i].path, sizeof htab[i].path, "%s", n); *(u64 *)A(0) = I2H(i); return ST_OK;
-    }
-    if (IS("NtQueryValueKey")) {
-        struct handle *h = h_get(A(0)); struct ustr *vn = (struct ustr *)A(1); u32 cls = (u32)A(2); u8 *buf = (u8 *)A(3); u32 len = (u32)A(4); u32 *ret = (u32 *)A(5);
-        if (!h || h->type != H_KEY) return ST_INVALID_HANDLE;
-        char name[256]; u16_to_ascii(vn->buf, vn->len / 2, name, sizeof name);
-        char data[256]; u32 type;
-        if (!reg_value(h->path, name, data, sizeof data, &type)) { if (trace) fprintf(stderr, "   value: %s\\%s -> missing\n", h->path, name); return ST_NOT_FOUND; }
-        if (trace) fprintf(stderr, "   value: %s\\%s = %s\n", h->path, name, data);
-        u32 dlen; u8 db[512];
-        if (type == 7) { int n = strlen(data); for (int i = 0; i < n; i++) ((u16 *)db)[i] = data[i] == '|' ? 0 : data[i]; ((u16 *)db)[n] = 0; ((u16 *)db)[n + 1] = 0; dlen = (n + 2) * 2; }
-        else if (type == 1) { int n = strlen(data); for (int i = 0; i < n; i++) ((u16 *)db)[i] = data[i]; ((u16 *)db)[n] = 0; dlen = (n + 1) * 2; }
-        else { *(u32 *)db = (u32)strtoul(data, 0, 0); dlen = 4; }
-        u32 nl = strlen(name) * 2;
-        if (cls == 2) { u32 need = 12 + dlen; if (ret) *ret = need; if (len < need) return ST_BUF_TOO_SMALL; *(u32 *)buf = 0; *(u32 *)(buf + 4) = type; *(u32 *)(buf + 8) = dlen; memcpy(buf + 12, db, dlen); return ST_OK; }
-        if (cls == 1) { u32 off = (20 + nl + 7) & ~7u; u32 need = off + dlen; if (ret) *ret = need; if (len < need) return ST_BUF_TOO_SMALL; memset(buf, 0, need); *(u32 *)(buf + 4) = type; *(u32 *)(buf + 8) = off; *(u32 *)(buf + 12) = dlen; *(u32 *)(buf + 16) = nl; for (u32 i = 0; i < nl / 2; i++) ((u16 *)(buf + 20))[i] = name[i]; memcpy(buf + off, db, dlen); return ST_OK; }
-        if (cls == 0) { u32 need = 12 + nl; if (ret) *ret = need; if (len < need) return ST_BUF_TOO_SMALL; *(u32 *)(buf + 4) = type; *(u32 *)(buf + 8) = nl; for (u32 i = 0; i < nl / 2; i++) ((u16 *)(buf + 12))[i] = name[i]; return ST_OK; }
-        return ST_INVALID_PARAM;
     }
     if (IS("NtCreateDirectoryObject") || IS("NtOpenDirectoryObject")) {
         static char dirs[64][160] = { "\\BaseNamedObjects", "\\Windows", "\\Sessions", "\\Sessions\\1", "\\Sessions\\1\\BaseNamedObjects", "\\Sessions\\1\\Windows" }; static int ndirs = 6; int create = IS("NtCreateDirectoryObject");

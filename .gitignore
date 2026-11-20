@@ -19,3 +19,5 @@ payloads/mesa32/*
 vm/share/
 core.*
 *.log
+# vendored LiberNT hive engine: keep every file (headers, licences, provenance)
+!third_party/libernt-cmlib/**
