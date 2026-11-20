@@ -9,6 +9,8 @@
 #include <wayland-client.h>
 #include "xdg-shell-client.h"
 #include "xdg-decoration-client.h"
+#include "relative-pointer-client.h"
+#include "pointer-constraints-client.h"
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <linux/input-event-codes.h>
@@ -50,16 +52,42 @@ static void b_rel(void *d, struct wl_buffer *b) { *(int *)d = 0; }
 static const struct wl_buffer_listener bl = { b_rel };
 /* seamless mode: pointer coordinates are surface-local; (pofx, pofy) maps them into the framebuffer. While a button is held the offset
    stays frozen, so an NT-side move/size loop does not feed back into the pointer position. */
-static int seamless, pofx, pofy, btn_held; static struct wl_surface *psurf; static uint32_t press_serial;
+static int seamless, pofx, pofy, btn_held; static uint32_t press_serial;
 static void sm_pointer_enter(struct wl_surface *f);
+/* Mouse-look (ours; the policy is Wine winewayland's: pointer locked + relative motion while the app hides and warps/clips the cursor).
+   A Wayland client cannot warp the host pointer, so with absolute positions every SetCursorPos(centre) of a camera loop was undone by the
+   next host move and the camera spun. ntlayer publishes "relative mode" in cursor-block word 10 (inputdev.inc idev_relmode_update); then
+   the pointer is locked on the surface it is over and zwp_relative_pointer_v1 deltas (unaccelerated: win32k applies the Windows mouse
+   acceleration) go out as type-4 records. Word 10 back to 0 unlocks; the host pointer is still where the look started. */
+static struct zwp_relative_pointer_manager_v1 *relmgr; static struct zwp_pointer_constraints_v1 *pcons;
+static struct zwp_relative_pointer_v1 *relp; static struct zwp_locked_pointer_v1 *lockp; static int locked; static double rel_fx, rel_fy;
+static void lp_locked(void *d, struct zwp_locked_pointer_v1 *l) { locked = 1; rel_fx = rel_fy = 0; }
+static void lp_unlocked(void *d, struct zwp_locked_pointer_v1 *l) { locked = 0; }
+static const struct zwp_locked_pointer_v1_listener lpl = { lp_locked, lp_unlocked };
+static void rp_motion(void *d, struct zwp_relative_pointer_v1 *r, uint32_t hi, uint32_t lo, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t udx, wl_fixed_t udy)
+{
+    if (!locked) return;
+    rel_fx += wl_fixed_to_double(udx); rel_fy += wl_fixed_to_double(udy); int ix = (int)rel_fx, iy = (int)rel_fy;
+    if (ix || iy) { rel_fx -= ix; rel_fy -= iy; send_ev(4, ix, iy, 0); }
+}
+static const struct zwp_relative_pointer_v1_listener rpl = { rp_motion };
+static struct wl_surface *psurf;
+static void relmode_tick(volatile unsigned *cur)
+{
+    int want = cur && cur[0] == 0x5543544e && cur[10] == 1;
+    if (want && !lockp && relmgr && pcons && ptr && psurf) {
+        if (!relp) { relp = zwp_relative_pointer_manager_v1_get_relative_pointer(relmgr, ptr); zwp_relative_pointer_v1_add_listener(relp, &rpl, NULL); }
+        lockp = zwp_pointer_constraints_v1_lock_pointer(pcons, psurf, ptr, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT); zwp_locked_pointer_v1_add_listener(lockp, &lpl, NULL);
+    } else if (!want && lockp) { zwp_locked_pointer_v1_destroy(lockp); lockp = NULL; locked = 0; }
+}
 static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *f, wl_fixed_t x, wl_fixed_t y) { wl_pointer_set_cursor(p, s, NULL, 0, 0); psurf = f; if (seamless && !btn_held) sm_pointer_enter(f); px_ = wl_fixed_to_double(x); py_ = wl_fixed_to_double(y); send_ev(1, pofx + (int)px_, pofy + (int)py_, 0); }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *f) { if (psurf == f) psurf = NULL; }
-static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) { px_ = wl_fixed_to_double(x); py_ = wl_fixed_to_double(y); send_ev(1, pofx + (int)px_, pofy + (int)py_, 0); }
+static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) { px_ = wl_fixed_to_double(x); py_ = wl_fixed_to_double(y); if (!locked) send_ev(1, pofx + (int)px_, pofy + (int)py_, 0); }
 static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st)
 {
     int dn = st == WL_POINTER_BUTTON_STATE_PRESSED;
     if (seamless) { if (dn) { if (!btn_held && psurf) sm_pointer_enter(psurf); btn_held |= 1 << (b & 7); press_serial = s; } else { btn_held &= ~(1 << (b & 7)); } }
-    send_ev(1, pofx + (int)px_, pofy + (int)py_, 0);
+    if (!locked) send_ev(1, pofx + (int)px_, pofy + (int)py_, 0);
     if (b == BTN_LEFT) send_ev(2, dn ? 0x2 : 0x4, 0, 0); else if (b == BTN_MIDDLE) send_ev(2, dn ? 0x20 : 0x40, 0, 0); else if (b == BTN_RIGHT) send_ev(2, dn ? 0x8 : 0x10, 0, 0);
 }
 static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v)
@@ -87,6 +115,8 @@ static void reg(void *d, struct wl_registry *r, uint32_t id, const char *i, uint
     else if (!strcmp(i, "wl_shm")) shm = wl_registry_bind(r, id, &wl_shm_interface, 1);
     else if (!strcmp(i, "xdg_wm_base")) { wm = wl_registry_bind(r, id, &xdg_wm_base_interface, 1); xdg_wm_base_add_listener(wm, &wml, NULL); }
     else if (!strcmp(i, "zxdg_decoration_manager_v1")) deco = wl_registry_bind(r, id, &zxdg_decoration_manager_v1_interface, 1);
+    else if (!strcmp(i, "zwp_relative_pointer_manager_v1")) relmgr = wl_registry_bind(r, id, &zwp_relative_pointer_manager_v1_interface, 1);
+    else if (!strcmp(i, "zwp_pointer_constraints_v1")) pcons = wl_registry_bind(r, id, &zwp_pointer_constraints_v1_interface, 1);
     else if (!strcmp(i, "wl_seat")) { seat = wl_registry_bind(r, id, &wl_seat_interface, 5); wl_seat_add_listener(seat, &sl, NULL); }
 }
 static const struct wl_registry_listener rl = { reg, p_noop };
@@ -117,6 +147,7 @@ static int desktop_main(int fd)
         if (poll(&pfd, 1, 8) > 0) wl_display_read_events(dp); else wl_display_cancel_read(dp);
         wl_display_dispatch_pending(dp);
         if (getppid() != parent) break;
+        relmode_tick(cur);
         if (!configured) continue;
         const unsigned *f = fb; int y0 = H, y1 = -1;
         if (first) y0 = 0, y1 = H - 1;
@@ -312,6 +343,7 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
         if (wl_display_dispatch_pending(dp) < 0) { fprintf(stderr, "ntview-wl: wayland connection error %d\n", wl_display_get_error(dp)); break; }
         flush_resize();
         if (getppid() != parent) break;
+        relmode_tick(cur);
         if (read_winlist()) sync_windows();
         int any = 0; for (int i = 0; i < WL_MAX; i++) if (wins[i].used) any = 1;
         if (any) ever = 1, idle_empty = 0; else if (ever && ++idle_empty > 125 * 30) break;   /* all NT windows gone for 30 s */

@@ -44,15 +44,39 @@ static void idev_complete(int kind, struct idev_pend *p)
 }
 static int idev_have(int kind) { return kind == IDEV_KBD ? idev_kh != idev_kt : idev_mh != idev_mt; }
 static void idev_push(int kind, const u8 *rec) { if (kind == IDEV_KBD) { memcpy(idev_kq[idev_kt], rec, 12); idev_kt = (idev_kt + 1) % IDEV_Q; } else { memcpy(idev_mq[idev_mt], rec, 24); idev_mt = (idev_mt + 1) % IDEV_Q; } }
+/* Mouse-look / relative mode (ours; the policy is Wine winewayland's: while the app keeps the cursor hidden and warps or clips it, the
+   host pointer is locked and only relative motion reaches the app). Without it the host pointer, which Wayland cannot warp, keeps sending
+   absolute positions, so each SetCursorPos(centre) is undone by the next host move and the camera sees (host - centre) every frame: it spins.
+   Cursor block words (layout in ntk.inc): [2] guest pointer enabled, [8] ms of the app's last SetCursorPos (|1; 0 never), [9] ClipCursor
+   active, [10] relative mode, published for ntview-wl (it then locks the host pointer and sends type 4). While relative, an absolute host
+   move (type 1: an unlocked viewer, ntview X11, NT_INJECT_*) is turned into the delta from the previous host position.
+   NT_RELMOUSE=0 disables. */
+static u32 *idev_curblk(void);
+static int idev_btns, idev_rel, idev_ax = -1, idev_ay;
+static u32 idev_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (u32)((u64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000); }
+static void idev_relmode_update(void)
+{
+    static int off = -1; if (off < 0) { const char *s = getenv("NT_RELMOUSE"); off = s && *s == '0'; }
+    u32 *c = idev_curblk(); if (off || !c || c[0] != 0x5543544e) { idev_rel = 0; return; }
+    u32 w = c[8], age = w ? idev_ms() - w : 0xffffffffu;
+    /* enter: hidden and just warped (or clipped); stay while a button is held (mouse-look holding still warps nothing) or warps go on */
+    int rel = !c[2] && (c[9] || age < 250 || (idev_rel && (idev_btns || age < 2000)));
+    if (rel != idev_rel && getenv("NT_INPUTLOG")) fprintf(stderr, "[idev] relative mode %s (hidden=%d warp_age=%u clip=%u btns=%#x)\n", rel ? "ON" : "off", !c[2], age, c[9], idev_btns);
+    idev_rel = rel; if (c[10] != (u32)rel) c[10] = rel;
+}
 /* translate one host event into class-driver records */
 static void idev_feed(struct ntin *e)
 {
     u8 r[24]; memset(r, 0, sizeof r);
     if (e->type >= 16) { ntk_ctl_push(e); return; }
     if (e->type == 3) { *(u16 *)(r + 2) = (u16)e->a; *(u16 *)(r + 4) = (e->b & 2 ? 1 : 0) | (e->b & 1 ? 2 : 0); idev_push(IDEV_KBD, r); return; }
-    if (e->type == 1) { *(u16 *)(r + 2) = 1 /*MOUSE_MOVE_ABSOLUTE*/; *(i32 *)(r + 12) = e->a * 65535 / (idev_w - 1); *(i32 *)(r + 16) = e->b * 65535 / (idev_h - 1); idev_push(IDEV_MOU, r); return; }
+    idev_relmode_update();
+    if (e->type == 1) { int dx = e->a - idev_ax, dy = e->b - idev_ay, rel = idev_rel && idev_ax >= 0; idev_ax = e->a; idev_ay = e->b;
+        if (rel) { if (!dx && !dy) return; *(i32 *)(r + 12) = dx; *(i32 *)(r + 16) = dy; idev_push(IDEV_MOU, r); return; }
+        *(u16 *)(r + 2) = 1 /*MOUSE_MOVE_ABSOLUTE*/; *(i32 *)(r + 12) = e->a * 65535 / (idev_w - 1); *(i32 *)(r + 16) = e->b * 65535 / (idev_h - 1); idev_push(IDEV_MOU, r); return; }
     if (e->type == 4) { *(i32 *)(r + 12) = e->a; *(i32 *)(r + 16) = e->b; idev_push(IDEV_MOU, r); return; }
     if (e->type == 2) {
+        u32 b = (u32)e->a; idev_btns |= (b & 0x2 ? 1 : 0) | (b & 0x8 ? 2 : 0) | (b & 0x20 ? 4 : 0); idev_btns &= ~((b & 0x4 ? 1 : 0) | (b & 0x10 ? 2 : 0) | (b & 0x40 ? 4 : 0));
         static const struct { u32 ev, bf; } mp[] = { {0x2, 0x1}, {0x4, 0x2}, {0x8, 0x4}, {0x10, 0x8}, {0x20, 0x10}, {0x40, 0x20}, {0x800, 0x400}, {0x1000, 0x800} };
         u16 bf = 0, bd = 0; u32 a = (u32)e->a;
         for (unsigned i = 0; i < sizeof mp / sizeof *mp; i++) if (a & mp[i].ev) bf |= mp[i].bf;
@@ -82,6 +106,7 @@ static void idev_poll(int input_fd)
             if (!*p) ki = -1; else { int sc = (int)strtol(p, (char **)&p, 16), ext = (mode & 0x40) ? 1 : 0; if (*p == ',') p++;
                 if (mode != '-') { struct ntin e = { 3, sc, ext, 0 }; idev_feed(&e); } if (mode == 0 || (mode & 0x3f) == '-') { struct ntin e = { 3, sc, ext | 2, 0 }; idev_feed(&e); }
                 ki = (int)(p - kl); } } } } }
+    idev_relmode_update();
     if (input_fd >= 0) { struct ntin e; while (read(input_fd, &e, sizeof e) == sizeof e) { if (getenv("NT_INPUTLOG")) fprintf(stderr, "[idev] host event type=%u a=%d b=%d c=%d\n", e.type, e.a, e.b, e.c); idev_feed(&e); } }
     for (int k = IDEV_KBD; k <= IDEV_MOU; k++) if (idev_pend[k].active && idev_have(k)) idev_complete(k, &idev_pend[k]);
 }

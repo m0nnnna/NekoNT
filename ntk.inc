@@ -604,6 +604,7 @@ static u8 *ntk_fb; static int ntk_fb_fd = -1;
 #define NTK_WL_MAX 32
 struct ntk_wle { u32 hwnd; i32 x, y, w, h; u32 style, exstyle, owner, pad[4]; char title[128]; };
 #define NTK_FB_TOTAL (NTK_WL_OFF + 16 + NTK_WL_MAX * sizeof(struct ntk_wle))
+static u32 *idev_curblk(void) { return ntk_fb ? (u32 *)(ntk_fb + NTK_CUR_OFF) : NULL; }
 static void ntk_cur_bump(void) { u32 *h = (u32 *)(ntk_fb + NTK_CUR_OFF); h[0] = 0x5543544e; __atomic_add_fetch(&h[1], 1, __ATOMIC_RELEASE); }
 static u8 ntk_video_dev[0x200], ntk_video_file[0x100];
 struct kirp { u32 magic; u32 ioctl; u8 *in; u32 inlen; u8 *out; u32 outlen; u64 *iosb; u8 *event; };
@@ -1225,7 +1226,24 @@ static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
         if (ntk_hdesk) { u64 ok = ntk_call("NtUserSetThreadDesktop", 1, ntk_hdesk, 0, 0, 0, 0, 0); if (trace) fprintf(stderr, "[ntk] user thread attached to the desktop -> %#lx\n", ok); } }
     u32 idx = id - 0x1000; if (idx >= ntk_ssdt_limit) return (NTSTATUS)0xC000001C;
     kfn16 f = (kfn16)ntk_ssdt[idx];
-    { static i64 lastpoll; i64 n = ntk_now100(); if (n - lastpoll > 10000 && !ntk_in_timers) { lastpoll = n; ntk_timers_poll(); if (!ntk_par() && idev_enabled() && ntk_nthreads > 1 && ntk_tls_me && ntk_contended()) ntk_yield(); } }   /* app threads that never block in a kernel wait (PeekMessage loops) still need timers/input/present ticks */
+    /* Mouse-look (see idev_relmode_update): record the app's SetCursorPos (NtUserCallTwoParam routine 0x6f TWOPARAM_ROUTINE_SETCURSORPOS)
+       and ClipCursor in the cursor block. No input poll on the warp call itself: a move the raw input thread applied between the app's
+       GetCursorPos and its SetCursorPos(centre) would be overwritten, losing camera motion (measured: 8 of 20 moves). The RIT is its own
+       thread, so that can still happen mid-pair; in relative mode the warp therefore keeps whatever moved since the app's last GetCursorPos
+       (NtUserCallOneParam routine 0x26 ONEPARAM_ROUTINE_GETCURSORPOS): SetCursorPos(x + cur - seen) (measured: 13-15 of 20 without). */
+    static u32 id_2p = 1, id_1p, id_clip; static void *seen_by; static i32 seen_x, seen_y;
+    if (id_2p == 1) { id_2p = 0; for (u32 i = 0x1000; i < 0x1000 + ntk_ssdt_limit && i < 8192; i++) if (sysnames[i]) {
+            if (!strcmp(sysnames[i], "NtUserCallTwoParam")) id_2p = i; else if (!strcmp(sysnames[i], "NtUserCallOneParam")) id_1p = i; else if (!strcmp(sysnames[i], "NtUserClipCursor")) id_clip = i; } }
+    int warp = 0, getpos = 0;
+    if (ntk_fb && id && id == id_2p && (u32)a[2] == 0x6f) { warp = 1; u32 *cb = idev_curblk(); cb[8] = idev_ms() | 1;
+        if (seen_by && seen_by == (void *)ntk_tls_me && cb[10]) { i32 cp[2] = { seen_x, seen_y };
+            if (id_1p && ((kfn16)ntk_ssdt[id_1p - 0x1000])((u64)cp, 0x26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) && (cp[0] != seen_x || cp[1] != seen_y)) {
+                if (getenv("NT_INPUTLOG")) fprintf(stderr, "[idev] warp %d,%d keeps %d,%d moved since GetCursorPos\n", (i32)a[0], (i32)a[1], cp[0] - seen_x, cp[1] - seen_y);
+                a[0] = (u64)(i64)((i32)a[0] + cp[0] - seen_x); a[1] = (u64)(i64)((i32)a[1] + cp[1] - seen_y); } }
+        seen_by = NULL; }
+    else if (ntk_fb && id && id == id_1p && (u32)a[1] == 0x26) getpos = 1;
+    else if (ntk_fb && id && id == id_clip) idev_curblk()[9] = a[0] != 0;
+    if (!warp) { static i64 lastpoll; i64 n = ntk_now100(); if (n - lastpoll > 10000 && !ntk_in_timers) { lastpoll = n; ntk_timers_poll(); if (!ntk_par() && idev_enabled() && ntk_nthreads > 1 && ntk_tls_me && ntk_contended()) ntk_yield(); } }   /* app threads that never block in a kernel wait (PeekMessage loops) still need timers/input/present ticks */
     /* Like NT's system-call dispatcher: a pending user-mode GDI batch (TEB.GdiBatchCount, filled by gdi32 for PatBlt/FillRect/
        ExtTextOut and friends) is flushed through win32k's BatchFlushRoutine before the next GUI service runs. */
     static int main_depth; int ism = ntk_is_main_thread();
@@ -1242,6 +1260,7 @@ static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
     if (ism) main_depth++;
     if (wow64 && sysnames[id] && !strcmp(sysnames[id], "NtUserInitializeClientPfnArrays")) ntk_wow_pfn_init = 1;
     *ret = f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    if (getpos && (u32)*ret && a[0]) { seen_x = ((i32 *)a[0])[0]; seen_y = ((i32 *)a[0])[1]; seen_by = ntk_tls_me; }
     if (ism) main_depth--;
     ntk_wow_pfn_init = 0;
     NTK_PUB();
