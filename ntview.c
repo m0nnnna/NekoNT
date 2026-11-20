@@ -4,6 +4,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/prctl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -23,6 +24,17 @@ static int key_scan(unsigned kc, int *ext)
         case 133: *ext = 1; return 0x5b; case 134: *ext = 1; return 0x5c; case 135: *ext = 1; return 0x5d; }
     return kc >= 9 && kc < 8 + 0x59 ? (int)kc - 8 : 0;
 }
+/* A display mode smaller than the framebuffer is packed at its own stride from the start of the memfd (cursor block [11] w, [12] h; ntk.inc
+   ntk_fill_mode): unpack it into the top-left of a W x H staging image, the rest black. The native mode is returned as-is. */
+static const unsigned *mode_view(const unsigned *fb, const volatile unsigned *cur, int W, int H)
+{
+    static unsigned *stage, lw, lh; unsigned mw = cur && cur[0] == 0x5543544e ? cur[11] : 0, mh = cur && mw ? cur[12] : 0;
+    if (!mw || !mh || mw > (unsigned)W || mh > (unsigned)H || (mw == (unsigned)W && mh == (unsigned)H)) return fb;
+    if (!stage) stage = calloc((size_t)W * H, 4); if (!stage) return fb;
+    if (mw != lw || mh != lh) { memset(stage, 0, (size_t)W * H * 4); lw = mw; lh = mh; }
+    for (unsigned y = 0; y < mh; y++) memcpy(stage + (size_t)y * W, fb + (size_t)y * mw, (size_t)mw * 4);
+    return stage;
+}
 int main(int argc, char **argv)
 {
     if (argc < 4) return 2;
@@ -30,8 +42,10 @@ int main(int argc, char **argv)
     pid_t parent = getppid();
     prctl(PR_SET_PDEATHSIG, SIGTERM);
     if (getppid() != parent) return 0;
-    unsigned *fb = mmap(NULL, (size_t)w * h * 4, PROT_READ, MAP_SHARED, fd, 0);
+    struct stat st; size_t fbsz = (size_t)w * h * 4, cursz = 64 + 64 * 64 * 4; int hascur = fstat(fd, &st) == 0 && (size_t)st.st_size >= fbsz + cursz;
+    unsigned *fb = mmap(NULL, fbsz + (hascur ? cursz : 0), PROT_READ, MAP_SHARED, fd, 0);
     if (fb == MAP_FAILED) { perror("ntview mmap"); return 1; }
+    const volatile unsigned *cur = hascur ? (const volatile unsigned *)((char *)fb + fbsz) : NULL;
     Display *d = XOpenDisplay(NULL); if (!d) { fprintf(stderr, "ntview: cannot open X display\n"); return 1; }
     int s = DefaultScreen(d);
     Window win = XCreateSimpleWindow(d, RootWindow(d, s), 0, 0, w, h, 0, 0, BlackPixel(d, s));
@@ -61,7 +75,7 @@ int main(int argc, char **argv)
                 if (up && XPending(d)) { XEvent n; XPeekEvent(d, &n); if (n.type == KeyPress && n.xkey.time == e.xkey.time && n.xkey.keycode == e.xkey.keycode) continue; } /* autorepeat */
                 if (sc) send_ev(3, sc, (ext ? 1 : 0) | (up ? 2 : 0), 0); }
             if (e.type == ClientMessage && (Atom)e.xclient.data.l[0] == del) { kill(parent, SIGTERM); return 0; } if (e.type == Expose) prev[0] = ~fb[0]; }
-        unsigned *src = fb; int dirty = 0;
+        const unsigned *src = mode_view(fb, cur, w, h); int dirty = 0;
         for (int y = 0; y < h && !dirty; y++) if (memcmp(prev + (size_t)y * w, src + (size_t)y * w, (size_t)w * 4)) dirty = 1;
         if (dirty) { for (size_t i = 0; i < (size_t)w * h; i++) ((unsigned *)buf)[i] = src[i] & 0xffffff; memcpy(prev, src, (size_t)w * h * 4); XPutImage(d, win, gc, img, 0, 0, 0, 0, w, h); XFlush(d); }
         usleep(16000);

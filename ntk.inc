@@ -61,8 +61,8 @@ static void ntk_inject(struct ntin *e)
 {
     static u32 in[10]; memset(in, 0, sizeof in);
     if (e->type == 1 || e->type == 2) { in[0] = 0; /* INPUT_MOUSE; MOUSEINPUT at +8 */
-        u32 *m = in + 2; m[0] = (u32)(e->a * 65535 / (FB_W - 1)); m[1] = (u32)(e->b * 65535 / (FB_H - 1)); m[2] = e->c; m[3] = e->type == 1 ? (0x8000 | 0x1) : (u32)e->a | 0x8000;
-        if (e->type == 2) { m[0] = (u32)(ntk_mouse_x * 65535 / (FB_W - 1)); m[1] = (u32)(ntk_mouse_y * 65535 / (FB_H - 1)); }
+        u32 *m = in + 2; m[0] = (u32)(e->a * 65535 / (idev_w - 1)); m[1] = (u32)(e->b * 65535 / (idev_h - 1)); m[2] = e->c; m[3] = e->type == 1 ? (0x8000 | 0x1) : (u32)e->a | 0x8000;
+        if (e->type == 2) { m[0] = (u32)(ntk_mouse_x * 65535 / (idev_w - 1)); m[1] = (u32)(ntk_mouse_y * 65535 / (idev_h - 1)); }
         if (e->type == 1) { ntk_mouse_x = e->a; ntk_mouse_y = e->b; } }
     else if (e->type == 3) { in[0] = 1; /* INPUT_KEYBOARD; KEYBDINPUT wVk,wScan at +8 */ in[2] = 0; in[2] = (u32)((e->a & 0xffff) << 16); in[3] = (u32)e->b | 0x8; }
     else { if (e->type >= 16) ntk_ctl_push(e); return; }
@@ -643,12 +643,54 @@ static void ntk_spawn_viewer(void)
     if (p == 0) { for (int s = 1; s < 32; s++) signal(s, SIG_DFL); execl(path, "ntview", a1, a2, a3, a4, (char *)NULL); _exit(127); }
     if (ntk_input_fd >= 0) close(sp[1]);
 }
-static void ntk_fill_mode(u32 *m)
+/* Display modes (ours; the VIDEO_MODE_INFORMATION list a miniport returns, as LiberNT's framebuf DrvGetModes consumes it). Every standard
+   size that fits the NT_SCREEN framebuffer, plus that size itself, times the refresh rates in NT_REFRESH (default 60,75,120,144,165,240;
+   the first is the boot rate). All modes share the framebuffer's stride, so a smaller mode is the top-left of the scan-out. The refresh
+   rate is only reported (EnumDisplaySettings, D3D9 adapter modes): DXVK caps a vsync'ed fullscreen swapchain at it. */
+static u32 ntk_modes[200][3]; static int ntk_nmodes, ntk_mode_cur, ntk_hz0 = 60;
+static void ntk_modes_init(void)
 {
-    ntk_screen_cfg();
+    if (ntk_nmodes) return; ntk_screen_cfg();
+    int hz[8], nh = 0; const char *r = getenv("NT_REFRESH"); if (!r || !*r) r = "60,75,120,144,165,240";
+    for (const char *p = r; *p && nh < 8; ) { int v = atoi(p); if (v >= 24 && v <= 500) hz[nh++] = v; p += strcspn(p, ","); if (*p) p++; }
+    if (!nh) hz[nh++] = 60; ntk_hz0 = hz[0];
+    for (int i = 0; i < nh; i++) for (int j = i + 1; j < nh; j++) if (hz[j] < hz[i]) { int t = hz[i]; hz[i] = hz[j]; hz[j] = t; }
+    static const u16 rs[][2] = { {640,480}, {800,600}, {1024,768}, {1152,864}, {1280,720}, {1280,800}, {1280,960}, {1280,1024}, {1366,768}, {1440,900},
+        {1600,900}, {1600,1200}, {1680,1050}, {1920,1080}, {1920,1200}, {2560,1080}, {2560,1440}, {2560,1600}, {3440,1440}, {3840,2160} };
+    u32 res[24][2]; int nr = 0, nat = 0;
+    for (unsigned i = 0; i < sizeof rs / sizeof *rs; i++) if (rs[i][0] <= FB_W && rs[i][1] <= FB_H) { res[nr][0] = rs[i][0]; res[nr][1] = rs[i][1]; nat |= rs[i][0] == FB_W && rs[i][1] == FB_H; nr++; }
+    if (!nat) { res[nr][0] = FB_W; res[nr][1] = FB_H; nr++; }
+    for (int i = 0; i < nr; i++) for (int j = i + 1; j < nr; j++) if (res[j][0] < res[i][0] || (res[j][0] == res[i][0] && res[j][1] < res[i][1])) { u32 a = res[i][0], b = res[i][1]; res[i][0] = res[j][0]; res[i][1] = res[j][1]; res[j][0] = a; res[j][1] = b; }
+    for (int i = 0; i < nr; i++) for (int k = 0; k < nh; k++) { u32 *m = ntk_modes[ntk_nmodes]; m[0] = res[i][0]; m[1] = res[i][1]; m[2] = hz[k];
+        if (m[0] == (u32)FB_W && m[1] == (u32)FB_H && m[2] == (u32)ntk_hz0) ntk_mode_cur = ntk_nmodes; ntk_nmodes++; }
+}
+static void ntk_fill_mode(u32 *m, int i)
+{
+    ntk_modes_init(); u32 *md = ntk_modes[i];
     memset(m, 0, 0x50);
-    m[0] = 0x50; m[1] = 0; m[2] = FB_W; m[3] = FB_H; m[4] = FB_W * 4; m[5] = 1; m[6] = 32; m[7] = 60; m[8] = 320; m[9] = 240;
-    m[10] = 8; m[11] = 8; m[12] = 8; m[13] = 0xFF0000; m[14] = 0xFF00; m[15] = 0xFF; m[16] = 0x23; m[17] = FB_W; m[18] = FB_H;
+    m[0] = 0x50; m[1] = i; m[2] = md[0]; m[3] = md[1]; m[4] = md[0] * 4; m[5] = 1; m[6] = 32; m[7] = md[2]; m[8] = 320; m[9] = 240;
+    m[10] = 8; m[11] = 8; m[12] = 8; m[13] = 0xFF0000; m[14] = 0xFF00; m[15] = 0xFF; m[16] = 0x23; m[17] = md[0]; m[18] = md[1];
+}
+/* Each mode is packed at its own stride (w*4) from the start of the scan-out: framebuf's shadow is EngCreateBitmap(NULL bits), which
+   sizes rows from cx and ignores lWidth, so a wider ScreenStride overruns it. Viewers unpack a smaller mode to their top-left. */
+/* SET_CURRENT_MODE: the absolute-pointer scale follows the mode, the cursor block publishes it ([11] w [12] h [13] Hz), and a switch to a
+   different size clears the scan-out so nothing of the old desktop stays outside the new one. */
+static void ntk_set_mode(u32 i)
+{
+    ntk_modes_init(); i &= 0x7fffffff; if (i >= (u32)ntk_nmodes) return;
+    ntk_fb_init(); u32 *o = ntk_modes[ntk_mode_cur], *n = ntk_modes[i]; u32 *cb = (u32 *)(ntk_fb + NTK_CUR_OFF);
+    if ((o[0] != n[0] || o[1] != n[1]) && cb[11]) memset(ntk_fb, 0, (size_t)FB_W * FB_H * 4);
+    ntk_mode_cur = (int)i; idev_w = (int)n[0]; idev_h = (int)n[1]; cb[11] = n[0]; cb[12] = n[1]; cb[13] = n[2];
+    if (getenv("NT_INPUTLOG") || getenv("NT_MODELOG")) fprintf(stderr, "[ntk] display mode %u: %ux%u %u Hz\n", i, n[0], n[1], n[2]);
+}
+/* The device's DefaultSettings (what win32k boots into), rewritten every start so NT_SCREEN / NT_REFRESH choose it whatever an app saved
+   with CDS_UPDATEREGISTRY. */
+static void ntk_display_reg(void)
+{
+    ntk_modes_init(); const char *k = VKEY "\\0000";
+    reg_set_dword(k, "DefaultSettings.BitsPerPel", 32); reg_set_dword(k, "DefaultSettings.XResolution", (u32)FB_W);
+    reg_set_dword(k, "DefaultSettings.YResolution", (u32)FB_H); reg_set_dword(k, "DefaultSettings.VRefresh", (u32)ntk_hz0);
+    reg_set_dword(k, "DefaultSettings.Flags", 0); reg_set_dword(k, "DefaultSettings.XPanning", 0); reg_set_dword(k, "DefaultSettings.YPanning", 0);
 }
 static void ntk_fb_dump_to(const char *fn) { if (!ntk_fb) return; int fd = open(fn, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd < 0) return; write(fd, ntk_fb, (size_t)FB_W * FB_H * 4); close(fd); }
 static void ntk_fb_dump(void)
@@ -717,10 +759,10 @@ static NTSTATUS ntk_video_ioctl(struct kirp *q, u64 *info)
     if (lp_state > 0 && code >= 0x230438 && code <= 0x230450) { lp_ptr_n++; static int seen[8]; if (!seen[(code - 0x230438) / 4]++) fprintf(lp_f, "video pointer ioctl %#x\n", code); }
     switch (code) {
     case 0x23001C: { /* INIT_WIN32K_CALLBACKS */ if (q->outlen >= 0x28) { q->out[0x10] = 0; *(u64 *)(q->out + 0x18) = 0; *(u32 *)(q->out + 0x20) = 0; } *info = q->outlen; return 0; }
-    case 0x230404: if (q->outlen < 8) return ST_BUF_TOO_SMALL; ((u32 *)q->out)[0] = 1; ((u32 *)q->out)[1] = 0x50; *info = 8; return 0;
-    case 0x230400: if (q->outlen < 0x50) return ST_BUF_TOO_SMALL; ntk_fill_mode((u32 *)q->out); *info = 0x50; return 0;
-    case 0x230408: if (q->outlen < 0x50) return ST_BUF_TOO_SMALL; ntk_fill_mode((u32 *)q->out); *info = 0x50; return 0;
-    case 0x23040C: ntk_fb_init(); return 0;
+    case 0x230404: if (q->outlen < 8) return ST_BUF_TOO_SMALL; ntk_modes_init(); ((u32 *)q->out)[0] = (u32)ntk_nmodes; ((u32 *)q->out)[1] = 0x50; *info = 8; return 0;
+    case 0x230400: ntk_modes_init(); if (q->outlen < (u32)ntk_nmodes * 0x50) return ST_BUF_TOO_SMALL; for (int i = 0; i < ntk_nmodes; i++) ntk_fill_mode((u32 *)q->out + i * 20, i); *info = (u64)ntk_nmodes * 0x50; return 0;
+    case 0x230408: if (q->outlen < 0x50) return ST_BUF_TOO_SMALL; ntk_modes_init(); ntk_fill_mode((u32 *)q->out, ntk_mode_cur); *info = 0x50; return 0;
+    case 0x23040C: ntk_fb_init(); if (q->inlen >= 4) ntk_set_mode(*(u32 *)q->in); return 0;
     case 0x230410: return 0;
     case 0x230458: { ntk_fb_init(); if (q->outlen < 0x20) return ST_BUF_TOO_SMALL; memset(q->out, 0, 0x20); *(u64 *)q->out = (u64)ntk_fb; *(u32 *)(q->out + 8) = FB_W * FB_H * 4; *(u64 *)(q->out + 0x10) = (u64)ntk_fb; *(u32 *)(q->out + 0x18) = FB_W * FB_H * 4; *info = 0x20; return 0; }
     case 0x23045C: case 0x23041C: return 0;

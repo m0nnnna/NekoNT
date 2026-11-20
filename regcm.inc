@@ -64,6 +64,7 @@ static void reg_load_file(const char *rel, int overwrite)
     }
     fclose(f); if (trace) fprintf(stderr, "[reg] %s: %ld entries, %ld values set\n", rel, n, set);
 }
+static void ntk_display_reg(void);   /* ntk.inc */
 static void reg_init(void)
 {
     if (reg_ready) return; reg_ready = 1;
@@ -90,7 +91,7 @@ static void reg_init(void)
       char dir[1200]; snprintf(dir, sizeof dir, "%s/c/Windows/system32", sysroot_dir ? sysroot_dir : "."); DIR *d = opendir(dir);
       if (d) { struct dirent *de; while ((de = readdir(d))) { int cpn; char tail[8]; if (sscanf(de->d_name, "c_%d.%7s", &cpn, tail) == 2 && !strcasecmp(tail, "nls")) { char nm[32]; snprintf(nm, sizeof nm, "%d", cpn); reg_set_str(cp, nm, de->d_name, 1); } } closedir(d); }
       char lang[600]; snprintf(lang, sizeof lang, "%s\\Language", NLSKEY); reg_set_str(lang, "Default", "0409", 1); reg_set_str(lang, "InstallLanguage", "0409", 1); }
-    aud_reg_seed();
+    aud_reg_seed(); ntk_display_reg();
     reg_set_str("\\Registry\\Machine\\System\\Select", "x", "", 1);
     reg_set_dword("\\Registry\\Machine\\System\\ControlSet001\\Control\\TimeZoneInformation", "ActiveTimeBias", 0);
     reg_set_dword("\\Registry\\Machine\\System\\Select", "Current", 1); reg_set_dword("\\Registry\\Machine\\System\\Select", "Default", 1); reg_set_dword("\\Registry\\Machine\\System\\Select", "LastKnownGood", 1);

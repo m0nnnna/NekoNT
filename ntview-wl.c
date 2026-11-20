@@ -120,6 +120,17 @@ static void reg(void *d, struct wl_registry *r, uint32_t id, const char *i, uint
     else if (!strcmp(i, "wl_seat")) { seat = wl_registry_bind(r, id, &wl_seat_interface, 5); wl_seat_add_listener(seat, &sl, NULL); }
 }
 static const struct wl_registry_listener rl = { reg, p_noop };
+/* A display mode smaller than the framebuffer is packed at its own stride from the start of the memfd (cursor block [11] w, [12] h; ntk.inc
+   ntk_fill_mode): unpack it into the top-left of a W x H staging image, the rest black. The native mode is returned as-is. */
+static const unsigned *mode_view(const unsigned *fb, const volatile unsigned *cur, int W, int H)
+{
+    static unsigned *stage, lw, lh; unsigned mw = cur && cur[0] == 0x5543544e ? cur[11] : 0, mh = cur && mw ? cur[12] : 0;
+    if (!mw || !mh || mw > (unsigned)W || mh > (unsigned)H || (mw == (unsigned)W && mh == (unsigned)H)) return fb;
+    if (!stage) stage = calloc((size_t)W * H, 4); if (!stage) return fb;
+    if (mw != lw || mh != lh) { memset(stage, 0, (size_t)W * H * 4); lw = mw; lh = mh; }
+    for (unsigned y = 0; y < mh; y++) memcpy(stage + (size_t)y * W, fb + (size_t)y * mw, (size_t)mw * 4);
+    return stage;
+}
 static int desktop_main(int fd)
 {
     struct stat st; size_t fbsz = (size_t)W * H * 4, cursz = 64 + 64 * 64 * 4; int hascur = fstat(fd, &st) == 0 && (size_t)st.st_size >= fbsz + cursz;
@@ -149,7 +160,7 @@ static int desktop_main(int fd)
         if (getppid() != parent) break;
         relmode_tick(cur);
         if (!configured) continue;
-        const unsigned *f = fb; int y0 = H, y1 = -1;
+        const unsigned *f = mode_view(fb, cur, W, H); int y0 = H, y1 = -1;
         if (first) y0 = 0, y1 = H - 1;
         else for (int y = 0; y < H; y++) if (memcmp(prev + (size_t)y * W, f + (size_t)y * W, (size_t)W * 4)) { if (y0 == H) y0 = y; y1 = y; }
         unsigned ns = cur && cur[0] == 0x5543544e ? __atomic_load_n(&cur[1], __ATOMIC_ACQUIRE) : 0;
