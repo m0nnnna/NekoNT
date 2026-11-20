@@ -60,6 +60,12 @@ static void afd_track(int ix)
     if (afd_nsocks < AFD_MAXS) { afd_socks[afd_nsocks].ix = ix; afd_socks[afd_nsocks++].s = s; }
 }
 static int afd_trace(void) { static int t = -1; if (t < 0) t = getenv("NT_AFDLOG") != NULL; return t; }
+/* NT_AFDLOG: the first bytes of each stream send/recv and the connect address */
+static void afd_hex(const char *tag, int fd, const u8 *b, size_t n)
+{
+    if (!afd_trace()) return; fprintf(stderr, "[afd] %s fd=%d %zu bytes:", tag, fd, n);
+    for (size_t i = 0; i < n && i < 64; i++) fprintf(stderr, " %02x", b[i]); fprintf(stderr, n > 64 ? " ...\n" : "\n");
+}
 
 static struct afds *afd_of(struct handle *h) { return h && h->type == H_OTHER && !strcmp(h->path, "afd") ? (struct afds *)h->base : NULL; }
 
@@ -124,6 +130,9 @@ static u32 afd_level(struct handle *h, struct afds *s)
             if (er) { s->connerr = afd_errst(er); s->state = AFDST_BOUND; } else { s->state = AFDST_CONNECTED; s->connerr = 0; }
         } else return 0;
     }
+    /* Linux poll() reports POLLOUT|POLLHUP on a stream socket that was never connected (or whose connect failed); afd.sys has no event for it
+       until a connect completes. Reading it as DISCONNECT|RECEIVE handed WSAEventSelect users (Wow.exe) an FD_CLOSE|FD_READ before FD_CONNECT. */
+    if (s->type == SOCK_STREAM && (s->state == AFDST_OPEN || s->state == AFDST_BOUND)) return s->connerr ? AFDE_CONNFAIL : 0;
     if (s->state == AFDST_LISTEN) { if ((pf.revents & POLLIN) || s->nacc) l |= AFDE_ACCEPT; return l; }
     if (s->connerr && s->state != AFDST_CONNECTED) l |= AFDE_CONNFAIL;
     if (s->state == AFDST_CONNECTED) l |= AFDE_CONNECT;
@@ -168,6 +177,7 @@ static int afd_try(struct afdp *p, NTSTATUS *st, u64 *info)
            walk a zero-filled control buffer with WSA_CMSG_NXTHDR, whose cmsg_len == 0 never advances: a 100% CPU spin in guest code. */
         if (p->op == 6 && p->rctllen) *(u32 *)p->rctllen = 0;
         if (p->op == 6 && p->rflags) *(u32 *)p->rflags = (m.msg_flags & MSG_TRUNC) ? 0x0100 : 0;
+        if (n > 0) afd_hex("recv", fd, iov[0].iov_base, (size_t)n < iov[0].iov_len ? (size_t)n : iov[0].iov_len);
         s->reported &= ~AFDE_RECV; *info = n; *st = (m.msg_flags & MSG_TRUNC) ? 0x80000005 : 0; return 1; }
     case 7: case 8: {
         while (p->sdone < p->slen || p->slen == 0) {
@@ -175,6 +185,7 @@ static int afd_try(struct afdp *p, NTSTATUS *st, u64 *info)
             if (p->hasto) { m.msg_name = &p->to; m.msg_namelen = p->tolen; }
             ssize_t n = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
             if (n < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK) { s->reported &= ~AFDE_SEND; return 0; } *st = afd_errst(errno); *info = p->sdone; return 1; }   /* like Windows, a blocked send re-enables FD_WRITE */
+            afd_hex("send", fd, p->sdata + p->sdone, n);
             p->sdone += n; if (p->slen == 0) break;
         }
         *st = 0; *info = p->sdone; return 1; }
@@ -371,6 +382,9 @@ static NTSTATUS afd_ioctl2(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb
         if (s->state == AFDST_CONNECTING) return 0xC000023B;
         s->connerr = 0;
         int r = connect(fd, (struct sockaddr *)&ss, sl);
+        if (afd_trace()) { char hs[64] = "?"; u16 port = ss.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&ss)->sin6_port : ((struct sockaddr_in *)&ss)->sin_port;
+            inet_ntop(ss.ss_family, ss.ss_family == AF_INET6 ? (void *)&((struct sockaddr_in6 *)&ss)->sin6_addr : (void *)&((struct sockaddr_in *)&ss)->sin_addr, hs, sizeof hs);
+            int ce = errno; fprintf(stderr, "[afd] connect fd=%d %s:%u -> %d errno %d\n", fd, hs, ntohs(port), r, r ? ce : 0); errno = ce; }
         if (r == 0) { s->state = AFDST_CONNECTED; return afd_done(evt, iosb, 0, 0); }
         if (errno != EINPROGRESS) { s->connerr = afd_errst(errno); return afd_done(evt, iosb, s->connerr, 0); }
         s->state = AFDST_CONNECTING; p.op = 1; NTSTATUS qr = afd_queue(&p, iosb); if (qr == 0x103) s->connevt = evt; return qr; }
@@ -438,13 +452,14 @@ static NTSTATUS afd_ioctl2(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb
     case 33: {  /* EVENT_SELECT: { HANDLE Event; ULONG Events } */
         s->evt = afd_ptr(in, w); s->evmask = *(u32 *)(in + (w ? 4 : 8)); s->latched = 0; s->reported = 0; if (s->evmask) { afd_event_update(h, s); afd_nev = 1; }
         return afd_done(evt, iosb, 0, 0); }
-    case 34: {  /* ENUM_NETWORK_EVENTS: { HANDLE Event; ULONG PollEvents; NTSTATUS EventStatus[10] } */
-        u32 sz = w ? 48 : 52, po = w ? 4 : 8; if (ol < sz) return 0xC0000023;
+    case 34: {  /* ENUM_NETWORK_EVENTS: { HANDLE Event; ULONG PollEvents; NTSTATUS EventStatus[10] }. METHOD_NEITHER: msafd passes only the input
+                   buffer (output NULL/0) and afd.sys AfdEnumEvents writes PollEvents/EventStatus back into it; EventStatus is indexed by FD_*_BIT. */
+        u32 sz = w ? 48 : 52, po = w ? 4 : 8; u8 *o = il >= sz ? in : ol >= sz ? out : NULL; if (!o) return 0xC0000023;
         afd_event_update(h, s); u64 ev = afd_ptr(in, w); u32 got = s->latched; s->latched = 0;
-        memset(out, 0, sz); *(u32 *)(out + po) = got;
-        if (got & AFDE_CONNFAIL) *(i32 *)(out + po + 4 + 4 * 8) = (i32)s->connerr;
+        memset(o + po, 0, sz - po); *(u32 *)(o + po) = got;
+        if (got & AFDE_CONNFAIL) *(i32 *)(o + po + 4 + 4 * 4) = (i32)s->connerr;   /* EventStatus[FD_CONNECT_BIT] */
         struct handle *e = ev ? h_get(ev) : NULL; if (e && e->type == H_EVENT) *ev_sig(e) = 0;
-        return afd_done(evt, iosb, 0, sz); }
+        return afd_done(evt, iosb, 0, 0); }
     case 45: put_iosb(iosb, 0x103, 0); return 0x103;   /* ADDRESS_LIST_CHANGE: never fires */
     case 18: case 19: case 20: case 21: case 26: case 27: case 28: case 29: case 35: case 42:   /* connect/disconnect data & options, defer accept, validate group */
         return afd_done(evt, iosb, 0, 0);
