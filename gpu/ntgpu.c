@@ -11,6 +11,8 @@
 #include <errno.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <signal.h>
+#include <execinfo.h>
 #include "vkb_wire.h"
 
 #define VKB_DH2U(h) ((uint64_t)(uintptr_t)(h))
@@ -37,8 +39,14 @@ void *vkb_alloc(size_t n)
 static void ar_reset(void) { ar_cur = ar_head; if (ar_cur) ar_cur->used = 0; }
 
 static VkInstance g_inst;
+struct dev { struct dev *next; VkDevice d; struct phys *ph; int ext; };
+static struct dev *devl;
+/* names = the command and its aliases. The loader hands out a trampoline for every core name, also for core commands newer than the
+   application's apiVersion (vkCmdBindDescriptorSets2 is core 1.4; DXVK asks for 1.3 and enables VK_KHR_maintenance6), and that trampoline
+   jumps through NULL. So, once a device exists, prefer the first name the device itself resolves. */
 PFN_vkVoidFunction vkb_hproc(const char *names)
 {
+    if (devl) for (const char *n = names; *n; n += strlen(n) + 1) if (vkGetDeviceProcAddr(devl->d, n)) return vkGetInstanceProcAddr(g_inst, n);
     for (const char *n = names; *n; n += strlen(n) + 1) { PFN_vkVoidFunction f = vkGetInstanceProcAddr(g_inst, n); if (f) return f; }
     return NULL;
 }
@@ -107,8 +115,6 @@ static void fix_memprops(VkPhysicalDevice p, VkPhysicalDeviceMemoryProperties *m
     for (uint32_t i = 0; i < m->memoryTypeCount; i++)
         if (!(x->imp & (1u << i))) m->memoryTypes[i].propertyFlags &= ~(VkMemoryPropertyFlags)(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
 }
-struct dev { struct dev *next; VkDevice d; struct phys *ph; int ext; };
-static struct dev *devl;
 static struct dev *dev_of(VkDevice d) { for (struct dev *x = devl; x; x = x->next) if (x->d == d) return x; return NULL; }
 struct mem { struct mem *next; VkDeviceMemory m; uint64_t off, size; };
 static struct mem *meml;
@@ -176,8 +182,15 @@ static VKAPI_ATTR void VKAPI_CALL hk_vkFreeMemory(VkDevice d, VkDeviceMemory mm,
     for (struct mem **pp = &meml; *pp; pp = &(*pp)->next) if ((*pp)->m == mm) { struct mem *m = *pp; *pp = m->next; heap_put(m->off, m->size); free(m); break; }
 }
 
+static volatile uint32_t cur_cmd = ~0u;
+static void on_crash(int sig)   /* a crash in the host driver or a replay thunk: name the command (the guest then sees "ntgpu went away") */
+{
+    char b[160]; int n = snprintf(b, sizeof b, "[ntgpu] signal %d in %s\n", sig, cur_cmd < VKB_NCMD ? vkb_cmdname[cur_cmd] : "?"); if (write(2, b, n)) {}
+    void *bt[32]; backtrace_symbols_fd(bt, backtrace(bt, 32), 2); _exit(128 + sig);
+}
 int main(int argc, char **argv)
 {
+    signal(SIGSEGV, on_crash); signal(SIGBUS, on_crash); signal(SIGILL, on_crash); signal(SIGFPE, on_crash); signal(SIGABRT, on_crash);
     if (argc < 3) { fprintf(stderr, "usage: ntgpu <memfd> <socket> (spawned by ntlayer)\n"); return 2; }
     int fd = atoi(argv[1]), sk = atoi(argv[2]); struct stat sb;
     vkb_trace = getenv("NT_GPU_TRACE") != NULL;
@@ -199,7 +212,7 @@ int main(int argc, char **argv)
             w_u64(&w, off);
         } else if (id < VKB_NCMD && vkb_htab[id]) {
             if (vkb_trace) fprintf(stderr, "[ntgpu] %s\n", vkb_cmdname[id]);
-            vkb_htab[id](&r, &w);
+            cur_cmd = id; vkb_htab[id](&r, &w); cur_cmd = ~0u;
             if (r.err) fprintf(stderr, "[ntgpu] %s: malformed request\n", vkb_cmdname[id]);
         } else fprintf(stderr, "[ntgpu] unknown command %u\n", id);
         ctl->rep_len = w.err ? 0 : (uint32_t)(w.p - (shm + VKB_REP_OFF));

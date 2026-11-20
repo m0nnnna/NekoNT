@@ -151,6 +151,84 @@ VKAPI_ATTR void VKAPI_CALL W_vkFreeCommandBuffers(VkDevice d, VkCommandPool p, u
     for (uint32_t i = 0; i < n; i++) dh_free(cb[i]);
 }
 
+/* ---- descriptor update templates (ours). pData of a template update is laid out by the template's entries (offset, stride), which only the
+   create info describes, so the guest keeps the entries and replays the update as a VkWriteDescriptorSet list (vkUpdateDescriptorSets /
+   vkCmdPushDescriptorSet[2]), which the wire carries; the host template is created too (harmless) but never used for updates. ---- */
+struct tmpl { struct tmpl *next; uint64_t h; VkPipelineBindPoint bp; uint32_t n; VkDescriptorUpdateTemplateEntry e[]; };
+static struct tmpl *tmpll; static CRITICAL_SECTION tcs;
+VKAPI_ATTR VkResult VKAPI_CALL W_vkCreateDescriptorUpdateTemplate(VkDevice d, const VkDescriptorUpdateTemplateCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorUpdateTemplate *pt)
+{
+    VkResult r = G_vkCreateDescriptorUpdateTemplate(d, ci, a, pt); if (r != VK_SUCCESS) return r;
+    struct tmpl *t = malloc(sizeof *t + ci->descriptorUpdateEntryCount * sizeof *t->e); if (!t) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    t->h = (uint64_t)*pt; t->bp = ci->pipelineBindPoint; t->n = ci->descriptorUpdateEntryCount; memcpy(t->e, ci->pDescriptorUpdateEntries, t->n * sizeof *t->e);
+    EnterCriticalSection(&tcs); t->next = tmpll; tmpll = t; LeaveCriticalSection(&tcs);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL W_vkDestroyDescriptorUpdateTemplate(VkDevice d, VkDescriptorUpdateTemplate h, const VkAllocationCallbacks *a)
+{
+    EnterCriticalSection(&tcs);
+    for (struct tmpl **pp = &tmpll; *pp; pp = &(*pp)->next) if ((*pp)->h == (uint64_t)h) { struct tmpl *t = *pp; *pp = t->next; free(t); break; }
+    LeaveCriticalSection(&tcs);
+    G_vkDestroyDescriptorUpdateTemplate(d, h, a);
+}
+/* the writes for one template update, in one allocation (caller frees); NULL if the template is unknown */
+static VkWriteDescriptorSet *tmpl_writes(VkDescriptorUpdateTemplate h, VkDescriptorSet set, const void *data, uint32_t *pn, VkPipelineBindPoint *bp)
+{
+    EnterCriticalSection(&tcs); struct tmpl *t = tmpll; while (t && t->h != (uint64_t)h) t = t->next; LeaveCriticalSection(&tcs);
+    if (!t) return NULL;
+    size_t sz = t->n * (sizeof(VkWriteDescriptorSet) + sizeof(VkWriteDescriptorSetInlineUniformBlock) + sizeof(VkWriteDescriptorSetAccelerationStructureKHR)) + 16;
+    for (uint32_t i = 0; i < t->n; i++) sz += t->e[i].descriptorCount * sizeof(VkDescriptorImageInfo) + 8;   /* largest element kind */
+    uint8_t *m = calloc(1, sz); if (!m) return NULL;
+    VkWriteDescriptorSet *w = (VkWriteDescriptorSet *)m; uint8_t *x = m + t->n * sizeof *w; uint32_t k = 0; const uint8_t *src = data;
+    for (uint32_t i = 0; i < t->n; i++) {
+        const VkDescriptorUpdateTemplateEntry *e = &t->e[i]; VkWriteDescriptorSet *o = &w[k];
+        o->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; o->dstSet = set; o->dstBinding = e->dstBinding; o->dstArrayElement = e->dstArrayElement;
+        o->descriptorCount = e->descriptorCount; o->descriptorType = e->descriptorType;
+        size_t es; void **dst;
+        switch (e->descriptorType) {
+        case VK_DESCRIPTOR_TYPE_SAMPLER: case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: es = sizeof(VkDescriptorImageInfo); dst = (void **)&o->pImageInfo; break;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: es = sizeof(VkDescriptorBufferInfo); dst = (void **)&o->pBufferInfo; break;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: es = sizeof(VkBufferView); dst = (void **)&o->pTexelBufferView; break;
+        case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK: {   /* descriptorCount is a byte count, the bytes are contiguous at offset */
+            VkWriteDescriptorSetInlineUniformBlock *u = (void *)x; x += sizeof *u;
+            u->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK; u->dataSize = e->descriptorCount; u->pData = src + e->offset; o->pNext = u; k++; continue; }
+        case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+            VkWriteDescriptorSetAccelerationStructureKHR *u = (void *)x; x += sizeof *u; x = (uint8_t *)(((uintptr_t)x + 7) & ~(uintptr_t)7);
+            VkAccelerationStructureKHR *as = (void *)x; x += e->descriptorCount * sizeof *as;
+            for (uint32_t j = 0; j < e->descriptorCount; j++) memcpy(&as[j], src + e->offset + j * e->stride, sizeof *as);
+            u->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR; u->accelerationStructureCount = e->descriptorCount; u->pAccelerationStructures = as; o->pNext = u; k++; continue; }
+        default: continue;   /* not carried */
+        }
+        x = (uint8_t *)(((uintptr_t)x + 7) & ~(uintptr_t)7); *dst = x;
+        for (uint32_t j = 0; j < e->descriptorCount; j++) memcpy(x + j * es, src + e->offset + j * e->stride, es);
+        x += e->descriptorCount * es; k++;
+    }
+    *pn = k; if (bp) *bp = t->bp; return w;
+}
+VKAPI_ATTR void VKAPI_CALL G_vkUpdateDescriptorSetWithTemplate(VkDevice d, VkDescriptorSet set, VkDescriptorUpdateTemplate h, const void *data)
+{
+    uint32_t n; VkWriteDescriptorSet *w = tmpl_writes(h, set, data, &n, NULL); if (!w) return;
+    if (n) G_vkUpdateDescriptorSets(d, n, w, 0, NULL);
+    free(w);
+}
+VKAPI_ATTR void VKAPI_CALL G_vkCmdPushDescriptorSetWithTemplate(VkCommandBuffer cb, VkDescriptorUpdateTemplate h, VkPipelineLayout l, uint32_t set, const void *data)
+{
+    uint32_t n; VkPipelineBindPoint bp; VkWriteDescriptorSet *w = tmpl_writes(h, VK_NULL_HANDLE, data, &n, &bp); if (!w) return;
+    if (n) G_vkCmdPushDescriptorSet(cb, bp, l, set, n, w);
+    free(w);
+}
+VKAPI_ATTR void VKAPI_CALL G_vkCmdPushDescriptorSetWithTemplate2(VkCommandBuffer cb, const VkPushDescriptorSetWithTemplateInfo *i)
+{
+    uint32_t n; VkPipelineBindPoint bp; VkWriteDescriptorSet *w = tmpl_writes(i->descriptorUpdateTemplate, VK_NULL_HANDLE, i->pData, &n, &bp); if (!w) return;
+    VkPushDescriptorSetInfo p = { VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO, i->pNext,
+        bp == VK_PIPELINE_BIND_POINT_COMPUTE ? VK_SHADER_STAGE_COMPUTE_BIT : bp == VK_PIPELINE_BIND_POINT_GRAPHICS ? VK_SHADER_STAGE_ALL_GRAPHICS : VK_SHADER_STAGE_ALL,
+        i->layout, i->set, n, w };
+    if (n) G_vkCmdPushDescriptorSet2(cb, &p);
+    free(w);
+}
+
 /* ---- WSI (ours; design after Mesa's software win32 WSI, src/vulkan/wsi/wsi_common_win32.cpp). The host instance/device enable
    VK_KHR_surface/VK_KHR_swapchain (so PRESENT_SRC_KHR is a legal layout there) but never create a host surface: swapchain images are plain
    bridge VkImages; vkQueuePresentKHR copies the image into a HOST_VISIBLE buffer (the shared heap) and blits it with GDI into the window's
@@ -354,6 +432,6 @@ __declspec(dllexport) VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstance
 BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID r)
 {
     (void)h; (void)r;
-    if (why == DLL_PROCESS_ATTACH) InitializeCriticalSection(&cs);
+    if (why == DLL_PROCESS_ATTACH) { InitializeCriticalSection(&cs); InitializeCriticalSection(&tcs); }
     return TRUE;
 }

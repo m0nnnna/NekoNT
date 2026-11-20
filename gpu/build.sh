@@ -4,7 +4,7 @@
 set -e
 cd "$(dirname "$0")"
 python3 gen_vkbridge.py vkb_gen.h
-gcc -O2 -Wall -o ../ntgpu ntgpu.c -lvulkan
+gcc -O2 -g -rdynamic -Wall -o ../ntgpu ntgpu.c -lvulkan
 mkdir -p out/inc
 ln -sfn /usr/include/vulkan out/inc/vulkan; ln -sfn /usr/include/vk_video out/inc/vk_video   # Vulkan headers only (not the glibc tree)
 x86_64-w64-mingw32-gcc -O2 -Wall -shared -static-libgcc -Iout/inc -o out/nekovk.dll nekovk.c -lgdi32

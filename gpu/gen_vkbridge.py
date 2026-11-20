@@ -16,7 +16,9 @@ SCALARS = {'uint8_t', 'int8_t', 'uint16_t', 'int16_t', 'uint32_t', 'int32_t', 'u
            'VkBool32', 'VkDeviceSize', 'VkDeviceAddress', 'VkSampleMask', 'VkFlags', 'VkFlags64'}
 # implemented by hand in nekovk.c (guest side only: never sent over the wire as such)
 GUEST_ONLY = {'vkGetInstanceProcAddr', 'vkGetDeviceProcAddr', 'vkEnumerateDeviceLayerProperties', 'vkEnumerateInstanceLayerProperties',
-              'vkMapMemory', 'vkUnmapMemory', 'vkMapMemory2', 'vkUnmapMemory2'}
+              'vkMapMemory', 'vkUnmapMemory', 'vkMapMemory2', 'vkUnmapMemory2',
+              # template updates: pData's layout is defined by the template; nekovk.c turns them into VkWriteDescriptorSet lists
+              'vkUpdateDescriptorSetWithTemplate', 'vkCmdPushDescriptorSetWithTemplate', 'vkCmdPushDescriptorSetWithTemplate2'}
 # window-system integration, implemented in the guest (nekovk.c: Win32 surface, swapchain of bridge images, GDI present)
 WSI = {'vkCreateWin32SurfaceKHR', 'vkDestroySurfaceKHR', 'vkGetPhysicalDeviceWin32PresentationSupportKHR', 'vkGetPhysicalDeviceSurfaceSupportKHR',
        'vkGetPhysicalDeviceSurfaceCapabilitiesKHR', 'vkGetPhysicalDeviceSurfaceFormatsKHR', 'vkGetPhysicalDeviceSurfacePresentModesKHR',
@@ -26,7 +28,7 @@ GUEST_ONLY |= WSI
 WSI_OTHER = re.compile(r'Surface|Swapchain|Present')   # other WSI commands: not in the name table (their handles are guest objects)
 # thunk generated, but the name table points at a hand-written W_<cmd> in nekovk.c that wraps it
 GUEST_WRAP = {'vkEnumerateInstanceExtensionProperties', 'vkEnumerateDeviceExtensionProperties', 'vkCreateInstance', 'vkCreateDevice',
-              'vkDestroyInstance', 'vkDestroyDevice', 'vkFreeCommandBuffers'}
+              'vkDestroyInstance', 'vkDestroyDevice', 'vkFreeCommandBuffers', 'vkCreateDescriptorUpdateTemplate', 'vkDestroyDescriptorUpdateTemplate'}
 # host handler calls hk_<cmd> (in ntgpu.c) instead of the driver
 HOST_HOOK = {'vkCreateInstance', 'vkDestroyInstance', 'vkCreateDevice', 'vkAllocateMemory', 'vkFreeMemory', 'vkCreateBuffer',
              'vkGetPhysicalDeviceMemoryProperties', 'vkGetPhysicalDeviceMemoryProperties2'}
