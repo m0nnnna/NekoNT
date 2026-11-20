@@ -17,8 +17,16 @@ SCALARS = {'uint8_t', 'int8_t', 'uint16_t', 'int16_t', 'uint32_t', 'int32_t', 'u
 # implemented by hand in nekovk.c (guest side only: never sent over the wire as such)
 GUEST_ONLY = {'vkGetInstanceProcAddr', 'vkGetDeviceProcAddr', 'vkEnumerateDeviceLayerProperties', 'vkEnumerateInstanceLayerProperties',
               'vkMapMemory', 'vkUnmapMemory', 'vkMapMemory2', 'vkUnmapMemory2'}
+# window-system integration, implemented in the guest (nekovk.c: Win32 surface, swapchain of bridge images, GDI present)
+WSI = {'vkCreateWin32SurfaceKHR', 'vkDestroySurfaceKHR', 'vkGetPhysicalDeviceWin32PresentationSupportKHR', 'vkGetPhysicalDeviceSurfaceSupportKHR',
+       'vkGetPhysicalDeviceSurfaceCapabilitiesKHR', 'vkGetPhysicalDeviceSurfaceFormatsKHR', 'vkGetPhysicalDeviceSurfacePresentModesKHR',
+       'vkGetPhysicalDevicePresentRectanglesKHR', 'vkGetDeviceGroupPresentCapabilitiesKHR', 'vkGetDeviceGroupSurfacePresentModesKHR',
+       'vkCreateSwapchainKHR', 'vkDestroySwapchainKHR', 'vkGetSwapchainImagesKHR', 'vkAcquireNextImageKHR', 'vkAcquireNextImage2KHR', 'vkQueuePresentKHR'}
+GUEST_ONLY |= WSI
+WSI_OTHER = re.compile(r'Surface|Swapchain|Present')   # other WSI commands: not in the name table (their handles are guest objects)
 # thunk generated, but the name table points at a hand-written W_<cmd> in nekovk.c that wraps it
-GUEST_WRAP = {'vkEnumerateInstanceExtensionProperties', 'vkEnumerateDeviceExtensionProperties'}
+GUEST_WRAP = {'vkEnumerateInstanceExtensionProperties', 'vkEnumerateDeviceExtensionProperties', 'vkCreateInstance', 'vkCreateDevice',
+              'vkDestroyInstance', 'vkDestroyDevice', 'vkFreeCommandBuffers'}
 # host handler calls hk_<cmd> (in ntgpu.c) instead of the driver
 HOST_HOOK = {'vkCreateInstance', 'vkDestroyInstance', 'vkCreateDevice', 'vkAllocateMemory', 'vkFreeMemory', 'vkCreateBuffer',
              'vkGetPhysicalDeviceMemoryProperties', 'vkGetPhysicalDeviceMemoryProperties2'}
@@ -301,6 +309,7 @@ def emit(vk):
         P('}')
     tab = []
     for c in cmds:
+        if c.name not in GUEST_ONLY and WSI_OTHER.search(c.name): continue
         f = ('W_' if c.name in GUEST_WRAP else 'G_') + c.name
         for n in [c.name] + aliases.get(c.name, []): tab.append((n, f))
     tab.sort()
