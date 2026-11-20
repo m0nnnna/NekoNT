@@ -147,12 +147,20 @@ static __thread struct nthread *ntk_tls_me;
 static int ntk_nthreads = 1;
 static u8 *ntk_ethread; static u64 ntk_w32_thread;
 static volatile unsigned long ntk_baton_gen;   /* bumped on every hand-over; the spin monitor (threads.inc) watches it */
-static void ntk_baton_release(struct nthread *me) { NTK_PUB(); me->w32thread = ntk_w32_thread; me->ethread = ntk_ethread; me->sel = sud_selector; pthread_mutex_unlock(&ntk_baton); }
+/* The baton serialises all emulated-kernel state (handles, objects, waits, win32k, the ntk_* "current thread" globals below). Guest user-mode code
+   runs WITHOUT it: sigsys/sigsegv take it on entry (nt_baton_enter) and drop it on the way back to user mode (nt_baton_leave); kernel threads
+   and kernel code keep it except while sleeping. sud_selector, teb and the fs/gs bases (nt_tmap) are per thread, so nothing here swaps them.
+   NT_SERIAL=1 restores the old one-thread-at-a-time behaviour (the baton is then held across guest code too). */
+static __thread int ntk_held;
+static int ntk_par_v = -1;
+static int ntk_par(void) { if (ntk_par_v < 0) ntk_par_v = !getenv("NT_SERIAL"); return ntk_par_v; }
+static void ntk_baton_release(struct nthread *me) { NTK_PUB(); me->w32thread = ntk_w32_thread; me->ethread = ntk_ethread; ntk_held = 0; pthread_mutex_unlock(&ntk_baton); }
 static void ntk_baton_acquire(struct nthread *me)
 {
-    pthread_mutex_lock(&ntk_baton); ntk_baton_gen++; ntk_cur = me; ntk_w32_thread = me->w32thread; ntk_ethread = me->ethread;
-    nt_fs_base = me->fs_base; nt_gs_base = (u64)me->teb; teb = me->teb; sud_selector = me->sel;
+    pthread_mutex_lock(&ntk_baton); ntk_held = 1; ntk_baton_gen++; ntk_cur = me; ntk_w32_thread = me->w32thread; ntk_ethread = me->ethread; teb = me->teb;
 }
+static int nt_baton_enter(void) { struct nthread *me = ntk_tls_me; if (!me || ntk_held) return 0; ntk_baton_acquire(me); return 1; }
+static void nt_baton_leave(int took) { if (took && ntk_held && ntk_par()) ntk_baton_release(ntk_tls_me); }
 static void ntk_yield(void)
 {
     ntk_timers_poll();
@@ -254,7 +262,7 @@ static void ntk_threads_register_main(void)
     if (ntk_tls_me) return;
     ntk_main_thread.teb = teb; syscall(SYS_arch_prctl, ARCH_GET_FS, &ntk_main_thread.fs_base); ntk_main_thread.tid = (u32)syscall(SYS_gettid);
     snprintf(ntk_main_thread.name, sizeof ntk_main_thread.name, "main");
-    ntk_tls_me = &ntk_main_thread; pthread_mutex_lock(&ntk_baton); ntk_cur = &ntk_main_thread;
+    ntk_tls_me = &ntk_main_thread; pthread_mutex_lock(&ntk_baton); ntk_held = 1; ntk_cur = &ntk_main_thread;
 }
 
 static void *ntk_thread_tramp(void *a)
@@ -269,14 +277,14 @@ static void *ntk_thread_tramp(void *a)
     *(u64 *)(t + 0x08) = (u64)sb + ssz; *(u64 *)(t + 0x10) = (u64)sb;
     *(u16 *)(t + 0x1258) = 0; *(u16 *)(t + 0x125a) = 522; *(u64 *)(t + 0x1260) = (u64)(t + 0x1268);
     me->ethread = calloc(1, 0x2000); *(u64 *)(t + 0x188) = (u64)me->ethread;
-    syscall(SYS_arch_prctl, ARCH_SET_GS, t); syscall(SYS_arch_prctl, ARCH_GET_FS, &me->fs_base);
+    syscall(SYS_arch_prctl, ARCH_SET_GS, t); syscall(SYS_arch_prctl, ARCH_GET_FS, &me->fs_base); teb = t; sud_selector = me->sel; nt_tmap_self((u64)t, 0);
     if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)&__executable_start, (unsigned long)((char *)&etext - (char *)&__executable_start), &sud_selector)) fprintf(stderr, "[ntk] SUD enable failed in thread: %s\n", strerror(errno));
     ntk_baton_acquire(me);
     resv_add((u64)me->teb, 0x4000);
     if (trace) fprintf(stderr, "[ntk] thread '%s' (tid %u) running\n", me->name, me->tid);
     me->fn();
     if (trace) fprintf(stderr, "[ntk] thread '%s' returned\n", me->name);
-    ntk_nthreads--; ntk_baton_release(me); return NULL;
+    nt_tmap_self(0, 1); ntk_nthreads--; ntk_baton_release(me); return NULL;
 }
 static void ntk_spawn_thread(const char *name, void (*fn)(void))
 {
@@ -842,9 +850,11 @@ K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
     if (ntk_cbdepth >= 16) return ST_NO_MEMORY;
     int depth = ntk_cbdepth++;
     if (setjmp(ntk_cbjb[depth]) == 0) {
+        int rel = ntk_par() && ntk_held && ntk_tls_me; if (rel) ntk_baton_release(ntk_tls_me);   /* user code runs without the baton; NtCallbackReturn comes back holding it */
         sud_selector = BLOCK;
         ((NTSTATUS MS (*)(void *, u32))fn)(in, inlen);
         sud_selector = BLOCK;
+        if (rel) ntk_baton_acquire(ntk_tls_me);
         ntk_cbdepth = depth; if (out) *out = 0; if (outlen) *outlen = 0; return 0;
     }
     sud_selector = BLOCK; ntk_cbdepth = depth;
@@ -1215,7 +1225,7 @@ static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
         if (ntk_hdesk) { u64 ok = ntk_call("NtUserSetThreadDesktop", 1, ntk_hdesk, 0, 0, 0, 0, 0); if (trace) fprintf(stderr, "[ntk] user thread attached to the desktop -> %#lx\n", ok); } }
     u32 idx = id - 0x1000; if (idx >= ntk_ssdt_limit) return (NTSTATUS)0xC000001C;
     kfn16 f = (kfn16)ntk_ssdt[idx];
-    { static i64 lastpoll; i64 n = ntk_now100(); if (n - lastpoll > 10000 && !ntk_in_timers) { lastpoll = n; ntk_timers_poll(); if (idev_enabled() && ntk_nthreads > 1 && ntk_tls_me && ntk_contended()) ntk_yield(); } }   /* app threads that never block in a kernel wait (PeekMessage loops) still need timers/input/present ticks */
+    { static i64 lastpoll; i64 n = ntk_now100(); if (n - lastpoll > 10000 && !ntk_in_timers) { lastpoll = n; ntk_timers_poll(); if (!ntk_par() && idev_enabled() && ntk_nthreads > 1 && ntk_tls_me && ntk_contended()) ntk_yield(); } }   /* app threads that never block in a kernel wait (PeekMessage loops) still need timers/input/present ticks */
     /* Like NT's system-call dispatcher: a pending user-mode GDI batch (TEB.GdiBatchCount, filled by gdi32 for PatBlt/FillRect/
        ExtTextOut and friends) is flushed through win32k's BatchFlushRoutine before the next GUI service runs. */
     static int main_depth; int ism = ntk_is_main_thread();

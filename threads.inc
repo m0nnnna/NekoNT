@@ -89,6 +89,7 @@ static void ut_yield(void)
 static void ut_preempt(void)
 {
     if (ut_alive < 2) return; i64 n = ntk_now100(); if (n - ut_slice_start < 20000) return;
+    if (ntk_par()) { ut_slice_start = n; ntk_timers_poll(); struct uthread *u = ut_cur(); if (u && u->kill_req && !u->is_main) ut_exit(0xC000013A); return; }   /* the baton is dropped on every return to user mode: nothing to hand over */
     if (!ntk_contended()) { ut_slice_start = n; ntk_timers_poll(); return; }   /* nobody wants the baton: keep running */
     ut_yield();
 }
@@ -154,7 +155,7 @@ static void *ut_spin_monitor(void *a)
 }
 static void ut_spin_monitor_start(void)
 {
-    static int started; if (started || getenv("NT_NO_SPIN_PREEMPT")) return; started = 1;
+    static int started; if (started || getenv("NT_NO_SPIN_PREEMPT") || ntk_par()) return; started = 1;   /* parallel mode: spinning guest code never holds the baton */
     struct ksigaction k = { ut_spin_handler, SA_SIGINFO | SA_ONSTACK | SA_RESTART | 0x04000000, nt_restorer, 0 };
     syscall(SYS_rt_sigaction, UT_SPIN_SIG, &k, NULL, 8);
     pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64 << 10);
@@ -169,8 +170,8 @@ void ut_exit(u32 status)
     if (trace) fprintf(stderr, "[ut] thread %u exits status %#x (alive %d)\n", u->tid, status, ut_alive);
     if (ut_alive <= 0) ut_finish_process(u->is_main ? status : 0);
     ntk_kick_all();
-    if (u->is_main) { ntk_baton_release(ntk_tls_me); for (;;) pause(); }     /* the main thread ended but other threads keep the process alive */
-    ntk_kick_all(); ntk_nthreads--; ntk_baton_release(ntk_tls_me);
+    if (u->is_main) { ntk_baton_release(ntk_tls_me); for (;;) pause(); }   /* keeps its nt_tmap entry: signals can still land here */     /* the main thread ended but other threads keep the process alive */
+    ntk_kick_all(); ntk_nthreads--; nt_tmap_self(0, 1); ntk_baton_release(ntk_tls_me);
     syscall(SYS_exit, 0);
 }
 struct ut_start { struct uthread *ut; struct nthread *nth; };
@@ -179,7 +180,7 @@ static void *ut_tramp(void *a)
     struct ut_start *st = a; struct uthread *ut = st->ut; struct nthread *me = st->nth; free(st); ntk_tls_me = me; me->tid = (u32)syscall(SYS_gettid);
     size_t asz = 8 << 20; void *as = mmap(0, asz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); stack_t ss = { as, SS_AUTODISARM, asz }; sigaltstack(&ss, NULL); alt_lo = (unsigned long)as; alt_hi = alt_lo + asz;
     u8 *t = ut->teb; me->teb = t; me->ethread = (u8 *)(*(u64 *)(t + 0x188));
-    syscall(SYS_arch_prctl, ARCH_SET_GS, t); syscall(SYS_arch_prctl, ARCH_GET_FS, &me->fs_base);
+    syscall(SYS_arch_prctl, ARCH_SET_GS, t); syscall(SYS_arch_prctl, ARCH_GET_FS, &me->fs_base); teb = t; sud_selector = ALLOW; nt_tmap_self((u64)t, 0);
     if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)&__executable_start, (unsigned long)((char *)&etext - (char *)&__executable_start), &sud_selector)) fprintf(stderr, "[ut] SUD enable failed: %s\n", strerror(errno));
     ntk_baton_acquire(me); ut_slice_start = ntk_now100();
     for (i64 bo = 0; ut->suspended; ) { ntk_watch_reset(); ut_sleep_bo(&bo, 0, 0, 0); }
@@ -188,9 +189,10 @@ static void *ut_tramp(void *a)
     void (*MS thunk)(void *, void *) = find_export(ntdll_img, "LdrInitializeThunk");
     u64 top = (*(u64 *)(ut->ctx + 0x98) - 0x1000) & ~0xfull; void *fnp = (void *)thunk;
     u64 fs32 = 0; if (wow64 && *(u32 *)(t + 0x180c)) { wow_set_fs32(t + 0x2000); fs32 = nt_wow_sel; }   /* WoW64: this thread's GDT TLS entry -> its TEB32 */
+    nt_baton_leave(1);   /* guest user code runs without the baton */
     sud_selector = BLOCK;
     __asm__ volatile("test %%rsi, %%rsi\n\tjz 1f\n\tmov %%esi, %%fs\n1:\n\tmov %%rsp, %%r12\n\tmov %0, %%rsp\n\tcall *%%rax\n\tmov %%r12, %%rsp" :: "r"(top), "a"(fnp), "c"((u64)ut->ctx), "d"((u64)ntdll_img), "S"(fs32) : "r12", "r8", "r9", "r10", "r11", "memory", "cc");
-    sud_selector = ALLOW; fprintf(stderr, "[ut] LdrInitializeThunk returned in thread %u\n", ut->tid); ut_exit(0);
+    syscall(SYS_arch_prctl, ARCH_SET_FS, me->fs_base); sud_selector = ALLOW; nt_baton_enter(); fprintf(stderr, "[ut] LdrInitializeThunk returned in thread %u\n", ut->tid); ut_exit(0);
     return NULL;
 }
 static u8 *ut_wow_stk; static u64 ut_wow_ssz; static u32 ut_wow_start, ut_wow_arg;   /* NtCreateThreadEx -> ut_create hand-off for a 32-bit thread (baton-serialised) */

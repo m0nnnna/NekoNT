@@ -58,7 +58,7 @@ static void ntk_fb_dump(void);
 static u8 **w32k_img_p;
 static const char *sysroot;
 static int trace = 1;
-static volatile char sud_selector;
+static __thread volatile char sud_selector;   /* per thread: each thread arms SUD on its own copy (guest code runs in parallel; see ntk_baton) */
 #define ALLOW 0
 #define BLOCK 1
 
@@ -449,7 +449,8 @@ static void sigalrm_handler(int sig, siginfo_t *si, void *ctx)
     jobs_on_exit(); _exit(124);
 }
 /* ---------------- process state ---------------- */
-static u8 *teb, *peb, *kusd;
+static __thread u8 *teb;   /* the current thread's TEB64 */
+static u8 *peb, *kusd;
 static u8 *peb32; static int wow64;   /* WoW64: 32-bit PEB (below 2GB) when the exe is PE32 i386 */
 static u8 *wow_cpu_of(u8 *tb) { return wow64 && tb ? *(u8 **)(tb + 0x1488) : NULL; }   /* TlsSlots[WOW64_TLS_CPURESERVED]: u16 Flags, u16 Machine, WOW64_CONTEXT */
 static struct pe ntdll_pe, exe_pe;
@@ -1661,8 +1662,24 @@ extern void nt_restorer(void);
 extern void nt_sig_entry(void);
 extern u64 nt_fs_base, nt_gs_base, nt_vdso_lo, nt_vdso_hi; extern u16 nt_wow_sel;
 extern void *nt_handlers[32];
+/* host tid -> {fs base, gs base} for nt_sig_entry. Open addressing on tid & 4095; a dead thread's key becomes a tombstone (~0) so probe chains of
+   live entries never see an empty slot. Writers serialise on nt_tm_lk; the signal path only reads its own (already published) entry. */
+extern u32 nt_tm_tid[4096]; extern u64 nt_tm_fs[4096], nt_tm_gs[4096];
+#include <pthread.h>
+static pthread_mutex_t nt_tm_lk = PTHREAD_MUTEX_INITIALIZER;
+static void nt_tmap_set(u32 tid, u64 fs, u64 gs, int del)
+{
+    pthread_mutex_lock(&nt_tm_lk); u32 i = tid & 4095, ins = ~0u;
+    for (int k = 0; k < 4096; k++, i = (i + 1) & 4095) { u32 v = nt_tm_tid[i]; if (v == tid) { ins = i; break; } if (v == ~0u && ins == ~0u) ins = i; if (!v) { if (ins == ~0u) ins = i; break; } }
+    if (ins != ~0u && del) { if (nt_tm_tid[ins] == tid) __atomic_store_n(&nt_tm_tid[ins], ~0u, __ATOMIC_RELEASE); }
+    else if (ins != ~0u) { nt_tm_fs[ins] = fs; nt_tm_gs[ins] = gs; __atomic_store_n(&nt_tm_tid[ins], tid, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&nt_tm_lk);
+}
+static void nt_tmap_self(u64 gs, int del) { u64 fs = 0; syscall(SYS_arch_prctl, ARCH_GET_FS, &fs); nt_tmap_set((u32)syscall(SYS_gettid), fs, gs, del); }
+static int nt_baton_enter(void); static void nt_baton_leave(int took);
 extern char nt_stub_start[], nt_stub_end[];
 __asm__(".data\n.globl nt_fs_base\nnt_fs_base: .quad 0\n.globl nt_gs_base\nnt_gs_base: .quad 0\n"
+        ".globl nt_tm_tid\n.align 64\nnt_tm_tid: .fill 4096,4,0\n.globl nt_tm_fs\nnt_tm_fs: .fill 4096,8,0\n.globl nt_tm_gs\nnt_tm_gs: .fill 4096,8,0\n"
         ".globl nt_vdso_lo\nnt_vdso_lo: .quad 0\n.globl nt_vdso_hi\nnt_vdso_hi: .quad 0\n.globl nt_wow_sel\nnt_wow_sel: .quad 0\n"
         ".globl nt_handlers\n.align 8\nnt_handlers: .fill 32,8,0\n"
         ".text\n.globl nt_stub_start\nnt_stub_start:\n"
@@ -1673,11 +1690,15 @@ __asm__(".data\n.globl nt_fs_base\nnt_fs_base: .quad 0\n.globl nt_gs_base\nnt_gs
         "  cmpw $0, nt_wow_sel(%rip)\n  je 1f\n  movzwl 188(%rsp), %eax\n  cmpw nt_wow_sel(%rip), %ax\n  jne 1f\n"
         "  verr %ax\n  jnz 1f\n  movw %ax, %fs\n"
         "1:\n  movl $15, %eax\n  syscall\n.size nt_restorer, .-nt_restorer\n"
+        /* fs (glibc TLS) and gs (TEB64) bases of the interrupted thread come from nt_tmap, keyed by host tid (several threads can be in guest
+           code at once, so one global pair is not enough). Unregistered threads keep fs/gs as they are. */
         ".globl nt_sig_entry\n.type nt_sig_entry,@function\nnt_sig_entry:\n"
-        "  movw %fs, %ax\n  movw %ax, 196(%rsp)\n  pushq %rdi\n  pushq %rsi\n  pushq %rdx\n"
-        "  movl $158, %eax\n  movl $0x1002, %edi\n  movq nt_fs_base(%rip), %rsi\n  syscall\n"
-        "  movl $158, %eax\n  movl $0x1001, %edi\n  movq nt_gs_base(%rip), %rsi\n  syscall\n"
-        "  popq %rdx\n  popq %rsi\n  popq %rdi\n"
+        "  movw %fs, %ax\n  movw %ax, 196(%rsp)\n  pushq %rdi\n  pushq %rsi\n  pushq %rdx\n  pushq %rcx\n  pushq %r11\n  pushq %r8\n"
+        "  movl $186, %eax\n  syscall\n  movl %eax, %edx\n  andl $4095, %edx\n  movl $4096, %r8d\n  leaq nt_tm_tid(%rip), %rcx\n"
+        "2:\n  movl (%rcx,%rdx,4), %esi\n  cmpl %esi, %eax\n  je 3f\n  testl %esi, %esi\n  jz 4f\n  incl %edx\n  andl $4095, %edx\n  decl %r8d\n  jnz 2b\n  jmp 4f\n"
+        "3:\n  movl %edx, %r8d\n  leaq nt_tm_fs(%rip), %rcx\n  movq (%rcx,%r8,8), %rsi\n  movl $158, %eax\n  movl $0x1002, %edi\n  syscall\n"
+        "  leaq nt_tm_gs(%rip), %rcx\n  movq (%rcx,%r8,8), %rsi\n  movl $158, %eax\n  movl $0x1001, %edi\n  syscall\n"
+        "4:\n  popq %r8\n  popq %r11\n  popq %rcx\n  popq %rdx\n  popq %rsi\n  popq %rdi\n"
         "  leaq nt_handlers(%rip), %rax\n  jmpq *(%rax,%rdi,8)\n"
         ".size nt_sig_entry, .-nt_sig_entry\n"
         ".globl nt_stub_end\nnt_stub_end:\n");
@@ -1718,6 +1739,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
 {
     ucontext_t *uc = ctx; greg_t *r = uc->uc_mcontext.gregs;
     sud_selector = ALLOW;
+    int took = nt_baton_enter();   /* guest user code runs without the baton; every syscall takes it (NtCallbackReturn longjmps out still holding it) */
     ut_note_regs(r);
     ut_preempt();
     u64 save_sb = *(u64 *)(teb + 8), save_sl = *(u64 *)(teb + 0x10); user_sb = save_sb; user_sl = save_sl; if (alt_hi) { *(u64 *)(teb + 8) = alt_hi; *(u64 *)(teb + 0x10) = alt_lo; }
@@ -1779,6 +1801,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
         r[REG_RAX] = kdone ? (greg_t)kret : (greg_t)(u32)st; if (!kdone && st < 0) r[REG_RAX] = (greg_t)(int64_t)st & 0xffffffff;
     }
     *(u64 *)(teb + 8) = save_sb; *(u64 *)(teb + 0x10) = save_sl;
+    nt_baton_leave(took);
     sud_selector = BLOCK;
 }
 
@@ -1944,7 +1967,14 @@ static void memscan_dump(const char *hex)
         for (u8 *p = (u8 *)st; p + pl <= (u8 *)en && hits < 20; ) { u8 *q = memmem(p, (u8 *)en - p, pat, pl); if (!q) break; hits++; fprintf(stderr, "[memscan] hit %p map %.60s", q, ml); u8 *c0 = q - 32 >= (u8 *)st ? q - 32 : q; for (u8 *c = c0; c < q + 64 && c < (u8 *)en; c++) fprintf(stderr, "%s%02x", c == q ? "|" : "", *c); fprintf(stderr, "\n"); p = q + 1; } }
     if (mf) fclose(mf); fprintf(stderr, "[memscan] %d hits\n", hits);
 }
+static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx);
 static void sigsegv_handler(int sig, siginfo_t *si, void *ctx)
+{
+    sud_selector = ALLOW; int took = nt_baton_enter(); char sel;
+    sigsegv_handler_inner(sig, si, ctx);
+    sel = sud_selector; sud_selector = ALLOW; nt_baton_leave(took); sud_selector = sel;
+}
+static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx)
 {
     sud_selector = ALLOW;
     if (sig == SIGTRAP && wrd_trap(((ucontext_t *)ctx)->uc_mcontext.gregs)) { sud_selector = BLOCK; return; }
@@ -2224,7 +2254,7 @@ int main(int argc, char **argv)
 
     static char sysstk[16 << 20]; stack_t sst = { sysstk, SS_AUTODISARM, sizeof sysstk }; sigaltstack(&sst, NULL); alt_lo = (unsigned long)sysstk; alt_hi = alt_lo + sizeof sysstk;
     nt_handlers[SIGSYS] = sigsys_handler; nt_handlers[SIGSEGV] = sigsegv_handler; nt_handlers[SIGILL] = sigsegv_handler; nt_handlers[SIGTRAP] = sigsegv_handler; nt_handlers[SIGFPE] = sigsegv_handler; nt_handlers[SIGBUS] = sigsegv_handler; nt_handlers[SIGALRM] = sigalrm_handler;
-    syscall(SYS_arch_prctl, ARCH_GET_FS, &nt_fs_base); nt_gs_base = (u64)teb;
+    syscall(SYS_arch_prctl, ARCH_GET_FS, &nt_fs_base); nt_gs_base = (u64)teb; nt_tmap_self((u64)teb, 0);
     struct ksigaction ka = { nt_sig_entry, SA_SIGINFO | SA_NODEFER | SA_ONSTACK | 0x04000000, nt_restorer, 0 };
     syscall(SYS_rt_sigaction, SIGSYS, &ka, NULL, 8);
     { struct ksigaction kw = { nt_sig_entry, SA_SIGINFO | SA_ONSTACK | 0x04000000, nt_restorer, 0 }; syscall(SYS_rt_sigaction, SIGALRM, &kw, NULL, 8); { struct ksigaction ku = { ut_dump_handler, SA_SIGINFO | SA_ONSTACK | SA_RESTART | 0x04000000, nt_restorer, 0 }; syscall(SYS_rt_sigaction, SIGUSR2, &ku, NULL, 8); } if (getenv("NT_WATCHDOG")) alarm(atoi(getenv("NT_WATCHDOG"))); }
@@ -2265,11 +2295,12 @@ int main(int argc, char **argv)
     }
     if (child_mode) { u8 *pp = *(u8 **)(peb + 0x20); if (pp) { i64 chv = *(i64 *)(pp + 0x10); if (chv >= -4 && chv <= -1) *(u64 *)(pp + 0x10) = 0; if (getenv("NT_DBGCHILD")) { u16 *e = *(u16 **)(pp + 0x80); fprintf(stderr, "[child] params=%p flags=%#x env=%p envsize=%#lx first=%c%c%c\n", pp, *(u32 *)(pp + 8), e, *(u64 *)(pp + 0x3f0), e ? e[0] : '?', e ? e[1] : '?', e ? e[2] : '?'); } } }
     if (wow64) wow_main_setup(ctx);
+    ntk_threads_register_main(); nt_baton_leave(1);   /* main owns the baton from registration on; guest user code runs without it */
     sud_selector = BLOCK;
     { u64 top = (*(u64 *)(teb + 0x08) - 0x100) & ~0xfull; void *fnp = (void *)thunk; u64 fs32 = wow64 ? 0x63 : 0;
       /* WoW64: fs must already hold the 32-bit TLS selector here, BTCpuProcessInit records it via RtlCaptureContext (wow64cpu fs32_sel) */
       __asm__ volatile("test %%rsi, %%rsi\n\tjz 1f\n\tmov %%esi, %%fs\n1:\n\tmov %%rsp, %%r12\n\tmov %0, %%rsp\n\tcall *%%rax\n\tmov %%r12, %%rsp" :: "r"(top), "a"(fnp), "c"((u64)ctx), "d"((u64)ntdll_img), "S"(fs32) : "r12", "r8", "r9", "r10", "r11", "memory", "cc"); }
-    sud_selector = ALLOW;
+    syscall(SYS_arch_prctl, ARCH_SET_FS, nt_fs_base); sud_selector = ALLOW; nt_baton_enter();
     fprintf(stderr, "LdrInitializeThunk returned\n");
     return 0;
 }
