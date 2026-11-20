@@ -202,20 +202,27 @@ int main(int argc, char **argv)
         char b; ssize_t n = read(sk, &b, 1);
         if (n < 0 && errno == EINTR) continue;
         if (n != 1) return 0;   /* ntlayer exited */
-        ar_reset();
-        R r = { shm + VKB_REQ_OFF, shm + VKB_REQ_OFF + (ctl->req_len <= VKB_REQ_SIZE ? ctl->req_len : 0), 0 };
-        W w = { shm + VKB_REP_OFF, shm + VKB_REP_OFF + VKB_REP_SIZE, 0 };
-        uint32_t id = r_u32(&r);
-        if (id == VKB_CMD_MAPINFO) {
-            uint64_t m = r_u64(&r), off = ~0ull;
-            for (struct mem *x = meml; x; x = x->next) if ((uint64_t)(uintptr_t)x->m == m) off = x->off;
-            w_u64(&w, off);
-        } else if (id < VKB_NCMD && vkb_htab[id]) {
-            if (vkb_trace) fprintf(stderr, "[ntgpu] %s\n", vkb_cmdname[id]);
-            cur_cmd = id; vkb_htab[id](&r, &w); cur_cmd = ~0u;
-            if (r.err) fprintf(stderr, "[ntgpu] %s: malformed request\n", vkb_cmdname[id]);
-        } else fprintf(stderr, "[ntgpu] unknown command %u\n", id);
-        ctl->rep_len = w.err ? 0 : (uint32_t)(w.p - (shm + VKB_REP_OFF));
+        /* records [u32 len][u32 cmd][params]: queued void commands first, the synchronous call last; its reply is the one kept */
+        uint8_t *q = shm + VKB_REQ_OFF, *qe = q + (ctl->req_len <= VKB_REQ_SIZE ? ctl->req_len : 0);
+        W w = { 0 };
+        while (qe - q >= 4) {
+            uint32_t len; memcpy(&len, q, 4); q += 4;
+            if (len > (size_t)(qe - q)) { fprintf(stderr, "[ntgpu] truncated request\n"); break; }
+            ar_reset();
+            R r = { q, q + len, 0 }; q += len;
+            w = (W){ shm + VKB_REP_OFF, shm + VKB_REP_OFF + VKB_REP_SIZE, 0 };
+            uint32_t id = r_u32(&r);
+            if (id == VKB_CMD_MAPINFO) {
+                uint64_t m = r_u64(&r), off = ~0ull;
+                for (struct mem *x = meml; x; x = x->next) if ((uint64_t)(uintptr_t)x->m == m) off = x->off;
+                w_u64(&w, off);
+            } else if (id < VKB_NCMD && vkb_htab[id]) {
+                if (vkb_trace) fprintf(stderr, "[ntgpu] %s\n", vkb_cmdname[id]);
+                cur_cmd = id; vkb_htab[id](&r, &w); cur_cmd = ~0u;
+                if (r.err) fprintf(stderr, "[ntgpu] %s: malformed request\n", vkb_cmdname[id]);
+            } else fprintf(stderr, "[ntgpu] unknown command %u\n", id);
+        }
+        ctl->rep_len = w.err || !w.p ? 0 : (uint32_t)(w.p - (shm + VKB_REP_OFF));
         if (w.err) fprintf(stderr, "[ntgpu] reply overflow\n");
         if (write(sk, &b, 1) != 1) return 0;
     }

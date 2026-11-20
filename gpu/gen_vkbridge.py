@@ -29,6 +29,8 @@ WSI_OTHER = re.compile(r'Surface|Swapchain|Present')   # other WSI commands: not
 # thunk generated, but the name table points at a hand-written W_<cmd> in nekovk.c that wraps it
 GUEST_WRAP = {'vkEnumerateInstanceExtensionProperties', 'vkEnumerateDeviceExtensionProperties', 'vkCreateInstance', 'vkCreateDevice',
               'vkDestroyInstance', 'vkDestroyDevice', 'vkFreeCommandBuffers', 'vkCreateDescriptorUpdateTemplate', 'vkDestroyDescriptorUpdateTemplate'}
+# besides void vkCmd*: void input-only commands the guest queues instead of a round trip each (see vkb_post in nekovk.c)
+DEFERRED = {'vkUpdateDescriptorSets'}
 # host handler calls hk_<cmd> (in ntgpu.c) instead of the driver
 HOST_HOOK = {'vkCreateInstance', 'vkDestroyInstance', 'vkCreateDevice', 'vkAllocateMemory', 'vkFreeMemory', 'vkCreateBuffer',
              'vkGetPhysicalDeviceMemoryProperties', 'vkGetPhysicalDeviceMemoryProperties2'}
@@ -300,7 +302,9 @@ def emit(vk):
         for p in c.params:
             x = enc_param(c, p, 'sk' if is_out(p) else 'in')
             if x: P('    ' + x)
-        P('    R *r = vkb_call(w);')
+        # void, input-only commands (command recording, descriptor writes) are queued and travel with the next synchronous call
+        defer = c.returnType == 'void' and not any(is_out(p) for p in c.params) and (c.name.startswith('vkCmd') or c.name in DEFERRED)
+        P('    R *r = %s(w);' % ('vkb_post' if defer else 'vkb_call'))
         if c.returnType != 'void':
             P('    %s ret = (%s)%s;' % (c.returnType, c.returnType, rget(c)))
         for p in c.params:

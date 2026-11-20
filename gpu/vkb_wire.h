@@ -1,5 +1,6 @@
 /* NekoNT GPU bridge: wire primitives shared by the guest ICD (nekovk.dll) and the host replayer (ntgpu). Ours.
-   A call is one request in the shared memfd's request area ([u32 cmd][params]) and one reply in the reply area ([ret][outputs]);
+   A call is one request in the shared memfd's request area ([u32 len][u32 cmd][params]; void input-only commands queue up as such records
+   ahead of the next synchronous one) and one reply in the reply area ([ret][outputs]);
    the encoders/decoders for every Vulkan struct and command are generated from vk.xml by gen_vkbridge.py into vkb_gen.h.
    Pointers travel as [u32 n][n elements] (n = ~0 for NULL, high bit = "no data, zero-filled": skeletons of output arrays);
    handles and size_t as u64; pointer-free structs (the same layout on x86_64 and Win32/i686) as raw bytes. */

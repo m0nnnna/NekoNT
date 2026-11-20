@@ -5,6 +5,7 @@
    Build: x86_64-w64-mingw32-gcc -O2 -shared -I/usr/include -o nekovk.dll nekovk.c (see gpu/build.sh). */
 #include <windows.h>
 #include <stdlib.h>
+#include <x86intrin.h>
 #define VK_USE_PLATFORM_WIN32_KHR
 #define VKB_GUEST
 #include "vkb_wire.h"
@@ -68,22 +69,58 @@ static void dh_free(const void *h)   /* the host object is gone: drop its wrappe
 #define VKB_U2DH(u) u2dh(u)
 #define VKB_SKIPPED(t) ((void)(t))   /* unknown pNext node: dropped from the chain (the host never sees it) */
 
+/* The request area holds records [u32 len][u32 cmd][params]. vkb_call sends every queued record plus its own and returns the
+   reply of its own (the last); vkb_post (void input-only commands: vkCmd*, vkUpdateDescriptorSets) only queues, so a recorded
+   command buffer costs one round trip at the next synchronous call (vkEndCommandBuffer, vkQueueSubmit, ...). One global queue
+   under cs keeps the host's execution order equal to the guest's call order across threads. */
+#define VKB_QFLUSH (1u << 20)   /* flush the queue past 1 MB, so a single request can still use the rest of the area */
+static uint32_t qlen;           /* bytes of queued records at the start of the request area */
 static W *vkb_begin(uint32_t id)
 {
     EnterCriticalSection(&cs);
     arena_used = 0;
-    tw.p = shm + VKB_REQ_OFF; tw.end = shm + VKB_REQ_OFF + VKB_REQ_SIZE; tw.err = 0;
+    tw.p = shm + VKB_REQ_OFF + qlen + 4; tw.end = shm + VKB_REQ_OFF + VKB_REQ_SIZE; tw.err = 0;
     w_u32(&tw, id);
     return &tw;
+}
+/* NEKOVK_STATS=1 (guest env; NTENV_NEKOVK_STATS=1 from the host): every ~2 s, OutputDebugString a line with presents/s, bridge
+   round trips per frame and where the time goes (round trips, present GPU copy + fence wait, GDI blit). Timed with rdtsc. */
+static int st_on = -1; static uint64_t st_t0, st_q0, st_calls, st_call_tsc, st_frames, st_copy_tsc, st_blit_tsc;
+static int stats_on(void)
+{
+    if (st_on < 0) { char b[8]; st_on = GetEnvironmentVariableA("NEKOVK_STATS", b, sizeof b) > 0 && b[0] != '0'; }
+    return st_on;
+}
+static long vkb_send(uint32_t len)
+{
+    struct vkb_ctl *ctl = (struct vkb_ctl *)shm;
+    ctl->req_len = len; ctl->rep_len = 0; qlen = 0;
+    uint64_t t = st_on > 0 ? __rdtsc() : 0;
+    long st = nt_gpu(1, NULL);
+    if (t) { st_calls++; st_call_tsc += __rdtsc() - t; }
+    return st;
+}
+static uint32_t vkb_seal(W *w)   /* close the record being written: its length in the slot before it; returns the record's size */
+{
+    uint32_t n = (uint32_t)(w->p - (shm + VKB_REQ_OFF + qlen + 4));
+    memcpy(shm + VKB_REQ_OFF + qlen, &n, 4); return n + 4;
 }
 static R *vkb_call(W *w)
 {
     struct vkb_ctl *ctl = (struct vkb_ctl *)shm;
     tr.err = 1; tr.p = tr.end = shm + VKB_REP_OFF;
-    if (w->err) return &tr;   /* request did not fit */
-    ctl->req_len = (uint32_t)(w->p - (shm + VKB_REQ_OFF)); ctl->rep_len = 0;
-    if (nt_gpu(1, NULL) != 0 || !ctl->rep_len) return &tr;
+    if (w->err) { if (qlen) vkb_send(qlen); return &tr; }   /* request did not fit (queued records still go) */
+    long st = vkb_send(qlen + vkb_seal(w));
+    if (st != 0 || !ctl->rep_len) return &tr;
     tr.err = 0; tr.end = shm + VKB_REP_OFF + ctl->rep_len;
+    return &tr;
+}
+static R *vkb_post(W *w)
+{
+    tr.err = 0; tr.p = tr.end = shm + VKB_REP_OFF;   /* no outputs */
+    if (w->err) return &tr;                          /* did not fit: dropped, as a failed void call was before */
+    qlen += vkb_seal(w);
+    if (qlen >= VKB_QFLUSH) vkb_send(qlen);
     return &tr;
 }
 static void vkb_end(R *r) { (void)r; LeaveCriticalSection(&cs); }
@@ -392,8 +429,24 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkAcquireNextImage2KHR(VkDevice d, const VkAcqu
 {
     return G_vkAcquireNextImageKHR(d, i->swapchain, i->timeout, i->semaphore, i->fence, idx);
 }
+static void stats_frame(uint64_t t0, uint64_t t1, uint64_t t2)
+{
+    st_frames++; st_copy_tsc += t1 - t0; st_blit_tsc += t2 - t1;
+    LARGE_INTEGER q, f; QueryPerformanceCounter(&q);
+    if (!st_q0) { st_q0 = q.QuadPart; st_t0 = t2; st_frames = st_calls = st_call_tsc = st_copy_tsc = st_blit_tsc = 0; return; }
+    QueryPerformanceFrequency(&f);
+    double sec = (double)(q.QuadPart - st_q0) / (double)f.QuadPart; if (sec < 2.0) return;
+    uint64_t tpus = (t2 - st_t0) / (uint64_t)(sec * 1e6) + 1, fr = st_frames;   /* tsc ticks per us */
+    char b[256];   /* wsprintfA (user32): no float formatting, so fps in tenths and times in us */
+    wsprintfA(b, "[nekovk] fps x10 %u | per frame: %u round trips %u us, present copy+wait %u us, blit %u us, frame %u us\n",
+              (unsigned)(fr * 10 / sec), (unsigned)(st_calls / fr), (unsigned)(st_call_tsc / tpus / fr), (unsigned)(st_copy_tsc / tpus / fr),
+              (unsigned)(st_blit_tsc / tpus / fr), (unsigned)(sec * 1e6 / fr));
+    OutputDebugStringA(b);
+    st_q0 = q.QuadPart; st_t0 = t2; st_frames = st_calls = st_call_tsc = st_copy_tsc = st_blit_tsc = 0;
+}
 static VkResult present1(VkQueue q, struct wswap *s, uint32_t i, const VkPresentInfoKHR *pi)
 {
+    uint64_t t0 = stats_on() ? __rdtsc() : 0;
     VkPipelineStageFlags *st = calloc(pi->waitSemaphoreCount + 1, sizeof *st);
     for (uint32_t k = 0; k < pi->waitSemaphoreCount; k++) st[k] = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount, pi->pWaitSemaphores, st, 1, &s->cb[i], 0, NULL };
@@ -401,10 +454,12 @@ static VkResult present1(VkQueue q, struct wswap *s, uint32_t i, const VkPresent
     if (r == VK_SUCCESS) r = G_vkWaitForFences(s->dev, 1, &s->fence, VK_TRUE, UINT64_MAX);
     G_vkResetFences(s->dev, 1, &s->fence);
     if (r != VK_SUCCESS) return r;
+    uint64_t t1 = t0 ? __rdtsc() : 0;
     BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), (LONG)s->w, -(LONG)s->h, 1, 32, BI_RGB } };
     HDC dc = GetDC(s->hwnd); if (!dc) return VK_ERROR_SURFACE_LOST_KHR;
     SetDIBitsToDevice(dc, 0, 0, s->w, s->h, 0, 0, 0, s->h, s->map, &bi, DIB_RGB_COLORS);
     ReleaseDC(s->hwnd, dc);
+    if (t0) stats_frame(t0, t1, __rdtsc());
     RECT rc; if (GetClientRect(s->hwnd, &rc) && ((uint32_t)(rc.right - rc.left) != s->w || (uint32_t)(rc.bottom - rc.top) != s->h)) return VK_SUBOPTIMAL_KHR;
     return VK_SUCCESS;
 }
