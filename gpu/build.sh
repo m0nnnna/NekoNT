@@ -11,4 +11,23 @@ x86_64-w64-mingw32-gcc -O2 -Wall -shared -static-libgcc -Iout/inc -o out/nekovk.
 printf '{"file_format_version":"1.0.0","ICD":{"library_path":"C:\\\\windows\\\\system32\\\\nekovk.dll","api_version":"1.3.0"}}\n' > out/nekovk_icd.json
 x86_64-w64-mingw32-gcc -O2 -Iout/inc -o ../tests/vkfill.exe ../tests/vkfill.c
 x86_64-w64-mingw32-gcc -O2 -Iout/inc -o ../tests/vkpresent.exe ../tests/vkpresent.c -lgdi32
+# 32-bit (WoW64) ICD + tests: same sources, LiberNT's i686 ReactOS SDK toolchain (rosbe clang, flags from LiberNT
+# submodules/reactos-sdk-flags.cmake, as payloads/mesa32/build-mesa.sh); no i686 mingw gcc on this host. Output out32/ -> SysWOW64.
+CC32=/home/mino/.local/opt/rosbe/llvm/bin/clang; L=/home/mino/src/LiberNT; B=$L/output-Clang-amd64-debug/_wow64_i386
+LIB32=$B/dll/opengl/mesa_gallium/mesa-source/reactos-sdk-lib; RT32=$B/i386-cxx-runtime/lib/windows/libclang_rt.builtins-i386.a
+if [ -x $CC32 ] && [ -d $LIB32 ]; then
+  RES=$($CC32 -print-resource-dir); I32="-isystem $RES/include"
+  for d in $L/sdk/include/ucrt $L/sdk/include/vcruntime $L/sdk/include/crt $L/sdk/include/psdk $L/sdk/include $L/sdk/include/ddk \
+           $L/sdk/include/reactos $B/sdk/include $B/sdk/include/psdk $B/sdk/include/ddk; do I32="$I32 -isystem $d"; done
+  CF32="--target=i686-w64-mingw32 -O2 -Wall -fms-extensions -mlong-double-64 -nostdlibinc -D_DLL -D_UCRT -D__USE_CRTIMP -D__REACTOS__ \
+        -D_CRT_DECLARE_NONSTDC_NAMES=1 -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 $I32 -Iout/inc"
+  LF32="-nostdlib -fuse-ld=lld -L$LIB32 -Wl,--disable-auto-import,--disable-stdcall-fixup"
+  LL32="$RT32 $LIB32/libucrtbase.a $LIB32/libmsvcrtex.a $LIB32/libmsvcrt.a $LIB32/libkernel32.a $LIB32/libntdll.a $LIB32/ucrtoldnames.a $RT32"
+  mkdir -p out32
+  $CC32 $CF32 -shared -Wl,-entry,DllMainCRTStartup@12,--kill-at $LF32 -o out32/nekovk.dll nekovk.c -luser32 -lgdi32 $LL32
+  printf '{"file_format_version":"1.0.0","ICD":{"library_path":"C:\\\\windows\\\\SysWOW64\\\\nekovk.dll","api_version":"1.3.0"}}\n' > out32/nekovk_icd.json
+  $CC32 $CF32 -Wl,-entry,mainCRTStartup $LF32 -o ../tests/vkfill32.exe ../tests/vkfill.c $LL32
+  $CC32 $CF32 -Wl,-entry,mainCRTStartup $LF32 -o ../tests/vkpresent32.exe ../tests/vkpresent.c -luser32 -lgdi32 $LL32
+  echo "gpu: out32/nekovk.dll, out32/nekovk_icd.json, tests/vkfill32.exe, tests/vkpresent32.exe"
+fi
 echo "gpu: ntgpu, out/nekovk.dll, out/nekovk_icd.json, tests/vkfill.exe, tests/vkpresent.exe"

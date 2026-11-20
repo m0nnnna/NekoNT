@@ -48,6 +48,10 @@ for f in ('nekovk.dll', 'nekovk_icd.json'):
     if os.path.isfile(os.path.join(gd, f)):
         d = os.path.join(root, 'Windows', 'system32', f)
         if not os.path.lexists(d): os.symlink(os.path.join(gd, f), d)
+for f in ('nekovk.dll', 'nekovk_icd.json'):   # 32-bit build (gpu/out32) for SysWOW64
+    if os.path.isfile(os.path.join(gd + '32', f)) and os.path.isdir(os.path.join(root, 'Windows', 'SysWOW64')):
+        d = os.path.join(root, 'Windows', 'SysWOW64', f)
+        if not os.path.lexists(d): os.symlink(os.path.join(gd + '32', f), d)
 # 32-bit LLVMpipe ICD for SysWOW64 (Wow6432Node MSOGL -> mesa_llvmpipe.dll), built locally by payloads/mesa32/build-mesa.sh; replaces the softpipe-only fallback link
 m32 = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'payloads', 'mesa32', 'out', 'mesa_llvmpipe.dll')
 if os.path.isfile(m32) and os.path.isdir(os.path.join(root, 'Windows', 'SysWOW64')):

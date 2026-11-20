@@ -10,12 +10,25 @@
 #include "vkb_wire.h"
 
 /* ---- transport ---- */
+#ifdef __i386__
+/* WoW64 (ours): far call into a 64-bit stub (cs 0x33) that issues the same 64-bit syscall 0xFEE that ntlayer traps; the
+   arguments come in ecx/edx, the stub zero-extends edx and esp, and a 32-bit far return goes back to cs 0x23. Same idea as
+   wow64cpu's own gate. Stub bytes: mov r10d,ecx; mov edx,edx; mov esp,esp; mov eax,0xFEE; syscall; retf */
+__asm__(".text\n.p2align 4\nnekovk_gate64:\n.byte 0x41,0x89,0xCA, 0x89,0xD2, 0x89,0xE4, 0xB8,0xEE,0x0F,0x00,0x00, 0x0F,0x05, 0xCB\n");
+static long nt_gpu(long op, void *arg)
+{
+    long r;
+    asm volatile("lcall $0x33, $nekovk_gate64" : "=a"(r), "+c"(op), "+d"(arg) : : "memory");
+    return r;
+}
+#else
 static long nt_gpu(long op, void *arg)
 {
     long r; register long r10 asm("r10") = op;
     asm volatile("syscall" : "=a"(r) : "a"(0xFEEL), "r"(r10), "d"(arg) : "rcx", "r11", "memory");
     return r;
 }
+#endif
 static uint8_t *shm;   /* the memfd mapping (same address in ntlayer, which is this process) */
 static CRITICAL_SECTION cs;
 static __thread R tr;  /* the reply reader stays valid after vkb_end (thunks test r->err after it) */
@@ -92,7 +105,7 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkEnumerateDeviceLayerProperties(VkPhysicalDevi
 
 static uint64_t mapinfo(VkDeviceMemory m)
 {
-    W *w = vkb_begin(VKB_CMD_MAPINFO); w_u64(w, (uint64_t)(uintptr_t)m);
+    W *w = vkb_begin(VKB_CMD_MAPINFO); w_u64(w, (uint64_t)m);   /* non-dispatchable: uint64_t on i686, a pointer on x86_64 */
     R *r = vkb_call(w); uint64_t off = r_u64(r); if (r->err) off = ~0ull;
     vkb_end(r); return off;
 }

@@ -3,7 +3,7 @@
                    layout in gpu/vkb_wire.h), maps it, spawns the host replayer ./ntgpu <memfd> <sock> next to the ntlayer binary and returns
                    the mapping's address in *out. NT_GPU must be set (unset: STATUS_NOT_SUPPORTED, and nekovk lets the loader use the next ICD).
      op 1 (call):  the request is in place; one byte to ntgpu, then wait (baton released) for its one-byte reply.
-   NT_GPU_HEAP=<MB> sizes the heap (default 512). The ntgpu process exits when its socket closes (this process ends). */
+   NT_GPU_HEAP=<MB> sizes the heap (default 512, WoW64 256; WoW64 maps the area below 2 GB). The ntgpu process exits when its socket closes (this process ends). */
 #define VKB_LAYOUT_ONLY
 #include "gpu/vkb_wire.h"
 static u8 *gpu_shm; static int gpu_sock = -1;
@@ -11,13 +11,15 @@ static NTSTATUS ntgpu_open(u64 *out)
 {
     if (!getenv("NT_GPU")) return (NTSTATUS)0xC00000BB;   /* STATUS_NOT_SUPPORTED */
     if (gpu_shm) { *out = (u64)gpu_shm; return 0; }
-    u64 heap = (u64)(getenv("NT_GPU_HEAP") ? atoi(getenv("NT_GPU_HEAP")) : 512) << 20, total = VKB_HEAP_OFF + heap;
+    u64 heap = (u64)(getenv("NT_GPU_HEAP") ? atoi(getenv("NT_GPU_HEAP")) : wow64 ? 256 : 512) << 20, total = VKB_HEAP_OFF + heap;
     char self[1024]; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1); if (n <= 0) return (NTSTATUS)0xC00000BB; self[n] = 0;
     char *sl = strrchr(self, '/'); if (sl) *sl = 0;
     char path[1100], a1[16], a2[16]; snprintf(path, sizeof path, "%s/ntgpu", self);
     if (access(path, X_OK)) { fprintf(stderr, "[gpu] %s missing\n", path); return (NTSTATUS)0xC00000BB; }
     int fd = memfd_create("ntgpu", 0); if (fd < 0 || ftruncate(fd, (off_t)total)) return (NTSTATUS)0xC00000BB;
-    u8 *m = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); if (m == MAP_FAILED) { close(fd); return (NTSTATUS)0xC00000BB; }
+    /* WoW64: the 32-bit ICD addresses the mapping directly (vkMapMemory pointers), so place it below 2 GB like other 32-bit-visible memory */
+    u8 *m = wow64 ? low_mmap(total, 0x80000000ull, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { fprintf(stderr, "[gpu] cannot map %llu MB shared area\n", (unsigned long long)(total >> 20)); close(fd); return (NTSTATUS)0xC00000BB; }
     struct vkb_ctl *ctl = (struct vkb_ctl *)m; ctl->magic = VKB_MAGIC; ctl->heap_off = VKB_HEAP_OFF; ctl->heap_size = heap; ctl->total = total;
     int sp[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp)) { munmap(m, total); close(fd); return (NTSTATUS)0xC00000BB; }
     fcntl(sp[0], F_SETFD, FD_CLOEXEC);

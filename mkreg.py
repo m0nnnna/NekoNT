@@ -120,6 +120,8 @@ with open(os.path.join(os.path.dirname(out), 'registry.d', '10-mesa.db'), 'w') a
 with open(os.path.join(os.path.dirname(out), 'registry.d', '05-nekovk.db'), 'w') as o:
     vk = '\\Registry\\Machine\\SOFTWARE\\Khronos\\Vulkan\\Drivers'
     o.write('%s\t-\t1\t\n%s\t=C:\\windows\\system32\\nekovk_icd.json\t4\t00000000\n' % (vk, vk))
+    vk = '\\Registry\\Machine\\SOFTWARE\\Wow6432Node\\Khronos\\Vulkan\\Drivers'   # 32-bit loader (WoW64 registry redirection)
+    o.write('%s\t-\t1\t\n%s\t=C:\\windows\\SysWOW64\\nekovk_icd.json\t4\t00000000\n' % (vk, vk))
 
 # fonts: Windows lists installed fonts as values of HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts ("<full name> (TrueType)" = file name); DirectWrite and GDI+
 # enumerate them from there. Built from the font files LiberNT installs (Windows/Fonts in its image list).
