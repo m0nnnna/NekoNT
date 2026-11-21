@@ -78,8 +78,10 @@ int main(void){
     if(getenv("VKP_FPS")){ static DWORD t0; if(!t0) t0=GetTickCount(); DWORD due=t0+(DWORD)((f+1)*1000.0/atoi(getenv("VKP_FPS"))), nw=GetTickCount(); if((int)(due-nw)>0) Sleep(due-nw); }   /* VKP_FPS=N: frame-rate cap */
     if(f<8||f==frames-1) printf("frame %d image %u present %d\n",f,idx,pres);
   }
-  HDC dcw=GetDC(hw); COLORREF px=GetPixel(dcw,caps.currentExtent.width/2,caps.currentExtent.height/2); ReleaseDC(hw,dcw);
-  int ok=px==RGB(0x20,0xC0,0x40);
+  /* zero-copy present (ntgpu dmabuf swapchain): the win32k copy of the window trails the screen; the ICD mirrors the last image gdi_ms
+     (default 250) after the last present, so poll for up to ~1 s */
+  COLORREF px=0; int ok=0;
+  for(int t=0;t<50&&!ok;t++){ if(t) Sleep(20); HDC dcw=GetDC(hw); px=GetPixel(dcw,caps.currentExtent.width/2,caps.currentExtent.height/2); ReleaseDC(hw,dcw); ok=px==RGB(0x20,0xC0,0x40); }
   printf("window pixel 0x%06lX -> %s\n",(unsigned long)px,ok?"PRESENT OK":"MISMATCH");
   vkDestroySemaphore(dev,acq,0); vkDestroySemaphore(dev,done,0); vkDestroyCommandPool(dev,pool,0); vkDestroySwapchainKHR(dev,swc,0);
   vkDestroyDevice(dev,0); vkDestroySurfaceKHR(inst,surf,0); vkDestroyInstance(inst,0);

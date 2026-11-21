@@ -3,7 +3,10 @@
    becomes its own xdg_toplevel (popups/menus reaching outside their owner become xdg_popups), cropped from the framebuffer, titled from
    the NT window; input is offset to the window position; host close/resize/maximize/focus go back as control records 16..20.
    NT_VIEW_DESKTOP=1: old single window showing the whole NT desktop.
-   Build: see Makefile line in PLAN.md (wayland-scanner generates xdg-shell-*.{h,c}). Input records match ntview (type 1 move, 2 button/wheel, 3 key). */
+   Zero-copy present (Session 8m, both modes): ntgpu hands Vulkan swapchain images over as dmabufs (gpu/vkb_wire.h, VKB_VM_*); each swapchain
+   becomes a desync wl_subsurface of the window's surface showing them through zwp_linux_dmabuf_v1 (NT_DMABUF=0: off, GDI path only).
+   Build: gcc -O2 -w -Wno-incompatible-pointer-types -o ntview-wl ntview-wl.c *-code.c -lwayland-client -lpthread (wayland-scanner generates the *-client.h / *-code.c
+   protocol files, see PLAN.md). Input records match ntview (type 1 move, 2 button/wheel, 3 key). */
 #define _GNU_SOURCE
 #include <sys/stat.h>
 #include <wayland-client.h>
@@ -26,6 +29,16 @@
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
+#include <errno.h>
+#include <limits.h>
+#include "linux-dmabuf-v1-client.h"
+#include "viewporter-client.h"
+#include "presentation-time-client.h"
+#define VKB_LAYOUT_ONLY
+#include "gpu/vkb_wire.h"
 struct ev { unsigned type; int a, b, c; };
 static int ifd = -1, W, H, running = 1, configured;
 static unsigned *fb, *prev;
@@ -33,6 +46,22 @@ static pid_t parent;
 static struct zxdg_decoration_manager_v1 *deco;
 static struct wl_compositor *comp; static struct wl_shm *shm; static struct xdg_wm_base *wm; static struct wl_seat *seat;
 static struct wl_surface *surf; static struct wl_pointer *ptr; static struct wl_keyboard *kbd;
+static struct zwp_linux_dmabuf_v1 *dmabuf; static struct wl_subcompositor *subc; static struct wp_viewporter *vporter; static struct wp_presentation *wpres;
+#define NDMOD 512
+static struct vkb_vm_mod dmods[NDMOD]; static int ndmods;   /* XR24/XB24 modifiers the compositor imports (linux-dmabuf v3 modifier events) */
+static void dm_format(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t f) {}
+static void dm_modifier(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t f, uint32_t hi, uint32_t lo)
+{ if ((f == 0x34325258 || f == 0x34324258) && ndmods < NDMOD) { dmods[ndmods].fourcc = f; dmods[ndmods].pad = 0; dmods[ndmods].mod = (uint64_t)hi << 32 | lo; ndmods++; } }
+static const struct zwp_linux_dmabuf_v1_listener dml = { dm_format, dm_modifier };
+static void dma_init(struct wl_display *dp); static int dma_pollfds(struct pollfd *p); static void dma_tick(struct wl_display *dp, volatile unsigned *cur);
+static void dma_recheck(void); static void dma_parent_gone(struct wl_surface *ps);
+static int dk_cw, dk_ch;   /* desktop mode: current NT display mode (the surface size) */
+#define DCONN 4   /* ntgpu connections (one per GPU process) */
+/* NT window list (after the cursor block; ntk.inc ntk_winlist_update): seamless mode's windows, and both modes' occlusion test for dmabufs */
+struct wle { unsigned hwnd; int x, y, w, h; unsigned style, exstyle, owner, pad[4]; char title[128]; };
+#define WL_MAX 32
+static struct wle wl[WL_MAX]; static int nwl; static volatile unsigned *wlh;
+static int read_winlist(void);
 #define NBUF 3   /* one held by the compositor, one ready (mailbox), one being filled */
 static struct { struct wl_buffer *b; unsigned *px; int busy; } bufs[NBUF];
 static double px_, py_; static int focused;
@@ -124,6 +153,11 @@ static void reg(void *d, struct wl_registry *r, uint32_t id, const char *i, uint
     else if (!strcmp(i, "zwp_relative_pointer_manager_v1")) relmgr = wl_registry_bind(r, id, &zwp_relative_pointer_manager_v1_interface, 1);
     else if (!strcmp(i, "zwp_pointer_constraints_v1")) pcons = wl_registry_bind(r, id, &zwp_pointer_constraints_v1_interface, 1);
     else if (!strcmp(i, "wl_seat")) { seat = wl_registry_bind(r, id, &wl_seat_interface, 5); wl_seat_add_listener(seat, &sl, NULL); }
+    /* v3: the format/modifier events (v4 replaced them with feedback objects) */
+    else if (!strcmp(i, "zwp_linux_dmabuf_v1") && v >= 3) { dmabuf = wl_registry_bind(r, id, &zwp_linux_dmabuf_v1_interface, 3); zwp_linux_dmabuf_v1_add_listener(dmabuf, &dml, NULL); }
+    else if (!strcmp(i, "wl_subcompositor")) subc = wl_registry_bind(r, id, &wl_subcompositor_interface, 1);
+    else if (!strcmp(i, "wp_viewporter")) vporter = wl_registry_bind(r, id, &wp_viewporter_interface, 1);
+    else if (!strcmp(i, "wp_presentation")) wpres = wl_registry_bind(r, id, &wp_presentation_interface, 1);
 }
 static const struct wl_registry_listener rl = { reg, p_noop };
 /* ---- frame pacing + tear-free copy (desktop mode) ----
@@ -205,13 +239,16 @@ static int dk_commit(void)
 }
 static int desktop_main(int fd)
 {
-    struct stat st; size_t fbsz = (size_t)W * H * 4, cursz = 64 + 64 * 64 * 4; int hascur = fstat(fd, &st) == 0 && (size_t)st.st_size >= fbsz + cursz;
-    fb = mmap(NULL, fbsz + (hascur ? cursz : 0), PROT_READ, MAP_SHARED, fd, 0); if (fb == MAP_FAILED) { perror("ntview-wl mmap"); return 1; }
+    struct stat st; size_t fbsz = (size_t)W * H * 4, cursz = 64 + 64 * 64 * 4, wlsz = 16 + WL_MAX * sizeof(struct wle);
+    int hascur = fstat(fd, &st) == 0 && (size_t)st.st_size >= fbsz + cursz, haswl = hascur && (size_t)st.st_size >= fbsz + cursz + wlsz;
+    fb = mmap(NULL, fbsz + (hascur ? cursz : 0) + (haswl ? wlsz : 0), PROT_READ, MAP_SHARED, fd, 0); if (fb == MAP_FAILED) { perror("ntview-wl mmap"); return 1; }
     volatile unsigned *cur = hascur ? (volatile unsigned *)((char *)fb + fbsz) : NULL;
+    if (haswl) wlh = (volatile unsigned *)((char *)fb + fbsz + cursz);   /* window list: only for "is the swapchain's window covered" */
     vstats = getenv("NT_VIEWSTATS") && *getenv("NT_VIEWSTATS") != '0';
     struct wl_display *dp = wl_display_connect(NULL); if (!dp) { fprintf(stderr, "ntview-wl: no wayland display\n"); return 1; }
     wl_registry_add_listener(wl_display_get_registry(dp), &rl, NULL); wl_display_roundtrip(dp);
     if (!comp || !shm || !wm) { fprintf(stderr, "ntview-wl: missing globals\n"); return 1; }
+    dma_init(dp);
     size_t sz = (size_t)W * H * 4; int pf = memfd_create("ntview-pool", 0); ftruncate(pf, sz * NBUF);
     unsigned *pool_px = mmap(NULL, sz * NBUF, PROT_READ | PROT_WRITE, MAP_SHARED, pf, 0);
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, pf, sz * NBUF);
@@ -224,25 +261,28 @@ static int desktop_main(int fd)
     wl_surface_commit(surf);
     evfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (cur) { pthread_t th; wcur = cur; pthread_create(&th, NULL, waiter, NULL); }
-    int CW = W, CH = H; int first = 1; unsigned cser = 0, gen = 0;
+    int CW = W, CH = H; int first = 1; unsigned cser = 0, gen = 0; dk_cw = W; dk_ch = H;
     while (running) {
         while (wl_display_prepare_read(dp) != 0) wl_display_dispatch_pending(dp);
         wl_display_flush(dp);
-        struct pollfd pfd[2] = { { wl_display_get_fd(dp), POLLIN, 0 }, { evfd, POLLIN, 0 } };
-        /* sleep until the compositor (input, frame callback, buffer release) or ntlayer (new frame, cursor) wakes us; 100 ms is a safety net
-           for getppid (no cursor block: old 8 ms poll, nothing would wake us) */
-        if (poll(pfd, 2, cur ? 100 : 8) > 0 && (pfd[0].revents & POLLIN)) wl_display_read_events(dp); else wl_display_cancel_read(dp);
+        struct pollfd pfd[2 + 1 + DCONN] = { { wl_display_get_fd(dp), POLLIN, 0 }, { evfd, POLLIN, 0 } }; int np = 2 + dma_pollfds(pfd + 2);
+        /* sleep until the compositor (input, frame callback, buffer release), ntlayer (new frame, cursor) or ntgpu (dmabuf present) wakes
+           us; 100 ms is a safety net for getppid (no cursor block: old 8 ms poll, nothing would wake us) */
+        if (poll(pfd, np, cur ? (wlh ? 50 : 100) : 8) > 0 && (pfd[0].revents & POLLIN)) wl_display_read_events(dp); else wl_display_cancel_read(dp);
         if (pfd[1].revents & POLLIN) { uint64_t v; (void)!read(evfd, &v, 8); st_wake++; }
         if (wl_display_dispatch_pending(dp) < 0) { fprintf(stderr, "ntview-wl: wayland connection error %d\n", wl_display_get_error(dp)); break; }
         if (getppid() != parent) break;
         relmode_tick(cur);
+        if (wlh && read_winlist()) dma_recheck();
+        dma_tick(dp, cur);
         if (!configured) continue;
         if (dk_commit()) wl_display_flush(dp);   /* a callback just landed: show the ready frame before doing any copying */
         { unsigned mw = cur && cur[0] == 0x5543544e ? cur[11] : 0, mh = mw ? cur[12] : 0;
           if (mw >= 64 && mh >= 64 && mw <= (unsigned)W && mh <= (unsigned)H && ((int)mw != CW || (int)mh != CH)) {   /* display mode switch: window follows the mode */
             CW = (int)mw; CH = (int)mh; sz = (size_t)CW * CH * 4;
             for (int k = 0; k < NBUF; k++) { wl_buffer_destroy(bufs[k].b); bufs[k].busy = 0; bufs[k].px = pool_px + (size_t)k * W * H; bufs[k].b = wl_shm_pool_create_buffer(pool, (size_t)k * W * H * 4, CW, CH, CW * 4, WL_SHM_FORMAT_XRGB8888); wl_buffer_add_listener(bufs[k].b, &bl, &bufs[k].busy); }
-            xdg_toplevel_set_min_size(tl, CW, CH); xdg_toplevel_set_max_size(tl, CW, CH); first = 1; cser = ~0u; dk_ready = -1; dk_ox = dk_oy = dk_ow = dk_oh = 0; } }
+            xdg_toplevel_set_min_size(tl, CW, CH); xdg_toplevel_set_max_size(tl, CW, CH); first = 1; cser = ~0u; dk_ready = -1; dk_ox = dk_oy = dk_ow = dk_oh = 0;
+            dk_cw = CW; dk_ch = CH; dma_recheck(); } }
         unsigned sq = cur ? __atomic_load_n(&cur[FB_SEQ], __ATOMIC_ACQUIRE) : 0;
         /* no seqlock word (old ntlayer, or NT_SHADOW_STRIPES): the publish generation [7] says "may have changed" */
         unsigned g = sq ? sq : cur ? __atomic_load_n(&cur[7], __ATOMIC_ACQUIRE) : 1;
@@ -275,8 +315,6 @@ static int desktop_main(int fd)
 }
 
 /* ------------------------------------------------------------------ seamless mode ------------------------------------------------------------------ */
-struct wle { unsigned hwnd; int x, y, w, h; unsigned style, exstyle, owner, pad[4]; char title[128]; };
-#define WL_MAX 32
 struct win {
     unsigned hwnd; int used, popup, configured, cx, cy, cw, ch;        /* crop rect (clipped to the framebuffer) */
     int nx, ny;                                                        /* raw NT origin */
@@ -287,8 +325,8 @@ struct win {
     int rdy, rfull, ry0, ry1, rc[4], kc[4];                            /* mailbox: ready buffer, its damage since the last commit (full or
                                                                           window rows ry0..ry1), its cursor rect, cursor rect last committed */
 };
-static struct win wins[WL_MAX]; static struct wle wl[WL_MAX]; static int nwl;
-static volatile unsigned *wlh; static const unsigned *fbp; static unsigned *snap;
+static struct win wins[WL_MAX];
+static const unsigned *fbp; static unsigned *snap;
 static struct win *win_by_surf(struct wl_surface *f) { for (int i = 0; i < WL_MAX; i++) if (wins[i].used && wins[i].s == f) return &wins[i]; return NULL; }
 static struct win *win_by_hwnd(unsigned h) { for (int i = 0; i < WL_MAX; i++) if (wins[i].used && wins[i].hwnd == h) return &wins[i]; return NULL; }
 static void sm_pointer_enter(struct wl_surface *f) { struct win *w = win_by_surf(f); if (w) { pofx = w->cx; pofy = w->cy; } }
@@ -324,6 +362,7 @@ static void win_free_bufs(struct win *w)
 }
 static void win_destroy(struct win *w)
 {
+    if (w->s) dma_parent_gone(w->s);
     win_free_bufs(w);
     if (w->dec) zxdg_toplevel_decoration_v1_destroy(w->dec); if (w->pp) xdg_popup_destroy(w->pp); if (w->tl) xdg_toplevel_destroy(w->tl);
     if (w->fcb) wl_callback_destroy(w->fcb);
@@ -456,6 +495,288 @@ static int win_commit_ready(void)
     if (n) stats_commit(nnew > 0, 0, 0);
     return n;
 }
+/* ------------------------------------------------------------- zero-copy present (Session 8m, ours) -------------------------------------------------------------
+   ntgpu connects to "\0ntview-dmabuf-<ntlayer pid>" (SOCK_SEQPACKET, gpu/vkb_wire.h VKB_VM_*); we answer with the XR24/XB24 modifiers the
+   compositor imports. ADD brings one swapchain's images as dmabuf fds: each becomes a wl_buffer (zwp_linux_dmabuf_v1) and the swapchain a
+   wl_surface, placed as a desync subsurface of the window's surface (seamless: the NT root window's xdg_toplevel; desktop: the one window)
+   over the client area the guest sent with the PRESENT, cropped to what is visible (wp_viewporter). Per swapchain a one-deep mailbox: a
+   PRESENT replaces the not yet committed one (that image goes straight back), and the frame callback of the last commit paces the next.
+   Every PRESENT gets exactly one RELEASE: when its wl_buffer is released by the compositor, superseded, or not shown. While the window is
+   covered by another NT window (window list), off screen, or the import failed, we send FLAGS MIRROR: the guest then copies every present
+   into the win32k window too (it does so every NT_DMABUF_GDI_MS anyway), so the GDI picture is current when the subsurface is hidden.
+   The NT cursor (blended into the shm frames) would be hidden under the subsurface: it gets its own synced subsurface on top. */
+#define DSLOTS 32
+#define DNCB 3
+struct dms {
+    int used, conn, failed, nbuf; uint32_t slot, n, w, h, fourcc, off, stride; uint64_t mod;
+    struct zwp_linux_buffer_params_v1 *par[VKB_DMA_IMAGES]; struct wl_buffer *b[VKB_DMA_IMAGES];
+    uint32_t busy; int pend, shown, haslp, flags; struct vkb_vm_present lp;   /* busy: attached, not yet released; pend: mailbox */
+    struct wl_surface *s, *ps; struct wl_subsurface *ss; struct wp_viewport *vp;
+    int px, py, vx, vy, vw, vh;                                               /* position in the parent; visible rect V (screen) */
+    struct wl_callback *fcb; double fcb_t;
+    struct wl_surface *cs; struct wl_subsurface *css; struct wp_viewport *cvp; struct wl_shm_pool *cpool; unsigned *cpx; int cpfd;
+    struct wl_buffer *cb[DNCB]; int cbusy[DNCB], cbuf, cshown; unsigned cser; int cr[4], cpos[2];   /* cursor plane */
+};
+static struct dms dsl_[DSLOTS];
+static int dlsn = -1, dconn[DCONN] = { -1, -1, -1, -1 };
+static unsigned long ds_pres, ds_com, ds_sup, ds_hid, ds_fb, ds_fbd, ds_fbn; static double ds_t0, ds_last, ds_sum, ds_sq, ds_max, ds_pl, ds_psum, ds_psq, ds_pmax;
+static volatile unsigned *dcur;
+static void dsend(int c, const void *m, size_t n) { if (c >= 0 && c < DCONN && dconn[c] >= 0 && send(dconn[c], m, n, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {} }
+static void drel(int c, uint32_t slot, uint32_t k) { struct vkb_vm_release m = { VKB_VM_RELEASE, slot, k }; dsend(c, &m, sizeof m); }
+static void dflags(struct dms *d, int f) { if (d->flags == f) return; d->flags = f; struct vkb_vm_flags m = { VKB_VM_FLAGS, d->slot, (uint32_t)f }; dsend(d->conn, &m, sizeof m); }
+static struct dms *dfind(int c, uint32_t slot) { for (int i = 0; i < DSLOTS; i++) if (dsl_[i].used && dsl_[i].conn == c && dsl_[i].slot == slot) return &dsl_[i]; return NULL; }
+static void dbuf_rel(void *data, struct wl_buffer *b)
+{
+    int i = (int)((intptr_t)data >> 4), k = (int)((intptr_t)data & 15); struct dms *d = &dsl_[i];
+    if (d->used && (d->busy & 1u << k)) { d->busy &= ~(1u << k); drel(d->conn, d->slot, k); }
+}
+static const struct wl_buffer_listener dbl = { dbuf_rel };
+static void dpar_created(void *data, struct zwp_linux_buffer_params_v1 *p, struct wl_buffer *b)
+{
+    int i = (int)((intptr_t)data >> 4), k = (int)((intptr_t)data & 15); struct dms *d = &dsl_[i];
+    zwp_linux_buffer_params_v1_destroy(p); d->par[k] = NULL; d->b[k] = b; wl_buffer_add_listener(b, &dbl, data); d->nbuf++;
+}
+static void dpar_failed(void *data, struct zwp_linux_buffer_params_v1 *p)
+{
+    int i = (int)((intptr_t)data >> 4), k = (int)((intptr_t)data & 15); struct dms *d = &dsl_[i];
+    zwp_linux_buffer_params_v1_destroy(p); d->par[k] = NULL;
+    if (!d->failed) fprintf(stderr, "[ntview-wl] dmabuf import failed (%ux%u fourcc %#x modifier %#llx): GDI present\n", d->w, d->h, d->fourcc, (unsigned long long)d->mod);
+    d->failed = 1; dflags(d, VKB_DMAF_MIRROR);
+}
+static const struct zwp_linux_buffer_params_v1_listener dpl = { dpar_created, dpar_failed };
+static void dfcb_done(void *data, struct wl_callback *cb, uint32_t t) { struct dms *d = data; if (d->fcb == cb) d->fcb = NULL; wl_callback_destroy(cb); }
+static const struct wl_callback_listener dfcbl = { dfcb_done };
+/* NT_VIEWSTATS: wp_presentation feedback of the commits (presented count + interval between presented frames, discarded count) */
+static void pf_sync(void *d, struct wp_presentation_feedback *f, struct wl_output *o) {}
+static void pf_presented(void *d, struct wp_presentation_feedback *f, uint32_t hi, uint32_t lo, uint32_t ns, uint32_t refresh, uint32_t shi, uint32_t slo, uint32_t fl)
+{
+    double t = ((uint64_t)hi << 32 | lo) + ns * 1e-9; ds_fb++;
+    if (ds_pl) { double dt = (t - ds_pl) * 1000; ds_fbn++; ds_psum += dt; ds_psq += dt * dt; if (dt > ds_pmax) ds_pmax = dt; }
+    ds_pl = t; wp_presentation_feedback_destroy(f);
+}
+static void pf_discarded(void *d, struct wp_presentation_feedback *f) { ds_fbd++; wp_presentation_feedback_destroy(f); }
+static const struct wp_presentation_feedback_listener pfl = { pf_sync, pf_presented, pf_discarded };
+static double dsd(double s, double q, unsigned long n) { if (!n) return 0; double m = s / n, v = q / n - m * m, r = v; if (v <= 0) return 0; for (int i = 0; i < 30; i++) r = 0.5 * (r + v / r); return r; }
+static void dstats(int commit)
+{
+    if (!vstats) return;
+    double t = now_s(); if (!ds_t0) ds_t0 = t;
+    if (commit) { if (ds_last) { double dt = (t - ds_last) * 1000; ds_sum += dt; ds_sq += dt * dt; if (dt > ds_max) ds_max = dt; } ds_last = t; ds_com++; }
+    if (t - ds_t0 >= 2 && (ds_pres || ds_com)) {
+        double dt = t - ds_t0; unsigned long ni = ds_com > 1 ? ds_com - 1 : 0;
+        fprintf(stderr, "[ntview-wl] dmabuf: %.1f presents/s, %.1f commits/s (interval mean %.2f ms sd %.2f max %.2f), %lu superseded, %lu not shown;"
+                " presented %.1f/s (interval mean %.2f ms sd %.2f max %.2f), %lu discarded\n",
+                ds_pres / dt, ds_com / dt, ni ? ds_sum / ni : 0, dsd(ds_sum, ds_sq, ni), ds_max, ds_sup, ds_hid,
+                ds_fb / dt, ds_fbn ? ds_psum / ds_fbn : 0, dsd(ds_psum, ds_psq, ds_fbn), ds_pmax, ds_fbd);
+        ds_t0 = t; ds_pres = ds_com = ds_sup = ds_hid = ds_fb = ds_fbd = ds_fbn = 0; ds_sum = ds_sq = ds_max = ds_psum = ds_psq = ds_pmax = 0; ds_last = 0;
+    }
+}
+/* covered by another NT window above it (z-order, top first)? In seamless mode other toplevels are host windows of their own: only
+   popups/menus/owned windows count. Not in the list (yet): covered, the GDI mirror is the safe picture. */
+static int dcovered(unsigned hwnd, int x, int y, int w, int h)
+{
+    if (!wlh) return 0;
+    for (int i = 0; i < nwl; i++) { const struct wle *e = &wl[i];
+        if (e->hwnd == hwnd) return 0;
+        if (seamless && is_toplevel(e)) continue;
+        if (e->x < x + w && e->x + e->w > x && e->y < y + h && e->y + e->h > y) return 1; }
+    return 1;
+}
+static void dcur_hide(struct dms *d) { if (d->cshown) { wl_surface_attach(d->cs, NULL, 0, 0); wl_surface_commit(d->cs); d->cshown = 0; d->cr[2] = 0; } }
+static void dhide(struct dms *d)
+{
+    if (d->pend >= 0) { drel(d->conn, d->slot, d->pend); d->pend = -1; ds_hid++; }
+    if (d->shown) { dcur_hide(d); wl_surface_attach(d->s, NULL, 0, 0); wl_surface_commit(d->s); d->shown = 0; }   /* the compositor releases the buffer */
+}
+/* place the swapchain surface for its last PRESENT; 0 = not visible (hidden, guest mirrors) */
+static int dshow(struct dms *d)
+{
+    struct wl_surface *ps = NULL; int rx = 0, ry = 0, rw = 0, rh = 0;
+    if (!seamless) { if (configured && surf) { ps = surf; rw = dk_cw; rh = dk_ch; } }
+    else { struct win *w = win_by_hwnd(d->lp.hwnd); if (w && !w->popup && w->configured) { ps = w->s; rx = w->cx; ry = w->cy; rw = w->cw; rh = w->ch; } }
+    int x = d->lp.x, y = d->lp.y, cw = (int)(d->lp.w < d->w ? d->lp.w : d->w), ch = (int)(d->lp.h < d->h ? d->lp.h : d->h);
+    int x0 = x > rx ? x : rx, y0 = y > ry ? y : ry, x1 = x + cw < rx + rw ? x + cw : rx + rw, y1 = y + ch < ry + rh ? y + ch : ry + rh;
+    int ok = ps && x1 > x0 && y1 > y0;
+    if (ok && !vporter && (x0 != x || y0 != y || x1 - x0 != (int)d->w || y1 - y0 != (int)d->h)) ok = 0;   /* no crop without wp_viewporter */
+    if (ok && dcovered(d->lp.hwnd, x0, y0, x1 - x0, y1 - y0)) ok = 0;
+    if (!ok) {
+        dhide(d); dflags(d, VKB_DMAF_MIRROR);
+        if (d->ss && d->ps != ps) { wl_subsurface_destroy(d->ss); d->ss = NULL; d->ps = NULL; }
+        return 0;
+    }
+    if (ps != d->ps) {
+        if (d->ss) wl_subsurface_destroy(d->ss);
+        d->ss = wl_subcompositor_get_subsurface(subc, d->s, ps); wl_subsurface_set_desync(d->ss); d->ps = ps; d->px = INT_MIN; d->vw = 0;
+    }
+    int changed = 0;
+    if (x0 - rx != d->px || y0 - ry != d->py) { d->px = x0 - rx; d->py = y0 - ry; wl_subsurface_set_position(d->ss, d->px, d->py); wl_surface_commit(ps); }
+    if (vporter && (x0 != d->vx || y0 != d->vy || x1 - x0 != d->vw || y1 - y0 != d->vh)) {
+        wp_viewport_set_source(d->vp, wl_fixed_from_int(x0 - x), wl_fixed_from_int(y0 - y), wl_fixed_from_int(x1 - x0), wl_fixed_from_int(y1 - y0));
+        wp_viewport_set_destination(d->vp, x1 - x0, y1 - y0); changed = 1;
+    }
+    d->vx = x0; d->vy = y0; d->vw = x1 - x0; d->vh = y1 - y0;
+    if (changed && d->shown && d->pend < 0) wl_surface_commit(d->s);   /* new crop for the image already shown */
+    dflags(d, 0);
+    return 1;
+}
+/* the NT cursor over the swapchain: premultiplied copy of the cursor block, cropped to V by its viewport */
+static void dcursor(struct dms *d, int commit_parent)
+{
+    volatile unsigned *cur = dcur;
+    if (!vporter || !d->s || !cur || cur[0] != 0x5543544e) return;
+    int vis = d->shown && cur[2] && cur[5] && cur[6];
+    int x = (int)cur[3], y = (int)cur[4], w = cur[5] > 64 ? 64 : (int)cur[5], h = cur[6] > 64 ? 64 : (int)cur[6];
+    int x0 = x > d->vx ? x : d->vx, y0 = y > d->vy ? y : d->vy, x1 = x + w < d->vx + d->vw ? x + w : d->vx + d->vw, y1 = y + h < d->vy + d->vh ? y + h : d->vy + d->vh;
+    if (!vis || x1 <= x0 || y1 <= y0) { if (d->cshown) { dcur_hide(d); if (commit_parent) wl_surface_commit(d->s); } return; }
+    unsigned ser = cur[1]; int r[4] = { x0, y0, x1 - x0, y1 - y0 };
+    if (d->cshown && ser == d->cser && !memcmp(r, d->cr, sizeof r) && x == d->cpos[0] && y == d->cpos[1]) return;
+    if (!d->cs) {
+        d->cs = wl_compositor_create_surface(comp); struct wl_region *rg = wl_compositor_create_region(comp); wl_surface_set_input_region(d->cs, rg); wl_region_destroy(rg);
+        d->css = wl_subcompositor_get_subsurface(subc, d->cs, d->s); d->cvp = wp_viewporter_get_viewport(vporter, d->cs);
+        size_t one = 64 * 64 * 4; d->cpfd = memfd_create("ntview-cur", MFD_CLOEXEC); ftruncate(d->cpfd, one * DNCB);
+        d->cpx = mmap(NULL, one * DNCB, PROT_READ | PROT_WRITE, MAP_SHARED, d->cpfd, 0); d->cpool = wl_shm_create_pool(shm, d->cpfd, one * DNCB);
+        for (int i = 0; i < DNCB; i++) { d->cb[i] = wl_shm_pool_create_buffer(d->cpool, i * one, 64, 64, 256, WL_SHM_FORMAT_ARGB8888); wl_buffer_add_listener(d->cb[i], &bl, &d->cbusy[i]); }
+        d->cbuf = -1; d->cser = ~0u;
+    }
+    if (ser != d->cser || d->cbuf < 0) {
+        int b = -1; for (int i = 0; i < DNCB; i++) if (!d->cbusy[i]) { b = i; break; }
+        if (b < 0) return;   /* the compositor still holds all three: next tick */
+        unsigned *o = d->cpx + (size_t)b * 64 * 64; const volatile unsigned *cp = cur + 16;
+        for (int i = 0; i < 64 * 64; i++) { unsigned s = cp[i], a = s >> 24;
+            o[i] = a == 255 ? s : a == 0 ? 0 : a << 24 | (((s >> 16) & 255) * a / 255) << 16 | (((s >> 8) & 255) * a / 255) << 8 | ((s & 255) * a / 255); }
+        d->cbuf = b; d->cbusy[b] = 1; d->cser = ser;
+        wl_surface_attach(d->cs, d->cb[b], 0, 0); wl_surface_damage_buffer(d->cs, 0, 0, 64, 64);
+    } else if (!d->cshown) { d->cbusy[d->cbuf] = 1; wl_surface_attach(d->cs, d->cb[d->cbuf], 0, 0); wl_surface_damage_buffer(d->cs, 0, 0, 64, 64); }
+    wp_viewport_set_source(d->cvp, wl_fixed_from_int(x0 - x), wl_fixed_from_int(y0 - y), wl_fixed_from_int(r[2]), wl_fixed_from_int(r[3]));
+    wp_viewport_set_destination(d->cvp, r[2], r[3]);
+    wl_subsurface_set_position(d->css, x0 - d->vx, y0 - d->vy);
+    wl_surface_commit(d->cs); d->cshown = 1; memcpy(d->cr, r, sizeof r); d->cpos[0] = x; d->cpos[1] = y;
+    if (commit_parent) wl_surface_commit(d->s);   /* synced: applied with the parent's state */
+}
+static int dcommit(struct dms *d)
+{
+    if (d->pend < 0 || (d->fcb && now_s() - d->fcb_t < 0.25)) return 0;   /* a surface that is not drawn may never get its callback */
+    int k = d->pend; d->pend = -1; d->busy |= 1u << k;
+    wl_surface_attach(d->s, d->b[k], 0, 0); wl_surface_damage_buffer(d->s, 0, 0, INT32_MAX, INT32_MAX);
+    if (d->fcb) wl_callback_destroy(d->fcb);
+    d->fcb = wl_surface_frame(d->s); wl_callback_add_listener(d->fcb, &dfcbl, d); d->fcb_t = now_s();
+    if (vstats && wpres) { struct wp_presentation_feedback *f = wp_presentation_feedback(wpres, d->s); wp_presentation_feedback_add_listener(f, &pfl, NULL); }
+    d->shown = 1; dcursor(d, 0);
+    wl_surface_commit(d->s); dstats(1);
+    return 1;
+}
+static void dpresent(int c, const struct vkb_vm_present *m)
+{
+    struct dms *d = dfind(c, m->slot); ds_pres++;
+    if (!d || d->failed || m->image >= d->n || d->nbuf < (int)d->n) { drel(c, m->slot, m->image); ds_hid++; return; }   /* unknown / not imported (yet) */
+    d->lp = *m; d->haslp = 1;
+    if (!dshow(d)) { drel(c, m->slot, m->image); ds_hid++; return; }
+    if (d->pend >= 0) { drel(c, d->slot, d->pend); ds_sup++; }
+    d->pend = (int)m->image; dcommit(d);
+}
+static void ddestroy(struct dms *d)   /* DEL / connection gone: ntgpu expects no RELEASE for this slot any more */
+{
+    if (d->cs) {
+        for (int i = 0; i < DNCB; i++) if (d->cb[i]) wl_buffer_destroy(d->cb[i]);
+        wp_viewport_destroy(d->cvp); wl_subsurface_destroy(d->css); wl_surface_destroy(d->cs); wl_shm_pool_destroy(d->cpool);
+        munmap(d->cpx, 64 * 64 * 4 * DNCB); close(d->cpfd);
+    }
+    if (d->fcb) wl_callback_destroy(d->fcb);
+    if (d->ss) wl_subsurface_destroy(d->ss);
+    if (d->vp) wp_viewport_destroy(d->vp);
+    for (int k = 0; k < VKB_DMA_IMAGES; k++) { if (d->b[k]) wl_buffer_destroy(d->b[k]); if (d->par[k]) zwp_linux_buffer_params_v1_destroy(d->par[k]); }
+    if (d->s) wl_surface_destroy(d->s);
+    memset(d, 0, sizeof *d);
+}
+static void dadd(int c, const struct vkb_vm_add *m, int *fds, int nfd)
+{
+    struct dms *d = NULL; for (int i = 0; i < DSLOTS && !d; i++) if (!dsl_[i].used) d = &dsl_[i];
+    if (!d || !m->n || m->n > VKB_DMA_IMAGES || nfd < (int)m->n) {   /* its PRESENTs go straight back; the guest mirrors into GDI */
+        struct vkb_vm_flags f = { VKB_VM_FLAGS, m->slot, VKB_DMAF_MIRROR }; dsend(c, &f, sizeof f);
+        for (int i = 0; i < nfd; i++) close(fds[i]); return;
+    }
+    memset(d, 0, sizeof *d); d->used = 1; d->conn = c; d->slot = m->slot; d->n = m->n; d->w = m->w; d->h = m->h; d->fourcc = m->fourcc; d->mod = m->mod;
+    d->off = m->offset; d->stride = m->stride; d->pend = -1; d->px = INT_MIN; d->cpfd = -1;
+    d->s = wl_compositor_create_surface(comp);
+    struct wl_region *rg = wl_compositor_create_region(comp); wl_surface_set_input_region(d->s, rg); wl_region_destroy(rg);   /* input goes to the window */
+    if (vporter) d->vp = wp_viewporter_get_viewport(vporter, d->s);
+    for (uint32_t k = 0; k < m->n; k++) {
+        d->par[k] = zwp_linux_dmabuf_v1_create_params(dmabuf);
+        zwp_linux_buffer_params_v1_add_listener(d->par[k], &dpl, (void *)(intptr_t)((d - dsl_) << 4 | k));
+        zwp_linux_buffer_params_v1_add(d->par[k], fds[k], 0, m->offset, m->stride, (uint32_t)(m->mod >> 32), (uint32_t)m->mod);
+        zwp_linux_buffer_params_v1_create(d->par[k], (int)m->w, (int)m->h, m->fourcc, 0);
+    }
+    for (int i = 0; i < nfd; i++) close(fds[i]);   /* libwayland sent dups */
+    if (vstats) fprintf(stderr, "[ntview-wl] dmabuf swapchain %#x: %u x %ux%u fourcc %#x modifier %#llx stride %u\n", m->slot, m->n, m->w, m->h, m->fourcc, (unsigned long long)m->mod, m->stride);
+}
+static void dconn_close(int c)
+{
+    for (int i = 0; i < DSLOTS; i++) if (dsl_[i].used && dsl_[i].conn == c) ddestroy(&dsl_[i]);
+    close(dconn[c]); dconn[c] = -1;
+}
+static void dma_init(struct wl_display *dp)
+{
+    const char *e = getenv("NT_DMABUF"); if (e && *e == '0') return;
+    vstats = getenv("NT_VIEWSTATS") && *getenv("NT_VIEWSTATS") != '0';
+    if (!dmabuf || !subc) return;
+    wl_display_roundtrip(dp);   /* the modifier events */
+    if (!ndmods) { fprintf(stderr, "[ntview-wl] compositor imports no XR24/XB24 dmabufs: GDI present only\n"); return; }
+    struct sockaddr_un a = { AF_UNIX }; int l = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "ntview-dmabuf-%d", (int)parent);
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + l)) || listen(fd, 4)) { perror("[ntview-wl] dmabuf socket"); if (fd >= 0) close(fd); return; }
+    dlsn = fd;
+}
+static int dma_pollfds(struct pollfd *p)
+{
+    int n = 0; if (dlsn < 0) return 0;
+    p[n++] = (struct pollfd){ dlsn, POLLIN, 0 };
+    for (int c = 0; c < DCONN; c++) if (dconn[c] >= 0) p[n++] = (struct pollfd){ dconn[c], POLLIN, 0 };
+    return n;
+}
+static void dma_recheck(void) { for (int i = 0; i < DSLOTS; i++) if (dsl_[i].used && dsl_[i].haslp && !dsl_[i].failed && dsl_[i].nbuf == (int)dsl_[i].n) dshow(&dsl_[i]); }
+static void dma_parent_gone(struct wl_surface *ps)
+{
+    for (int i = 0; i < DSLOTS; i++) { struct dms *d = &dsl_[i];
+        if (!d->used || d->ps != ps) continue;
+        dhide(d); wl_subsurface_destroy(d->ss); d->ss = NULL; d->ps = NULL; dflags(d, VKB_DMAF_MIRROR); }
+}
+static void dma_tick(struct wl_display *dp, volatile unsigned *cur)
+{
+    if (dlsn < 0) return;
+    dcur = cur;
+    for (;;) { int fd = accept4(dlsn, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC); if (fd < 0) break;
+        int c = 0; while (c < DCONN && dconn[c] >= 0) c++;
+        if (c == DCONN) { close(fd); continue; }
+        dconn[c] = fd;
+        size_t sz = sizeof(struct vkb_vm_mods) + (size_t)ndmods * sizeof(struct vkb_vm_mod); struct vkb_vm_mods *m = malloc(sz);
+        m->type = VKB_VM_MODS; m->n = (uint32_t)ndmods; memcpy(m->m, dmods, (size_t)ndmods * sizeof *dmods);
+        if (send(fd, m, sz, MSG_NOSIGNAL) != (ssize_t)sz) { close(fd); dconn[c] = -1; }
+        free(m);
+    }
+    for (int c = 0; c < DCONN; c++) while (dconn[c] >= 0) {
+        uint8_t b[256]; char cb[CMSG_SPACE(sizeof(int) * VKB_DMA_IMAGES)]; struct iovec iv = { b, sizeof b };
+        struct msghdr mh = { NULL, 0, &iv, 1, cb, sizeof cb, 0 };
+        ssize_t n = recvmsg(dconn[c], &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
+        int fds[VKB_DMA_IMAGES], nfd = 0;
+        for (struct cmsghdr *h = CMSG_FIRSTHDR(&mh); h; h = CMSG_NXTHDR(&mh, h))
+            if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS) { int k = (int)((h->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+                for (int i = 0; i < k; i++) { int f; memcpy(&f, CMSG_DATA(h) + i * sizeof(int), sizeof f); if (nfd < VKB_DMA_IMAGES) fds[nfd++] = f; else close(f); } }
+        if (n <= 0) { for (int i = 0; i < nfd; i++) close(fds[i]); dconn_close(c); break; }
+        uint32_t t; memcpy(&t, b, 4);
+        if (t == VKB_VM_ADD && n >= (ssize_t)sizeof(struct vkb_vm_add)) { struct vkb_vm_add m; memcpy(&m, b, sizeof m); dadd(c, &m, fds, nfd); nfd = 0; }
+        else if (t == VKB_VM_PRESENT && n >= (ssize_t)sizeof(struct vkb_vm_present)) { struct vkb_vm_present m; memcpy(&m, b, sizeof m); dpresent(c, &m); }
+        else if (t == VKB_VM_DEL && n >= (ssize_t)sizeof(struct vkb_vm_del)) { struct vkb_vm_del m; memcpy(&m, b, sizeof m); struct dms *d = dfind(c, m.slot); if (d) ddestroy(d); }
+        for (int i = 0; i < nfd; i++) close(fds[i]);
+    }
+    for (int i = 0; i < DSLOTS; i++) if (dsl_[i].used) {
+        struct dms *d = &dsl_[i];
+        if (d->failed && d->pend >= 0) { drel(d->conn, d->slot, d->pend); d->pend = -1; }
+        dcommit(d);
+        if (d->shown && d->pend < 0) dcursor(d, 1);
+    }
+    dstats(0);
+}
 static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhdr, struct wl_display *dp)
 {
     wlh = wlhdr; seamless = 1; fbp = fb;
@@ -469,15 +790,16 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
         wl_display_flush(dp);
         /* a new frame / cursor change (eventfd from the waiter) or a frame callback / input (wayland fd) wakes us at once; the 8 ms tick
            stays for window-list changes and the resize debounce */
-        struct pollfd pfd[2] = { { wl_display_get_fd(dp), POLLIN, 0 }, { evfd, POLLIN, 0 } };
-        if (poll(pfd, 2, 8) > 0 && (pfd[0].revents & POLLIN)) wl_display_read_events(dp); else wl_display_cancel_read(dp);
+        struct pollfd pfd[2 + 1 + DCONN] = { { wl_display_get_fd(dp), POLLIN, 0 }, { evfd, POLLIN, 0 } }; int np = 2 + dma_pollfds(pfd + 2);
+        if (poll(pfd, np, 8) > 0 && (pfd[0].revents & POLLIN)) wl_display_read_events(dp); else wl_display_cancel_read(dp);
         if (pfd[1].revents & POLLIN) { uint64_t v; (void)!read(evfd, &v, 8); st_wake++; }
         if (wl_display_dispatch_pending(dp) < 0) { fprintf(stderr, "ntview-wl: wayland connection error %d\n", wl_display_get_error(dp)); break; }
         if (win_commit_ready()) wl_display_flush(dp);   /* a callback just landed: show the ready buffers before any diffing or copying */
         flush_resize(); double w0 = vstats ? now_s() : 0;
         if (getppid() != parent) break;
         relmode_tick(cur);
-        if (read_winlist()) sync_windows();
+        if (read_winlist()) { sync_windows(); dma_recheck(); }
+        dma_tick(dp, cur);
         int any = 0; for (int i = 0; i < WL_MAX; i++) if (wins[i].used) any = 1;
         if (any) ever = 1, idle_t = 0; else if (ever) { if (!idle_t) idle_t = now_s(); else if (now_s() - idle_t > 30) break; }   /* all NT windows gone for 30 s */
         /* changed rows inside each shown window's crop since the last pass. Only the window rects are compared/copied (the NT screen is
@@ -563,5 +885,6 @@ int main(int argc, char **argv)
     struct wl_display *dp = wl_display_connect(NULL); if (!dp) { fprintf(stderr, "ntview-wl: no wayland display\n"); return 1; }
     wl_registry_add_listener(wl_display_get_registry(dp), &rl, NULL); wl_display_roundtrip(dp);
     if (!comp || !shm || !wm) { fprintf(stderr, "ntview-wl: missing globals\n"); return 1; }
+    dma_init(dp);
     return seamless_main(fd, (volatile unsigned *)((char *)fb + fbsz), (volatile unsigned *)((char *)fb + fbsz + cursz), dp);
 }
