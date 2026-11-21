@@ -156,9 +156,19 @@ static __thread int ntk_held;
 static int ntk_par_v = -1;
 static int ntk_par(void) { if (ntk_par_v < 0) ntk_par_v = !getenv("NT_SERIAL"); return ntk_par_v; }
 static void ntk_baton_release(struct nthread *me) { NTK_PUB(); me->w32thread = ntk_w32_thread; me->ethread = ntk_ethread; ntk_held = 0; pthread_mutex_unlock(&ntk_baton); }
+static const char *ntk_my_name(void) { return ntk_tls_me ? ntk_tls_me->name : "-"; }
 static void ntk_baton_acquire(struct nthread *me)
 {
-    pthread_mutex_lock(&ntk_baton); ntk_held = 1; ntk_baton_gen++; ntk_cur = me; ntk_w32_thread = me->w32thread; ntk_ethread = me->ethread; teb = me->teb;
+    if (slow_ms > 0 && pthread_mutex_trylock(&ntk_baton)) {   /* NT_SLOWCALL: time the contended acquisitions and remember who held it */
+        u32 htid = slow_holder_tid; const char *hsvc = slow_holder_svc; struct nthread *hc = ntk_cur; u64 t0 = slow_now();
+        pthread_mutex_lock(&ntk_baton); u64 w = slow_now() - t0;
+        slow_bw_ns += w; slow_bw_n++; if (w > slow_bw_max) slow_bw_max = w;
+        if (w >= slow_last_wait) { slow_last_wait = w; slow_last_holder = htid; slow_last_holder_svc = hsvc; }
+        if (w >= slow_ns) { char b[200]; int n = snprintf(b, sizeof b, "[slowbaton %u %s] waited %.1fms in %s; holder %u (%s) in %s\n", slow_gettid(), ntk_my_name(), w / 1e6,
+                                                         slow_name ? slow_name : "-", htid, hc ? hc->name : "-", hsvc ? hsvc : "-"); write(2, b, n); }
+    } else if (slow_ms <= 0) pthread_mutex_lock(&ntk_baton);
+    if (slow_ms > 0) { slow_holder_tid = slow_gettid(); slow_holder_svc = slow_name ? slow_name : "(kernel/fault)"; }
+    ntk_held = 1; ntk_baton_gen++; ntk_cur = me; ntk_w32_thread = me->w32thread; ntk_ethread = me->ethread; teb = me->teb;
 }
 static int nt_baton_enter(void) { struct nthread *me = ntk_tls_me; if (!me || ntk_held) return 0; ntk_baton_acquire(me); return 1; }
 static void nt_baton_leave(int took) { if (took && ntk_held && ntk_par()) ntk_baton_release(ntk_tls_me); }

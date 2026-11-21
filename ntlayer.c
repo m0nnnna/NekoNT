@@ -34,6 +34,7 @@ static __thread unsigned long alt_lo, alt_hi;   /* this thread's sigaltstack (SS
 #include <sys/random.h>
 #include <asm/prctl.h>
 #include <ctype.h>
+#include <pthread.h>
 
 #define PR_SET_SYSCALL_USER_DISPATCH 59
 #define PR_SYS_DISPATCH_ON 1
@@ -69,9 +70,10 @@ static const char *sysnames[8192];
 static u32 sysnum_max;
 
 #define RESV_MAX 32768
-struct resv { u64 base, size; };
+struct resv { u64 base, size; int view; };   /* view: created by NtMapViewOfSection (data/pagefile section), so NtUnmapViewOfSection really unmaps it */
 static struct resv resvs[RESV_MAX]; static int nresv;
-static void resv_add(u64 b, u64 sz) { for (int i = 0; i < nresv; i++) if (resvs[i].base == b) { resvs[i].size = sz; return; } if (nresv < RESV_MAX) { int j = nresv++; resvs[j].base = b; resvs[j].size = sz; } }
+static void resv_add(u64 b, u64 sz) { for (int i = 0; i < nresv; i++) if (resvs[i].base == b) { resvs[i].size = sz; return; } if (nresv < RESV_MAX) { int j = nresv++; resvs[j].base = b; resvs[j].size = sz; resvs[j].view = 0; } }
+static void resv_add_view(u64 b, u64 sz) { resv_add(b, sz); for (int i = nresv - 1; i >= 0; i--) if (resvs[i].base == b) { resvs[i].view = 1; break; } }
 static int resv_contains(u64 lo, u64 hi) { for (int i = 0; i < nresv; i++) if (lo >= resvs[i].base && hi <= resvs[i].base + resvs[i].size) return 1; return 0; }
 static void resv_del(u64 b) { for (int i = 0; i < nresv; i++) if (resvs[i].base == b) { resvs[i] = resvs[--nresv]; return; } }
 
@@ -80,9 +82,8 @@ static void resv_del(u64 b) { for (int i = 0; i < nresv; i++) if (resvs[i].base 
    reachable from 32-bit code (ZeroBits, MEM_EXTENDED_PARAMETER AddressRequirements, PE32 images, TEB32/PEB32/32-bit stacks) is placed
    by an explicit bottom-up gap search over /proc/self/maps, 64K aligned, then claimed with MAP_FIXED_NOREPLACE (retry on a race). */
 static __thread u64 vm_limit;   /* exclusive upper bound for the next 'A' allocation without an address (0 = anywhere) */
-static void *low_mmap(u64 size, u64 limit, int prot, int flags, int fd, off_t off)
+static void *low_mmap_scan(u64 size, u64 limit, int prot, int flags, int fd, off_t off)
 {
-    size = (size + 0xfff) & ~0xfffull; if (!limit || limit > 0x100000000ull) limit = 0x100000000ull;
     for (int tries = 0; tries < 16; tries++) {
         int mf = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); if (mf < 0) return MAP_FAILED;
         static __thread char mb[1 << 16]; u64 cand = 0x10000; int found = 0; size_t have = 0; ssize_t n; int done = 0;
@@ -102,6 +103,59 @@ static void *low_mmap(u64 size, u64 limit, int prot, int flags, int fd, off_t of
         if (!found || cand + size > limit) return MAP_FAILED;
         void *m = mmap((void *)cand, size, prot, flags | MAP_FIXED_NOREPLACE, fd, off);
         if (m == (void *)cand) return m;
+        if (m != MAP_FAILED) munmap(m, size);
+    }
+    return MAP_FAILED;
+}
+/* Session 8p: the text scan above made the kernel format the whole maps file (thousands of lines in WoW) for every low allocation and was
+   ~15% of WoW's main thread during area loads. The gap search now walks VMAs with PROCMAP_QUERY, starting at a per-size-class hint:
+   low_hint[k] is a lower bound below which no free 64K-aligned slot of 2^k bytes exists. Allocating never invalidates a lower bound;
+   every low munmap calls low_freed() to pull the hints down. A failed hinted walk rescans from the bottom, so a stale hint only costs time. */
+static int pmq_find(u64 a, int next, u64 *st, u64 *en, u64 *fl);
+static u64 low_hint[34];
+static int lclass(u64 sz) { int k = 63 - __builtin_clzll(sz); return k < 12 ? 12 : k > 33 ? 33 : k; }
+static void low_freed(u64 b)   /* call after munmap of a range starting at b below 4GB */
+{
+    b &= ~0xffffull; if (b < 0x10000) b = 0x10000;
+    u64 st, en, fl; int r = pmq_find(b, 1, &st, &en, &fl); u64 q = r == 1 ? st : 0x100000000ull;
+    /* only the classes the new gap [b, q) can hold are lowered (lowering all of them made every large allocation re-walk the fragmented
+       small-block area after each free). A gap that also merged with free space below b may be undercounted; that only places a later
+       allocation higher, and an exhausted hinted walk rescans from the bottom. */
+    for (int j = 12; j < 34 && (r < 0 || b + (1ull << j) <= q); j++) { u64 h = __atomic_load_n(&low_hint[j], __ATOMIC_RELAXED); while (h > b && !__atomic_compare_exchange_n(&low_hint[j], &h, b, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) ; }
+}
+/* returns the slot address, 0 if no slot below limit, 1 if PROCMAP_QUERY is unavailable */
+static u64 low_walk(u64 size, u64 limit, u64 start)
+{
+    u64 first[34] = { 0 }, cand = (start + 0xffff) & ~0xffffull, st, en, fl, res = 0; int r;
+    if (cand < 0x10000) cand = 0x10000;
+    for (;;) {
+        if (cand + size > limit) break;
+        r = pmq_find(cand, 1, &st, &en, &fl); if (r < 0) return 1;
+        u64 gap_end = r == 0 || st > limit ? limit : st;
+        if (gap_end > cand) { u64 g = gap_end - cand; for (int j = 12; j < 34 && (1ull << j) <= g; j++) if (!first[j]) first[j] = cand; }
+        if (gap_end >= cand + size) { res = cand; break; }
+        if (r == 0) break;
+        cand = (en + 0xffff) & ~0xffffull;
+    }
+    u64 scanned = res ? res : cand;
+    for (int j = 12; j < 34; j++) { u64 h = __atomic_load_n(&low_hint[j], __ATOMIC_RELAXED); if (h < start) continue;
+        u64 nh = first[j] ? first[j] : scanned; if (nh > h) __atomic_compare_exchange_n(&low_hint[j], &h, nh, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); }
+    return res;
+}
+static void *low_mmap(u64 size, u64 limit, int prot, int flags, int fd, off_t off)
+{
+    size = (size + 0xfff) & ~0xfffull; if (!limit || limit > 0x100000000ull) limit = 0x100000000ull;
+    static int scan_only = -1; if (scan_only < 0) scan_only = getenv("NT_LOWSCAN") != NULL;
+    if (scan_only) return low_mmap_scan(size, limit, prot, flags, fd, off);
+    int k = lclass(size);
+    for (int tries = 0; tries < 16; tries++) {
+        u64 start = __atomic_load_n(&low_hint[k], __ATOMIC_RELAXED);
+        u64 a = low_walk(size, limit, start);
+        if (a == 1) return low_mmap_scan(size, limit, prot, flags, fd, off);
+        if (!a && start > 0x10000) { for (int j = 0; j < 34; j++) __atomic_store_n(&low_hint[j], 0, __ATOMIC_RELAXED); a = low_walk(size, limit, 0); }   /* stale hint: full rescan */
+        if (!a || a == 1) return a == 1 ? low_mmap_scan(size, limit, prot, flags, fd, off) : MAP_FAILED;
+        void *m = mmap((void *)a, size, prot, flags | MAP_FIXED_NOREPLACE, fd, off);
+        if (m == (void *)a) return m;
         if (m != MAP_FAILED) munmap(m, size);
     }
     return MAP_FAILED;
@@ -652,12 +706,14 @@ typedef int32_t i32;
    Falls back to parsing the text when the ioctl is unavailable. The fd is reopened after fork (it would describe the parent's mm). */
 struct pmq { u64 size, query_flags, query_addr, vma_start, vma_end, vma_flags, vma_page_size, vma_offset, inode; u32 dev_major, dev_minor, vma_name_size, build_id_size; u64 vma_name_addr, build_id_addr; };
 #define PMQ_IOCTL _IOWR('f', 17, struct pmq)
-static int pmq_fd = -1, pmq_pid, pmq_bad;
+static int pmq_fd = -1, pmq_bad, pmq_atfork_done;
+static void pmq_atfork_child(void) { if (pmq_fd >= 0) close(pmq_fd); pmq_fd = -1; }   /* the fd would describe the parent's mm (all forks here go through glibc fork()) */
 /* 1: found (vma in *st..*en, *fl = PROCMAP_QUERY_VMA_* bits), 0: no vma at/after a (next=1) or covering a (next=0), -1: ioctl unsupported */
 static int pmq_find(u64 a, int next, u64 *st, u64 *en, u64 *fl)
 {
     if (pmq_bad) return -1;
-    if (pmq_fd < 0 || pmq_pid != getpid()) { if (pmq_fd >= 0) close(pmq_fd); pmq_fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); pmq_pid = getpid(); if (pmq_fd < 0) { pmq_bad = 1; return -1; } }
+    if (pmq_fd < 0) { if (!pmq_atfork_done) { pmq_atfork_done = 1; pthread_atfork(NULL, NULL, pmq_atfork_child); }
+        pmq_fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); if (pmq_fd < 0) { pmq_bad = 1; return -1; } }
     struct pmq q; memset(&q, 0, sizeof q); q.size = sizeof q; q.query_flags = next ? 0x10 : 0; q.query_addr = a;
     if (ioctl(pmq_fd, PMQ_IOCTL, &q) < 0) { if (errno == ENOENT) return 0; pmq_bad = 1; return -1; }
     *st = q.vma_start; *en = q.vma_end; *fl = q.vma_flags; return 1;
@@ -691,7 +747,8 @@ static NTSTATUS vm_op_inner(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 
 static NTSTATUS vm_op(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 *old)
 {
     u64 b0 = *pbase, s0 = *psize; NTSTATUS rs = vm_op_inner(op, pbase, psize, a1, a2, old);
-    if (getenv("NT_VMLOG")) fprintf(stderr, "[vm pid=%d] %c in(base=%#lx size=%#lx a=%#x b=%#x) -> st=%#x base=%#lx size=%#lx\n", (int)getpid(), op, b0, s0, a1, a2, (u32)rs, *pbase, *psize);
+    static int vmlog = -1; if (vmlog < 0) vmlog = getenv("NT_VMLOG") != NULL;
+    if (vmlog) fprintf(stderr, "[vm pid=%d] %c in(base=%#lx size=%#lx a=%#x b=%#x) -> st=%#x base=%#lx size=%#lx\n", (int)getpid(), op, b0, s0, a1, a2, (u32)rs, *pbase, *psize);
     return rs;
 }
 static NTSTATUS vm_op_inner(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 *old)
@@ -729,7 +786,7 @@ static NTSTATUS vm_op_inner(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 
                 if (ri < 0) { if (range_state(b, b + 0x1000) == 0) return (NTSTATUS)0xC00000A0; e = b; }   /* STATUS_MEMORY_NOT_ALLOCATED; untracked mappings (views, images) are left alone */
                 else e = b + resvs[ri].size;
             }
-            if (e > b) munmap((void *)b, e - b);
+            if (e > b) { munmap((void *)b, e - b); if (b < 0x100000000ull) low_freed(b); }
             if (ri >= 0) {   /* keep the reservation table exact: whole, prefix, suffix or middle release */
                 u64 rb = resvs[ri].base, re = rb + resvs[ri].size;
                 if (e > re) e = re;
@@ -965,7 +1022,8 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         u64 addr = A(1); u32 cls = (u32)A(2); u8 *buf = (u8 *)A(3); u64 len = A(4); u64 *ret = (u64 *)A(5);
         if (cls != 0) return ST_INVALID_PARAM;
         if (len < 0x30) return ST_INFO_LEN;
-        { static int qn; if (getenv("NT_QVMDBG") && ++qn % 3000 == 0) { u64 *sp = (u64 *)c->r[REG_RSP]; fprintf(stderr, "[qvm] #%d addr=%#lx\n", qn, addr); for (int i = 0; i < 400; i++) { u64 off; const char *m = mod_for(sp[i], &off); if (strcmp(m, "?")) fprintf(stderr, "   [rsp+%#x] %s+%#llx\n", i * 8, m, (unsigned long long)off); } } }
+        static int qvmdbg = -1; if (qvmdbg < 0) qvmdbg = !getenv("NT_QVMDBG") ? 0 : !strcmp(getenv("NT_QVMDBG"), "all") ? 2 : 1;
+        { static int qn; if (qvmdbg && ++qn % 3000 == 0) { u64 *sp = (u64 *)c->r[REG_RSP]; fprintf(stderr, "[qvm] #%d addr=%#lx\n", qn, addr); for (int i = 0; i < 400; i++) { u64 off; const char *m = mod_for(sp[i], &off); if (strcmp(m, "?")) fprintf(stderr, "   [rsp+%#x] %s+%#llx\n", i * 8, m, (unsigned long long)off); } } }
         struct handle *qh = h_get(A(0)); int foreign = qh && qh != &htab[MAXH-1] && qh->type == H_PROCESS; char mpath[40] = "/proc/self/maps";
         if (foreign) snprintf(mpath, sizeof mpath, "/proc/%d/maps", (int)qh->pid);   /* other ntlayer process (sandbox broker probing its child): read its host mappings */
         u64 page = addr & ~0xfffull, rs = 0, re = 0, nextstart = ~0ull; char perm[8] = ""; int found = 0;
@@ -1005,7 +1063,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             u64 end = nextstart == ~0ull ? 0x7ffffffe0000ull : nextstart;
             *(u64 *)buf = page; *(u64 *)(buf + 8) = 0; *(u64 *)(buf + 0x18) = end > page ? end - page : 0x1000; *(u32 *)(buf + 0x20) = 0x10000; *(u32 *)(buf + 0x24) = 1;
         }
-        if (getenv("NT_QVMDBG")) { static int qd; ++qd; if ((qd > 200 && qd < 240) || !strcmp(getenv("NT_QVMDBG"), "all")) fprintf(stderr, "[qvm] %#lx -> base=%#lx size=%#lx state=%#x\n", addr, *(u64*)(buf+8), *(u64*)(buf+0x18), *(u32*)(buf+0x20)); }
+        if (qvmdbg) { static int qd; ++qd; if ((qd > 200 && qd < 240) || qvmdbg == 2) fprintf(stderr, "[qvm] %#lx -> base=%#lx size=%#lx state=%#x\n", addr, *(u64*)(buf+8), *(u64*)(buf+0x18), *(u32*)(buf+0x20)); }
         if (ret) *ret = 0x30;
         return ST_OK;
     }
@@ -1268,18 +1326,28 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             void *m = !*pbase && zero_bits_limit(A(3)) ? low_mmap(sz, zero_bits_limit(A(3)), PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, (off_t)off)
                     : mmap(*pbase ? (void *)(*pbase & ~0xffffull) : NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED | (*pbase ? MAP_FIXED_NOREPLACE : 0), s->fd, (off_t)off);
             if (m == MAP_FAILED) return *pbase ? (NTSTATUS)0xC0000018 : ST_NO_MEMORY;
-            resv_add((u64)m, sz); *pbase = (u64)m; *psize = sz; if (A(5)) *(u64 *)A(5) = off; return ST_OK;
+            resv_add_view((u64)m, sz); *pbase = (u64)m; *psize = sz; if (A(5)) *(u64 *)A(5) = off; return ST_OK;
         }
         if (s->fd >= 0) {
             struct stat st; fstat(s->fd, &st); u64 sz = *psize ? *psize : st.st_size;
             void *m = !*pbase && zero_bits_limit(A(3)) ? low_mmap((sz + 0xfff) & ~0xfffull, zero_bits_limit(A(3)), PROT_READ | PROT_WRITE, MAP_PRIVATE, s->fd, A(5) ? *(u64 *)A(5) : 0)
                     : mmap(*pbase ? (void *)*pbase : NULL, (sz + 0xfff) & ~0xfffull, PROT_READ | PROT_WRITE, MAP_PRIVATE | (*pbase ? MAP_FIXED_NOREPLACE : 0), s->fd, A(5) ? *(u64 *)A(5) : 0);
             if (m != MAP_FAILED && *pbase && (u64)m != *pbase) { munmap(m, (sz + 0xfff) & ~0xfffull); m = MAP_FAILED; }
-            if (m == MAP_FAILED) return *pbase ? (NTSTATUS)0xC0000018 : ST_NO_MEMORY; resv_add((u64)m, (sz + 0xfff) & ~0xfffull); *pbase = (u64)m; *psize = (sz + 0xfff) & ~0xfffull; return ST_OK;
+            if (m == MAP_FAILED) return *pbase ? (NTSTATUS)0xC0000018 : ST_NO_MEMORY; resv_add_view((u64)m, (sz + 0xfff) & ~0xfffull); *pbase = (u64)m; *psize = (sz + 0xfff) & ~0xfffull; return ST_OK;
         }
         void *m = mmap(NULL, 0x100000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); resv_add((u64)m, 0x100000); *pbase = (u64)m; return ST_OK;
     }
-    if (IS("NtUnmapViewOfSection")) { return ST_OK; }
+    if (IS("NtUnmapViewOfSection") || IS("NtUnmapViewOfSectionEx")) {
+        /* Session 8p: data/pagefile views are really unmapped (they used to leak: WoW maps+unmaps thousands of file views per area load and
+           the leaked views filled the 2GB WoW64 address space, slowing every later low allocation). Image views and untracked addresses
+           are still left alone; another process's views too. NT_NOUNMAP=1 restores the old no-op. */
+        static int nounmap = -1; if (nounmap < 0) nounmap = getenv("NT_NOUNMAP") != NULL;
+        struct handle *ph = h_get(A(0)); if (nounmap || (ph && ph != &htab[MAXH-1] && ph->type == H_PROCESS)) return ST_OK;
+        u64 a = A(1);
+        for (int i = 0; i < nresv; i++) if (resvs[i].view && a >= resvs[i].base && a < resvs[i].base + resvs[i].size) {
+            u64 b = resvs[i].base, sz = resvs[i].size; munmap((void *)b, sz); resv_del(b); if (b < 0x100000000ull) low_freed(b); break; }
+        return ST_OK;
+    }
     if (IS("NtQuerySection")) {
         struct handle *s = h_get(A(0)); u32 cls = (u32)A(1); u8 *buf = (u8 *)A(2); u64 *ret = (u64 *)A(4);
         if (!s || s->type != H_SECTION) return ST_INVALID_HANDLE;
@@ -1763,13 +1831,64 @@ static void nt_scstat(u32 id, int fast)
         if (sysnames[i]) n += snprintf(b + n, sizeof b - n, "%s:%u ", sysnames[i], c); else n += snprintf(b + n, sizeof b - n, "%s#%x:%u ", i >= 0x1000 ? "w32k" : "nt", i, c); }
     n += snprintf(b + n, sizeof b - n, "fast:%u\n", __atomic_load_n(&nfast, __ATOMIC_RELAXED)); write(2, "[scstat] ", 9); write(2, b, n);
 }
+/* NT_SLOWCALL=<ms> (Session 8p): log every syscall whose baton wait or service time reaches <ms>, with the holder of the baton while it waited
+   (tid, thread name, the service it was running), an argument summary and the file/key/object name involved; once per 10 s each thread that made
+   syscalls prints its totals (calls, service time, baton-blocked time). Blocking services (waits, delays, message/port receives) are timed but only
+   logged with NT_SLOWCALL_BLOCK=1. Baton re-acquisitions inside blocking waits count as baton-blocked time too (ntk_baton_acquire). */
+static const char *ntk_my_name(void);
+static int slow_ms = -1, slow_block; static u64 slow_ns;
+static const char *volatile slow_holder_svc; static volatile u32 slow_holder_tid;
+static __thread const char *slow_name; static __thread u32 slow_tid;
+static __thread u64 slow_bw_ns, slow_bw_max, slow_bw_n, slow_run_ns, slow_calls, slow_fast_ns, slow_last;
+static __thread u32 slow_last_holder; static __thread const char *slow_last_holder_svc; static __thread u64 slow_last_wait;
+static int slow_on(void) { if (slow_ms < 0) { const char *e = getenv("NT_SLOWCALL"); slow_ms = e ? atoi(e) : 0; if (e && !slow_ms) slow_ms = 50; slow_ns = (u64)slow_ms * 1000000ull; slow_block = getenv("NT_SLOWCALL_BLOCK") != NULL; } return slow_ms > 0; }
+static u64 slow_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 1000000000ull + t.tv_nsec; }
+static u32 slow_gettid(void) { if (!slow_tid) slow_tid = (u32)syscall(SYS_gettid); return slow_tid; }
+static int slow_blocking(const char *n)
+{
+    return strstr(n, "Wait") || strstr(n, "Delay") || strstr(n, "Remove") || strstr(n, "KeyedEvent") || strstr(n, "Alert") || strstr(n, "ReplyWaitReceive")
+        || strstr(n, "GetMessage") || strstr(n, "UserWaitMessage") || strstr(n, "MsgWait") || strstr(n, "UserMessageCall") || strstr(n, "CallbackReturn");
+}
+/* the OBJECT_ATTRIBUTES ObjectName of the services that take one (called after the service ran, so the pointer was readable) */
+static int slow_oa_arg(const char *n)
+{
+    if (!strcmp(n, "NtQueryAttributesFile") || !strcmp(n, "NtQueryFullAttributesFile") || !strcmp(n, "NtDeleteFile")) return 0;
+    if (!strcmp(n, "NtCreateFile") || !strcmp(n, "NtOpenFile") || !strcmp(n, "NtOpenKey") || !strcmp(n, "NtOpenKeyEx") || !strcmp(n, "NtCreateKey")
+        || !strcmp(n, "NtCreateSection") || !strcmp(n, "NtOpenSection") || !strcmp(n, "NtCreateNamedPipeFile") || !strcmp(n, "NtCreateMailslotFile")
+        || !strcmp(n, "NtOpenSymbolicLinkObject") || !strcmp(n, "NtOpenDirectoryObject") || !strcmp(n, "NtOpenEvent") || !strcmp(n, "NtOpenMutant")
+        || !strcmp(n, "NtCreateEvent") || !strcmp(n, "NtCreateMutant") || !strcmp(n, "NtCreateSemaphore") || !strcmp(n, "NtOpenSemaphore")) return 2;
+    return -1;
+}
+static void slow_oa_name(u64 oa, char *out, int max)
+{
+    out[0] = 0; if (oa < 0x10000 || *(u32 *)oa < 0x18) return; u64 us = *(u64 *)(oa + 0x10); if (us < 0x10000) return;
+    u16 len = *(u16 *)us; u64 buf = *(u64 *)(us + 8); if (!buf || !len) return; int k = 0;
+    for (int i = 0; i < len / 2 && k < max - 1; i++) { u16 ch = ((u16 *)buf)[i]; out[k++] = ch < 0x80 && ch >= 0x20 ? (char)ch : '?'; } out[k] = 0;
+}
+static void slow_summary(u64 now)
+{
+    if (now - slow_last < 10000000000ull) return;
+    if (slow_last && slow_calls) { char b[256];
+        int n = snprintf(b, sizeof b, "[slowsum %u %s] calls=%lu run=%.1fms baton-blocked=%.1fms (n=%lu max=%.1fms) fast=%.1fms /10s\n", slow_gettid(), ntk_my_name(),
+                         (unsigned long)slow_calls, slow_run_ns / 1e6, slow_bw_ns / 1e6, (unsigned long)slow_bw_n, slow_bw_max / 1e6, slow_fast_ns / 1e6);
+        write(2, b, n); }
+    slow_last = now; slow_calls = slow_run_ns = slow_bw_ns = slow_bw_n = slow_bw_max = slow_fast_ns = 0;
+}
 static int ut_fast(u32 id, greg_t *r);   /* threads.inc: the hot synchronisation services, served without the baton */
 static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
 {
     ucontext_t *uc = ctx; greg_t *r = uc->uc_mcontext.gregs;
     sud_selector = ALLOW;
-    { u32 id0 = (u32)r[REG_RAX]; if (ut_fast(id0, r)) { nt_scstat(id0, 1); sud_selector = BLOCK; return; } nt_scstat(id0, 0); }
+    int slow = slow_on(); u64 sl_t0 = 0, sl_t1 = 0, sl_w0 = 0; char sl_path[200]; sl_path[0] = 0;
+    if (slow) { sl_t0 = slow_now(); u32 i0 = (u32)r[REG_RAX]; slow_name = i0 < 8192 && sysnames[i0] ? sysnames[i0] : "NtUnknown"; }
+    { u32 id0 = (u32)r[REG_RAX]; if (ut_fast(id0, r)) { nt_scstat(id0, 1);
+        if (slow) { u64 d = slow_now() - sl_t0; slow_fast_ns += d; slow_calls++;
+            if (d >= slow_ns && (slow_block || !slow_blocking(slow_name))) { char b[200]; int n = snprintf(b, sizeof b, "[slow %u %s] %s [fast] run=%.1fms\n", slow_gettid(), ntk_my_name(), slow_name, d / 1e6); write(2, b, n); }
+            slow_summary(sl_t0 + d); }
+        sud_selector = BLOCK; return; } nt_scstat(id0, 0); }
+    if (slow) { sl_w0 = slow_bw_ns; slow_last_wait = 0; }
     int took = nt_baton_enter();   /* guest user code runs without the baton; every syscall takes it (NtCallbackReturn longjmps out still holding it) */
+    if (slow) { sl_t1 = slow_now(); slow_holder_svc = slow_name; slow_holder_tid = slow_gettid(); }
     ut_note_regs(r);
     ut_preempt();
     u64 save_sb = *(u64 *)(teb + 8), save_sl = *(u64 *)(teb + 0x10); user_sb = save_sb; user_sl = save_sl; if (alt_hi) { *(u64 *)(teb + 8) = alt_hi; *(u64 *)(teb + 0x10) = alt_lo; }
@@ -1815,7 +1934,8 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
     NTSTATUS st; u64 kret = 0; int kdone = 0;
     if (id >= 0x1000) { if (!getenv("NT_WIN32K")) st = (NTSTATUS)0xC000001C; else { sud_selector = BLOCK; st = ntk_syscall(id, c.a, &kret); sud_selector = ALLOW; if (st == 0) { kdone = 1; } } }
     else if (id == 0xFEE) st = ntgpu_syscall(&c);
-    else { h_cursys = name; h_cursp = sp; h_allocfail = 0; st = do_syscall(name, &c, uc); if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
+    else { if (slow) { struct handle *sh = c.a[0] ? h_get(c.a[0]) : NULL; if (sh && sh != &htab[MAXH-1] && sh->path[0]) snprintf(sl_path, sizeof sl_path, "%s", sh->path); }
+           h_cursys = name; h_cursp = sp; h_allocfail = 0; st = do_syscall(name, &c, uc); if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
     if (st == (NTSTATUS)0x7fffffff) { if (trace) fprintf(stderr, "[sys] %s -> context switch rip=%#llx\n", name, (unsigned long long)r[REG_RIP]); }
     else {
         if (trace) {
@@ -1831,6 +1951,13 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
         r[REG_RAX] = kdone ? (greg_t)kret : (greg_t)(u32)st; if (!kdone && st < 0) r[REG_RAX] = (greg_t)(int64_t)st & 0xffffffff;
     }
     *(u64 *)(teb + 8) = save_sb; *(u64 *)(teb + 0x10) = save_sl;
+    if (slow) { u64 t2 = slow_now(), wait = slow_bw_ns - sl_w0, run = t2 - sl_t1; slow_run_ns += run; slow_calls++;
+        if ((wait >= slow_ns || run >= slow_ns) && (slow_block || !slow_blocking(name))) {
+            int oi = slow_oa_arg(name); if (oi >= 0 && st >= 0 && c.a[oi]) slow_oa_name(c.a[oi], sl_path, sizeof sl_path);
+            char b[600]; int n = snprintf(b, sizeof b, "[slow %u %s] %s wait=%.1fms run=%.1fms st=%#x holder=%u:%s args=(%#lx,%#lx,%#lx,%#lx,%#lx,%#lx)%s%s\n", slow_gettid(), ntk_my_name(), name,
+                                          wait / 1e6, run / 1e6, (u32)st, slow_last_holder, slow_last_holder_svc ? slow_last_holder_svc : "-", c.a[0], c.a[1], c.a[2], c.a[3], c.a[4], c.a[5], sl_path[0] ? " path=" : "", sl_path);
+            write(2, b, n); }
+        slow_summary(t2); slow_name = NULL; }
     nt_baton_leave(took);
     sud_selector = BLOCK;
 }
