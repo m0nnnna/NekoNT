@@ -23,6 +23,30 @@ struct vkb_ctl { uint32_t magic, req_len, rep_len, pad; uint64_t heap_off, heap_
 /* (u64 device, u32 queued, VkDescriptorSetAllocateInfo, u32 ids[descriptorSetCount]) -> (u32 VkResult). Descriptor sets are guest-assigned
    ids (1, 2, ...) that the host maps to its sets on decode; the guest queues the call (queued = 1) when the pool provably has room */
 #define VKB_CMD_ALLOCDS 0x7ffffff1u
+/* zero-copy present (dmabuf swapchain; Session 8m). ntgpu allocates the swapchain images itself as exportable dmabufs (DRM format modifier
+   tiling) and hands their fds to the Wayland viewer (ntview-wl), which shows them on a subsurface through zwp_linux_dmabuf_v1.
+   DMASC: (u64 device, u32 n, w, h, format, usage, flags, nviewfmts, viewfmts[]) -> (u32 VkResult, u32 slot, u32 gdi_ms, u64 images[n]);
+   n = 0 with the slot in w destroys it. gdi_ms: how often the guest still mirrors a presented image into the win32k window (0: never).
+   DMAPRESENT: (u64 queue, u32 slot, image, hwnd, i32 x, y, u32 w, h, nwait, u64 waits[]) -> (u32 VkResult): queue the image's present (after
+   the waits); ntgpu waits for its fence and passes it to the viewer. Per slot, in the CTL page at VKB_DMA_OFF + slot * VKB_DMA_STRIDE:
+   u32 freemask (ntgpu sets bit k and FUTEX_WAKEs the word when image k is free again, i.e. the viewer released it; the guest clears the bit
+   on acquire and futex-waits through 0xFEE op 2 while it is 0) and u32 flags (VKB_DMAF_*, set by ntgpu). */
+#define VKB_CMD_DMASC      0x7ffffff2u
+#define VKB_CMD_DMAPRESENT 0x7ffffff3u
+#define VKB_DMA_OFF        0x1000
+#define VKB_DMA_MAX        16
+#define VKB_DMA_STRIDE     64
+#define VKB_DMA_IMAGES     8
+#define VKB_DMAF_MIRROR    1u   /* no viewer shows the images (it went away, or the window is covered): mirror every present into GDI */
+/* ntgpu <-> viewer: SOCK_SEQPACKET on the abstract socket "\0ntview-dmabuf-<pid of the ntlayer that spawned both>"; slot = index | gen << 8 */
+enum { VKB_VM_ADD = 1, VKB_VM_DEL, VKB_VM_PRESENT, VKB_VM_RELEASE, VKB_VM_MODS, VKB_VM_FLAGS };
+struct vkb_vm_mod { uint32_t fourcc, pad; uint64_t mod; };
+struct vkb_vm_mods { uint32_t type, n; struct vkb_vm_mod m[]; };   /* viewer -> ntgpu on connect: what the compositor imports */
+struct vkb_vm_add { uint32_t type, slot, n, w, h, fourcc; uint64_t mod; uint32_t offset, stride; };   /* + n dmabuf fds (SCM_RIGHTS), one plane each */
+struct vkb_vm_del { uint32_t type, slot; };
+struct vkb_vm_present { uint32_t type, slot, image, hwnd; int32_t x, y; uint32_t w, h; };   /* hwnd: root window; x, y, w, h: client area, screen */
+struct vkb_vm_release { uint32_t type, slot, image; };   /* viewer -> ntgpu: exactly one per PRESENT */
+struct vkb_vm_flags { uint32_t type, slot, flags; };     /* viewer -> ntgpu: VKB_DMAF_MIRROR while the window is covered */
 
 #ifndef VKB_LAYOUT_ONLY   /* ntlayer (gpu.inc) needs only the layout above */
 #include <string.h>

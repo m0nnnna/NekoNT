@@ -86,7 +86,7 @@ static W *vkb_begin(uint32_t id)
 /* NEKOVK_STATS=1 (guest env; NTENV_NEKOVK_STATS=1 from the host): every ~2 s, OutputDebugString a line with presents/s, bridge
    round trips per frame and where the time goes (round trips, present GPU copy + fence wait, GDI blit). Timed with rdtsc. */
 static int st_on = -1; static uint64_t st_t0, st_q0, st_calls, st_call_tsc, st_frames, st_copy_tsc, st_blit_tsc;
-#define ST_NH 1024   /* round trips by the command that forced them (the last record; ST_NH-3: MAPINFO, ST_NH-2: ALLOCDS, ST_NH-1: a queue flush) */
+#define ST_NH 1024   /* round trips by the command that forced them (the last record; ST_NH-5: DMAPRESENT, -4: DMASC, -3: MAPINFO, -2: ALLOCDS, -1: a queue flush) */
 static uint32_t st_hist[ST_NH];
 static int stats_on(void)
 {
@@ -99,7 +99,8 @@ static long vkb_send(uint32_t len, uint32_t id)
     ctl->req_len = len; ctl->rep_len = 0; qlen = 0;
     uint64_t t = st_on > 0 ? __rdtsc() : 0;
     long st = nt_gpu(1, NULL);
-    if (t) { st_calls++; st_call_tsc += __rdtsc() - t; st_hist[id < ST_NH - 3 ? id : id == VKB_CMD_MAPINFO ? ST_NH - 3 : id == VKB_CMD_ALLOCDS ? ST_NH - 2 : ST_NH - 1]++; }
+    if (t) { st_calls++; st_call_tsc += __rdtsc() - t; st_hist[id < ST_NH - 5 ? id : id == VKB_CMD_MAPINFO ? ST_NH - 3 : id == VKB_CMD_ALLOCDS ? ST_NH - 2 : id == VKB_CMD_DMASC ? ST_NH - 4 :
+                                                 id == VKB_CMD_DMAPRESENT ? ST_NH - 5 : ST_NH - 1]++; }
     return st;
 }
 static uint32_t vkb_seal(W *w)   /* close the record being written: its length in the slot before it; returns the record's size */
@@ -483,6 +484,11 @@ struct wswap {
     HBITMAP dib; HDC mdc; void *bits;   /* persistent DIB section the readback is copied into, BitBlt'd to the window (see sc_thread) */
     HANDLE thr, work, idle[SC_MAX];   /* work: auto-reset, a slot was queued; idle[k]: manual-reset, set while slot k has no present in flight */
     CRITICAL_SECTION qcs; uint32_t fifo[SC_MAX], qh, qt; volatile LONG quit, err;
+    /* zero-copy (dma = 1, Session 8m): the images are ntgpu's exportable dmabufs, shown by the viewer on a subsurface; fm: the slot's freemask
+       and flags words in the shared memory (vkb_wire.h). The readback path above stays as the GDI mirror: every gdi_ms (win32k's copy of the
+       window stays current for GDI readers and whatever the subsurface does not cover), every present while ntgpu sets VKB_DMAF_MIRROR (no
+       viewer, window covered), and once gdi_ms after the last present (trail: the image last presented and not mirrored, -1: none) */
+    int dma, trail; uint32_t slot, gdi_ms, acq; volatile LONG *fm; ULONGLONG lastmir, lastpres; VkQueue pq; CRITICAL_SECTION pcs;
 };
 static struct wswap *sclist; static CRITICAL_SECTION sccs;   /* live swapchains (for the wait-idle drains) */
 static void sc_drain(struct wswap *s) { for (uint32_t k = 0; k < s->nrb; k++) if (s->idle[k]) WaitForSingleObject(s->idle[k], INFINITE); }
@@ -495,6 +501,24 @@ static void sc_drain_all(VkDevice d)
 VKAPI_ATTR VkResult VKAPI_CALL W_vkQueueWaitIdle(VkQueue q) { VkResult r = G_vkQueueWaitIdle(q); sc_drain_all(NULL); return r; }
 VKAPI_ATTR VkResult VKAPI_CALL W_vkDeviceWaitIdle(VkDevice d) { VkResult r = G_vkDeviceWaitIdle(d); sc_drain_all(d); return r; }
 static void stats_blit(uint64_t t);
+/* dma: the app stopped presenting (gdi_ms ago) and its last image was not mirrored: mirror it now, unless it was acquired again since. The copy
+   goes on the presenting queue after that present's submit; ntgpu's own fence wait for it ordinarily ended long before gdi_ms */
+static void sc_trail(struct wswap *s)
+{
+    EnterCriticalSection(&s->pcs);
+    int i = s->trail; ULONGLONG now = GetTickCount64();
+    if (i >= 0 && !(s->acq & (1u << i)) && now - s->lastpres >= s->gdi_ms) {
+        uint32_t k = (uint32_t)i % s->nrb;
+        if (WaitForSingleObject(s->idle[k], 0) == WAIT_OBJECT_0) {
+            VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &s->cb[i], 0, NULL };
+            ResetEvent(s->idle[k]);
+            if (G_vkQueueSubmit(s->pq, 1, &si, s->fence[k]) == VK_SUCCESS) { EnterCriticalSection(&s->qcs); s->fifo[s->qt++ % SC_MAX] = k; LeaveCriticalSection(&s->qcs); }
+            else SetEvent(s->idle[k]);
+            s->trail = -1; s->lastmir = now;
+        }
+    }
+    LeaveCriticalSection(&s->pcs);
+}
 static DWORD WINAPI sc_thread(void *arg)
 {
     struct wswap *s = arg;
@@ -502,7 +526,11 @@ static DWORD WINAPI sc_thread(void *arg)
         EnterCriticalSection(&s->qcs);
         int have = s->qh != s->qt; uint32_t k = have ? s->fifo[s->qh % SC_MAX] : 0;
         LeaveCriticalSection(&s->qcs);
-        if (!have) { if (s->quit) return 0; WaitForSingleObject(s->work, INFINITE); continue; }
+        if (!have) {
+            if (s->quit) return 0;
+            if (WaitForSingleObject(s->work, s->dma && s->gdi_ms ? s->gdi_ms : INFINITE) == WAIT_TIMEOUT) sc_trail(s);
+            continue;
+        }
         /* poll, not a blocking wait: the host replays one call at a time, a blocked wait would stall the app's calls */
         VkResult r; int spins = 0;
         while ((r = G_vkGetFenceStatus(s->dev, s->fence[k])) == VK_NOT_READY) Sleep(++spins < 4 ? 0 : 1);
@@ -535,7 +563,11 @@ static void sc_free(struct wswap *s)
     }
     if (s->work) CloseHandle(s->work);
     for (uint32_t k = 0; k < SC_MAX; k++) { if (s->idle[k]) CloseHandle(s->idle[k]); if (s->fence[k]) G_vkDestroyFence(d, s->fence[k], NULL); }
-    DeleteCriticalSection(&s->qcs);
+    DeleteCriticalSection(&s->qcs); DeleteCriticalSection(&s->pcs);
+    if (s->dma) {   /* ntgpu owns the images: it waits for its last fences, tells the viewer and frees them */
+        W *w = vkb_begin(VKB_CMD_DMASC); w_u64(w, dh2u(d)); w_u32(w, 0); w_u32(w, s->slot); vkb_end(vkb_call(w));
+        memset(s->img, 0, sizeof s->img);
+    }
     if (s->mdc) DeleteDC(s->mdc);
     if (s->dib) DeleteObject(s->dib);
     if (s->pool) { W_vkFreeCommandBuffers(d, s->pool, s->n, s->cb); G_vkDestroyCommandPool(d, s->pool, NULL); }
@@ -548,7 +580,7 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkCreateSwapchainKHR(VkDevice d, const VkSwapch
 {
     (void)a; struct vkb_obj *dv = (struct vkb_obj *)d; VkPhysicalDevice pd = dv->pd;
     struct wswap *s = calloc(1, sizeof *s); if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    InitializeCriticalSection(&s->qcs); s->dev = d; s->hwnd = ((struct wsurf *)ci->surface)->hwnd; s->w = ci->imageExtent.width; s->h = ci->imageExtent.height;
+    InitializeCriticalSection(&s->qcs); InitializeCriticalSection(&s->pcs); s->trail = -1; s->dev = d; s->hwnd = ((struct wsurf *)ci->surface)->hwnd; s->w = ci->imageExtent.width; s->h = ci->imageExtent.height;
     s->n = ci->minImageCount < 2 ? 2 : ci->minImageCount > SC_MAX ? SC_MAX : ci->minImageCount;
     G_vkGetDeviceQueue(d, dv->qfam, 0, &s->q);
     /* the images: plain host images (the app renders into them directly) */
@@ -559,7 +591,19 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkCreateSwapchainKHR(VkDevice d, const VkSwapch
                              VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, ci->imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, ci->imageSharingMode,
                              ci->queueFamilyIndexCount, ci->pQueueFamilyIndices, VK_IMAGE_LAYOUT_UNDEFINED };
     if (ci->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) ic.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
-    for (uint32_t i = 0; i < s->n; i++) {
+    /* zero-copy first: ntgpu's dmabuf images (2 more than asked: the viewer holds one on screen and may have one queued); it fails (GDI
+       present below) without a viewer that imports dmabufs, with NT_DMABUF=0 on the host, or for a format/usage the driver cannot export */
+    if (ci->imageArrayLayers == 1 && ci->imageSharingMode == VK_SHARING_MODE_EXCLUSIVE) {
+        uint32_t n = s->n + 2 > SC_MAX ? SC_MAX : s->n + 2, nvf = fl ? fli.viewFormatCount : 0;
+        W *w = vkb_begin(VKB_CMD_DMASC); w_u64(w, dh2u(d)); w_u32(w, n); w_u32(w, s->w); w_u32(w, s->h); w_u32(w, ci->imageFormat);
+        w_u32(w, ic.usage); w_u32(w, ic.flags); w_u32(w, nvf); for (uint32_t j = 0; j < nvf; j++) w_u32(w, fli.pViewFormats[j]);
+        R *r = vkb_call(w); VkResult res = (VkResult)r_u32(r); uint32_t slot = r_u32(r), gms = r_u32(r);
+        for (uint32_t i = 0; i < n; i++) s->img[i] = (VkImage)r_u64(r);
+        if (!r->err && res == VK_SUCCESS) { s->dma = 1; s->n = n; s->slot = slot; s->gdi_ms = gms; s->fm = (volatile LONG *)(shm + VKB_DMA_OFF + (slot & 0xff) * VKB_DMA_STRIDE); }
+        else memset(s->img, 0, sizeof s->img);
+        vkb_end(r);
+    }
+    for (uint32_t i = 0; i < s->n && !s->dma; i++) {
         SCK(G_vkCreateImage(d, &ic, NULL, &s->img[i]));
         VkMemoryRequirements mr; G_vkGetImageMemoryRequirements(d, s->img[i], &mr);
         int t = memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT); if (t < 0) t = memtype(pd, mr.memoryTypeBits, 0);
@@ -568,7 +612,8 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkCreateSwapchainKHR(VkDevice d, const VkSwapch
     }
     /* readback buffers (HOST_VISIBLE: allocated from the shared heap, so mapped here without a copy): one per image, else one */
     VkBufferCreateInfo bc = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)s->w * s->h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE };
-    for (uint32_t k = 0; k < s->n; k++) {
+    uint32_t nrb = s->dma ? 2 : s->n;   /* dma: the GDI mirror is occasional, two slots are plenty */
+    for (uint32_t k = 0; k < nrb; k++) {
         VkResult r = G_vkCreateBuffer(d, &bc, NULL, &s->rb[k]);
         VkMemoryRequirements mr; if (r == VK_SUCCESS) G_vkGetBufferMemoryRequirements(d, s->rb[k], &mr);
         int t = r ? -1 : memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
@@ -586,7 +631,7 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkCreateSwapchainKHR(VkDevice d, const VkSwapch
             break;
         }
     }
-    s->nrb = s->rb[s->n - 1] ? s->n : 1;
+    s->nrb = s->rb[nrb - 1] ? nrb : 1;
     for (uint32_t k = s->nrb; k < s->n; k++) if (s->rb[k]) { G_vkDestroyBuffer(d, s->rb[k], NULL); G_vkFreeMemory(d, s->rbmem[k], NULL); s->rb[k] = VK_NULL_HANDLE; s->rbmem[k] = VK_NULL_HANDLE; }
     /* one pre-recorded copy per image: PRESENT_SRC -> TRANSFER_SRC, copy to its readback slot (image i -> slot i % nrb), back to PRESENT_SRC */
     VkCommandPoolCreateInfo pc = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, 0, dv->qfam };
@@ -631,6 +676,23 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkGetSwapchainImagesKHR(VkDevice d, VkSwapchain
 VKAPI_ATTR VkResult VKAPI_CALL G_vkAcquireNextImageKHR(VkDevice d, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence f, uint32_t *idx)
 {   /* round robin; the image is handed out once its last present's copy is done (its slot idle), then sem/fence signal with an empty submit */
     (void)d; struct wswap *s = (struct wswap *)sc;
+    if (s->dma) {   /* any image ntgpu marked free (the viewer released it); none: futex-wait on the freemask in ntlayer (0xFEE op 2) */
+        ULONGLONG t0 = GetTickCount64(), ms = timeout == UINT64_MAX ? ~0ull : timeout / 1000000; uint32_t i;
+        for (;;) {
+            LONG v = *s->fm;
+            if (v) { i = (uint32_t)__builtin_ctz((unsigned)v); if (InterlockedCompareExchange(s->fm, v & ~(LONG)(1u << i), v) == v) break; continue; }
+            if (!timeout) return VK_NOT_READY;
+            ULONGLONG el = GetTickCount64() - t0; if (el >= ms) return VK_TIMEOUT;
+            struct { uint64_t addr; uint32_t expect, ms; } wa = { (uintptr_t)s->fm, 0, (uint32_t)(ms - el < 100 ? ms - el : 100) };
+            nt_gpu(2, &wa);
+        }
+        EnterCriticalSection(&s->pcs); s->acq |= 1u << i; LeaveCriticalSection(&s->pcs);
+        WaitForSingleObject(s->idle[i % s->nrb], INFINITE);   /* a GDI mirror copy of it may still run */
+        *idx = i;
+        if (!sem && !f) return VK_SUCCESS;
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 0, NULL, sem ? 1 : 0, &sem };
+        return G_vkQueueSubmit(s->q, 1, &si, f);
+    }
     uint32_t i = s->next, k = i % s->nrb;
     if (WaitForSingleObject(s->idle[k], timeout == UINT64_MAX ? INFINITE : (DWORD)(timeout / 1000000 > 0xfffffffe ? 0xfffffffe : timeout / 1000000)) != WAIT_OBJECT_0)
         return timeout ? VK_TIMEOUT : VK_NOT_READY;
@@ -663,16 +725,53 @@ static void stats_frame(uint64_t t0, uint64_t t1, uint64_t t2)
         uint32_t best = 0; int bi = -1;
         for (int i = 0; i < ST_NH; i++) if (st_hist[i] > best) { best = st_hist[i]; bi = i; }
         if (bi < 0) break;
-        n += wsprintfA(b + n, " %s %u", bi == ST_NH - 1 ? "(flush)" : bi == ST_NH - 2 ? "ALLOCDS" : bi == ST_NH - 3 ? "MAPINFO" : bi < VKB_NCMD ? vkb_cmdname[bi] + 2 : "?",
+        n += wsprintfA(b + n, " %s %u", bi == ST_NH - 1 ? "(flush)" : bi == ST_NH - 2 ? "ALLOCDS" : bi == ST_NH - 3 ? "MAPINFO" : bi == ST_NH - 4 ? "DMASC" : bi == ST_NH - 5 ? "DMAPRESENT" : bi < VKB_NCMD ? vkb_cmdname[bi] + 2 : "?",
                        (unsigned)(best * 10 / fr));
         st_hist[bi] = 0;
     }
     lstrcatA(b + n, "\n"); OutputDebugStringA(b); memset(st_hist, 0, sizeof st_hist);
     st_q0 = q.QuadPart; st_t0 = now; st_frames = st_calls = st_call_tsc = st_copy_tsc = st_blit_tsc = 0;
 }
+static VkResult present_dma(VkQueue q, struct wswap *s, uint32_t i, const VkPresentInfoKHR *pi, uint64_t t0)
+{
+    VkResult r = (VkResult)InterlockedExchange(&s->err, 0); if (r < 0) return r;
+    EnterCriticalSection(&s->pcs);
+    ULONGLONG now = GetTickCount64(); uint32_t nw = pi->waitSemaphoreCount;
+    int mir = (s->fm[1] & VKB_DMAF_MIRROR) || (s->gdi_ms && now - s->lastmir >= s->gdi_ms);
+    s->acq &= ~(1u << i); s->trail = -1; s->pq = q;
+    if (mir) {   /* the readback copy waits for the app's semaphores; the dmabuf present after it on the same queue needs no waits */
+        uint32_t k = i % s->nrb;
+        WaitForSingleObject(s->idle[k], INFINITE);
+        VkPipelineStageFlags *st = calloc(nw + 1, sizeof *st);
+        for (uint32_t j = 0; j < nw; j++) st[j] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, nw, pi->pWaitSemaphores, st, 1, &s->cb[i], 0, NULL };
+        ResetEvent(s->idle[k]);
+        r = G_vkQueueSubmit(q, 1, &si, s->fence[k]); free(st);
+        if (r == VK_SUCCESS) { EnterCriticalSection(&s->qcs); s->fifo[s->qt++ % SC_MAX] = k; LeaveCriticalSection(&s->qcs); SetEvent(s->work); nw = 0; s->lastmir = now; }
+        else SetEvent(s->idle[k]);
+    }
+    LeaveCriticalSection(&s->pcs);
+    RECT rc; POINT o = { 0, 0 }; HWND root = GetAncestor(s->hwnd, GA_ROOT);
+    if (!GetClientRect(s->hwnd, &rc)) rc.right = rc.bottom = rc.left = rc.top = 0;
+    ClientToScreen(s->hwnd, &o);
+    if (r == VK_SUCCESS) {
+        W *w = vkb_begin(VKB_CMD_DMAPRESENT); w_u64(w, dh2u(q)); w_u32(w, s->slot); w_u32(w, i); w_u32(w, (uint32_t)(uintptr_t)(root ? root : s->hwnd));
+        w_u32(w, (uint32_t)o.x); w_u32(w, (uint32_t)o.y); w_u32(w, (uint32_t)(rc.right - rc.left)); w_u32(w, (uint32_t)(rc.bottom - rc.top));
+        w_u32(w, nw); for (uint32_t j = 0; j < nw; j++) w_u64(w, (uint64_t)pi->pWaitSemaphores[j]);
+        R *rr = vkb_call(w); r = rr->err ? VK_ERROR_DEVICE_LOST : (VkResult)r_u32(rr); vkb_end(rr);
+    }
+    EnterCriticalSection(&s->pcs);
+    if (r == VK_SUCCESS) { s->lastpres = GetTickCount64(); if (!mir) s->trail = (int)i; }
+    else InterlockedOr(s->fm, (LONG)(1u << i));   /* not queued: the image is free again */
+    LeaveCriticalSection(&s->pcs);
+    if (t0) stats_frame(t0, __rdtsc(), 0);
+    if (r == VK_SUCCESS && ((uint32_t)(rc.right - rc.left) != s->w || (uint32_t)(rc.bottom - rc.top) != s->h)) return VK_SUBOPTIMAL_KHR;
+    return r;
+}
 static VkResult present1(VkQueue q, struct wswap *s, uint32_t i, const VkPresentInfoKHR *pi)
 {
     uint64_t t0 = stats_on() ? __rdtsc() : 0;
+    if (s->dma) return present_dma(q, s, i, pi, t0);
     VkResult r = (VkResult)InterlockedExchange(&s->err, 0); if (r < 0) return r;   /* a failure of an earlier present's blit */
     uint32_t k = i % s->nrb;
     WaitForSingleObject(s->idle[k], INFINITE);   /* nrb = 1: the previous present's blit; else free already (acquire waited) */

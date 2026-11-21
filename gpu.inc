@@ -3,6 +3,8 @@
                    layout in gpu/vkb_wire.h), maps it, spawns the host replayer ./ntgpu <memfd> <sock> next to the ntlayer binary and returns
                    the mapping's address in *out. NT_GPU must be set (unset: STATUS_NOT_SUPPORTED, and nekovk lets the loader use the next ICD).
      op 1 (call):  the request is in place; one byte to ntgpu, then wait (baton released) for its one-byte reply.
+     op 2 (wait):  rdx = { u64 addr; u32 expect, timeout_ms }: FUTEX_WAIT (shared, baton released) on a u32 of the dmabuf slot area
+                   (VKB_DMA_OFF..VKB_REQ_OFF) while it equals expect; ntgpu FUTEX_WAKEs it when it frees a swapchain image (Session 8m).
    NT_GPU_HEAP=<MB> sizes the heap (default 512, WoW64 256; WoW64 maps the area below 2 GB). The ntgpu process exits when its socket closes (this process ends). */
 #define VKB_LAYOUT_ONLY
 #include "gpu/vkb_wire.h"
@@ -42,11 +44,24 @@ static NTSTATUS ntgpu_call(void)
     if (r != 1) { fprintf(stderr, "[gpu] ntgpu went away\n"); close(gpu_sock); gpu_sock = -1; return (NTSTATUS)0xC000014B; /* STATUS_PIPE_BROKEN */ }
     return 0;
 }
+static NTSTATUS ntgpu_wait(const u8 *a)
+{
+    u64 addr; u32 expect, ms; memcpy(&addr, a, 8); memcpy(&expect, a + 8, 4); memcpy(&ms, a + 12, 4);
+    if (!gpu_shm || (addr & 3) || addr < (u64)gpu_shm + VKB_DMA_OFF || addr >= (u64)gpu_shm + VKB_REQ_OFF) return (NTSTATUS)0xC000000D;
+    if (ms > 1000) ms = 1000;
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };
+    struct nthread *me = ntk_tls_me; int h = me && ntk_held;
+    if (h) ntk_baton_release(me);
+    syscall(SYS_futex, (u32 *)addr, FUTEX_WAIT, expect, &ts, NULL, 0);   /* not _PRIVATE: the waker is ntgpu */
+    if (h) ntk_baton_acquire(me);
+    return 0;
+}
 static NTSTATUS ntgpu_syscall(struct sc *c)
 {
     switch (c->a[0]) {
     case 0: return ntgpu_open((u64 *)c->a[1]);
     case 1: return ntgpu_call();
+    case 2: return ntgpu_wait((const u8 *)c->a[1]);
     }
     return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
 }
