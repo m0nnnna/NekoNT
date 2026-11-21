@@ -347,6 +347,21 @@ static void ut_poke(struct uthread *u)
 }
 /* a pending NtTerminateThread of this (non-main) thread: exit now (takes the baton for ut_exit) */
 static void ut_kill_check(struct uthread *u) { if (u->kill_req && !u->is_main) { if (!ntk_held) nt_baton_enter(); ut_exit(0xC000013A); } }
+/* NtTerminateProcess(NULL, status): RtlExitUserProcess calls it before LdrShutdownProcess so that DLL_PROCESS_DETACH runs with every other thread
+   gone (a DLL joining its workers there returns at once on Windows). Kill requests go to all other non-main uthreads (they die at their next
+   syscall, wait wake-up or preemption tick); then wait, baton dropped, up to 500 ms for them to exit. NT_EXITKEEP=1: old no-op. */
+static void ut_terminate_others(u32 status)
+{
+    if (getenv("NT_EXITKEEP")) return;
+    u32 me = ut_cur_tid(); int n = __atomic_load_n(&nuthreads, __ATOMIC_ACQUIRE), k = 0;
+    for (int i = 0; i < n; i++) { struct uthread *u = uthreads[i]; if (u->tid == me || u->is_main || u->exited) continue;
+        u->status = status; u->kill_req = 1; u->suspended = 0; ntk_kick((const void *)&u->kill_req); ut_poke(u); k++; }
+    if (!k) return;
+    i64 t0 = ntk_now100(), dl = t0 + 5000000, bo = 0; int left;
+    for (;;) { left = 0; for (int i = 0; i < n; i++) { struct uthread *u = uthreads[i]; if (u->tid != me && !u->is_main && !u->exited) left++; }
+        if (!left || ntk_now100() >= dl) break; ut_sleep_bo_nx(&bo, 1, dl, 2000); }
+    if (trace || getenv("NT_EXITTRACE")) fprintf(stderr, "[exit] NtTerminateProcess(NULL): killed %d threads, %d still alive after %.1f ms\n", k, left, (ntk_now100() - t0) / 1e4);
+}
 /* sleep while fw == seq, at most until the deadline */
 static void ut_fw_wait(struct uthread *u, int seq, int timed, i64 deadline, i64 *bo)
 {
