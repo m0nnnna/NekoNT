@@ -305,7 +305,8 @@ static int dma_connect(void)
     struct sockaddr_un a = { AF_UNIX }; int l = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "ntview-dmabuf-%d", (int)getppid());
     socklen_t al = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + l);
     int fd = -1;
-    for (int i = 0; i < (vtried ? 1 : 25); i++) {   /* the viewer starts lazily with the first frame: give it 250 ms the first time */
+    /* the viewer starts lazily with the first frame: give it 250 ms the first time; ntlayer spawns one only under NT_PRESENT (ntk.inc), so no wait headless */
+    for (int i = 0; i < (vtried || !getenv("NT_PRESENT") ? 1 : 25); i++) {
         fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
         if (fd >= 0 && !connect(fd, (struct sockaddr *)&a, al)) break;
         if (fd >= 0) close(fd);
