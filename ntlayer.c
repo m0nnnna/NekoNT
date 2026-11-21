@@ -1967,7 +1967,9 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
 static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si)
 {
     greg_t *r = uc->uc_mcontext.gregs; u64 rip = r[REG_RIP];
-    u64 off; const char *mn = mod_for(rip, &off); if (!strcmp(mn, "?")) return 0;
+    /* a rip in no known module is normally a host (ntlayer) fault, but 32-bit code is always guest: a call through a dead pointer
+       (Wow's exit-time VEH calls 0x8950fce4) or into manually mapped code faults there, and Windows dispatches that AV like any other */
+    u64 off; const char *mn = mod_for(rip, &off); if (!strcmp(mn, "?") && (r[REG_CSGSFS] & 0xffff) != 0x23) return 0;
     static u64 disp; if (!disp) disp = (u64)find_export(ntdll_img, "KiUserExceptionDispatcher"); if (!disp) return 0;
     u32 code = sig == SIGSEGV || sig == SIGBUS ? 0xC0000005 : sig == SIGFPE ? (si->si_code == FPE_INTDIV ? 0xC0000094 : 0xC000008E) : sig == SIGILL ? 0xC000001D : sig == SIGTRAP ? 0x80000003 : 0xC0000005;
     u64 fr = ((u64)r[REG_RSP] - 0x80 - 0x5c0) & ~0xfull; u8 *cx = (u8 *)fr, *er = cx + 0x4f0, *mf = cx + 0x590;
@@ -1982,7 +1984,7 @@ static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si)
     *(u64 *)(cx + 0xf8) = rip;
     if (uc->uc_mcontext.fpregs) for (int i = 0; i < 16; i++) memcpy(cx + 0x1a0 + i * 16, &uc->uc_mcontext.fpregs->_xmm[i], 16);
     *(u32 *)er = code; *(u64 *)(er + 0x10) = rip;
-    if (code == 0xC0000005) { *(u32 *)(er + 0x18) = 2; *(u64 *)(er + 0x20) = (r[REG_ERR] & 2) ? 1 : 0; *(u64 *)(er + 0x28) = (u64)si->si_addr; }
+    if (code == 0xC0000005) { *(u32 *)(er + 0x18) = 2; *(u64 *)(er + 0x20) = (r[REG_ERR] & 0x10) ? 8 : (r[REG_ERR] & 2) ? 1 : 0; *(u64 *)(er + 0x28) = (u64)si->si_addr; }
     if (code == 0x80000003) { *(u64 *)(er + 0x10) = rip - 1; *(u64 *)(cx + 0xf8) = rip - 1; }
     *(u64 *)mf = rip; *(u64 *)(mf + 8) = 0x33; *(u64 *)(mf + 0x10) = r[REG_EFL]; *(u64 *)(mf + 0x18) = r[REG_RSP]; *(u64 *)(mf + 0x20) = 0x2b;
     /* fault in 32-bit (WoW64) code: like KiDispatchException for a compat-mode trap frame, the CONTEXT carries SegCs=0x23
