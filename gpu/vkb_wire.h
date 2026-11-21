@@ -30,7 +30,9 @@ struct vkb_ctl { uint32_t magic, req_len, rep_len, pad; uint64_t heap_off, heap_
    DMAPRESENT: (u64 queue, u32 slot, image, hwnd, i32 x, y, u32 w, h, nwait, u64 waits[]) -> (u32 VkResult): queue the image's present (after
    the waits); ntgpu waits for its fence and passes it to the viewer. Per slot, in the CTL page at VKB_DMA_OFF + slot * VKB_DMA_STRIDE:
    u32 freemask (ntgpu sets bit k and FUTEX_WAKEs the word when image k is free again, i.e. the viewer released it; the guest clears the bit
-   on acquire and futex-waits through 0xFEE op 2 while it is 0) and u32 flags (VKB_DMAF_*, set by ntgpu). */
+   on acquire and futex-waits through 0xFEE op 2 while it is 0), u32 flags (VKB_DMAF_*, set by ntgpu), u32 retired (PRESENTs the compositor
+   has drawn or that were dropped, ntgpu FUTEX_WAKEs it) and u32 pace (NT_VKPACE, set by ntgpu: acquire waits while that many presents are
+   not retired yet; 0 = never, the latest-wins mailbox of Session 8m). */
 #define VKB_CMD_DMASC      0x7ffffff2u
 #define VKB_CMD_DMAPRESENT 0x7ffffff3u
 #define VKB_DMA_OFF        0x1000
@@ -39,7 +41,7 @@ struct vkb_ctl { uint32_t magic, req_len, rep_len, pad; uint64_t heap_off, heap_
 #define VKB_DMA_IMAGES     8
 #define VKB_DMAF_MIRROR    1u   /* no viewer shows the images (it went away, or the window is covered): mirror every present into GDI */
 /* ntgpu <-> viewer: SOCK_SEQPACKET on the abstract socket "\0ntview-dmabuf-<pid of the ntlayer that spawned both>"; slot = index | gen << 8 */
-enum { VKB_VM_ADD = 1, VKB_VM_DEL, VKB_VM_PRESENT, VKB_VM_RELEASE, VKB_VM_MODS, VKB_VM_FLAGS };
+enum { VKB_VM_ADD = 1, VKB_VM_DEL, VKB_VM_PRESENT, VKB_VM_RELEASE, VKB_VM_MODS, VKB_VM_FLAGS, VKB_VM_FRAME };
 struct vkb_vm_mod { uint32_t fourcc, pad; uint64_t mod; };
 struct vkb_vm_mods { uint32_t type, n; struct vkb_vm_mod m[]; };   /* viewer -> ntgpu on connect: what the compositor imports */
 struct vkb_vm_add { uint32_t type, slot, n, w, h, fourcc; uint64_t mod; uint32_t offset, stride; };   /* + n dmabuf fds (SCM_RIGHTS), one plane each */
@@ -47,6 +49,8 @@ struct vkb_vm_del { uint32_t type, slot; };
 struct vkb_vm_present { uint32_t type, slot, image, hwnd; int32_t x, y; uint32_t w, h; };   /* hwnd: root window; x, y, w, h: client area, screen */
 struct vkb_vm_release { uint32_t type, slot, image; };   /* viewer -> ntgpu: exactly one per PRESENT */
 struct vkb_vm_flags { uint32_t type, slot, flags; };     /* viewer -> ntgpu: VKB_DMAF_MIRROR while the window is covered */
+struct vkb_vm_frame { uint32_t type, slot, seq; };       /* viewer -> ntgpu: the first seq PRESENTs of the slot are retired (the frame callback of
+                                                            the commit after the seq-th one came, or they were not shown): pacing, NT_VKPACE */
 
 #ifndef VKB_LAYOUT_ONLY   /* ntlayer (gpu.inc) needs only the layout above */
 #include <string.h>

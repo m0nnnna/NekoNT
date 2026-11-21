@@ -1,7 +1,8 @@
 /* Synthetic heavy D3D9 scene (GPU bridge throughput): every frame clears and issues <draws> textured, alpha-blended quads from one vertex
    buffer, switching among 16 textures and two blend states per draw (under DXVK: a fresh descriptor set + push data per draw), then presents
    with D3DPRESENT_INTERVAL_IMMEDIATE. Runs <secs> seconds, prints frames/fps and checks the final frame's centre pixel through a readback.
-   usage: d3dheavy.exe [outfile [draws [secs [WxH]]]] (default C:\d3dheavy.txt 2000 10 1920x1080). Ours. */
+   usage: d3dheavy.exe [outfile [draws [secs [WxH [fill]]]]] (default C:\d3dheavy.txt 2000 10 1920x1080 0). fill: that many full-screen
+   alpha-blended quads first, a fill-rate (GPU time) load like a game's. Ours. */
 #define COBJMACROS
 #include <windows.h>
 #include <d3d9.h>
@@ -17,11 +18,12 @@ int main(void)
 {
     char *cl = GetCommandLineA(), a[MAX_PATH], rp[MAX_PATH] = "C:\\d3dheavy.txt";
     if (*cl == '"') { cl++; while (*cl && *cl != '"') cl++; if (*cl) cl++; } else while (*cl && *cl != ' ') cl++;
-    int draws = 2000, secs = 10, W = 1920, H = 1080;
+    int draws = 2000, secs = 10, W = 1920, H = 1080, fill = 0;
     if (arg(&cl, a, sizeof a)) lstrcpyA(rp, a);
     if (arg(&cl, a, sizeof a)) draws = atoi(a);
     if (arg(&cl, a, sizeof a)) secs = atoi(a);
     if (arg(&cl, a, sizeof a)) { W = atoi(a); char *x = a; while (*x && *x != 'x') x++; if (*x) H = atoi(x + 1); }
+    if (arg(&cl, a, sizeof a)) fill = atoi(a);
     outf = CreateFileA(rp, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     HMODULE h9 = LoadLibraryA("d3d9.dll"); pD3DC create = h9 ? (pD3DC)GetProcAddress(h9, "Direct3DCreate9") : NULL;
     if (!create) { P("SUMMARY FAIL no d3d9\n"); return 1; }
@@ -44,7 +46,7 @@ int main(void)
         }
     }
     /* one VB of <draws> quads (2 triangles each) on a grid; the last one covers the centre, opaque, texture 0 */
-    IDirect3DVertexBuffer9 *vb = NULL; UINT vbn = (UINT)draws * 6 * sizeof(struct vtx);
+    IDirect3DVertexBuffer9 *vb = NULL; UINT vbn = (UINT)(draws + 1) * 6 * sizeof(struct vtx);
     IDirect3DDevice9_CreateVertexBuffer(dev, vbn, D3DUSAGE_WRITEONLY, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1, D3DPOOL_MANAGED, &vb, NULL);
     struct vtx *v; IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&v, 0);
     int cols = 50;
@@ -55,6 +57,9 @@ int main(void)
                             { x1, y0, .5f, 1, 0xffffffff, 1, 0 }, { x1, y1, .5f, 1, 0xffffffff, 1, 1 }, { x0, y1, .5f, 1, 0xffffffff, 0, 1 } };
         CopyMemory(v + i * 6, q, sizeof q);
     }
+    { float x1 = (float)W, y1 = (float)H; struct vtx q[6] = { { 0, 0, .5f, 1, 0x10ffffff, 0, 0 }, { x1, 0, .5f, 1, 0x10ffffff, 1, 0 }, { 0, y1, .5f, 1, 0x10ffffff, 0, 1 },
+                            { x1, 0, .5f, 1, 0x10ffffff, 1, 0 }, { x1, y1, .5f, 1, 0x10ffffff, 1, 1 }, { 0, y1, .5f, 1, 0x10ffffff, 0, 1 } };
+      CopyMemory(v + draws * 6, q, sizeof q); }   /* the full-screen fill quad (alpha 1/16) */
     IDirect3DVertexBuffer9_Unlock(vb);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, FALSE); IDirect3DDevice9_SetRenderState(dev, D3DRS_LIGHTING, FALSE); IDirect3DDevice9_SetRenderState(dev, D3DRS_CULLMODE, D3DCULL_NONE);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA); IDirect3DDevice9_SetRenderState(dev, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
@@ -66,6 +71,9 @@ int main(void)
         while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m);
         IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 64), 1.0f, 0);
         IDirect3DDevice9_BeginScene(dev);
+        if (fill) { IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHABLENDENABLE, TRUE); IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2); }
+        for (int i = 0; i < fill; i++) { IDirect3DDevice9_SetTexture(dev, 0, (IDirect3DBaseTexture9 *)tex[(i + frames) & 15]); IDirect3DDevice9_DrawPrimitive(dev, D3DPT_TRIANGLELIST, draws * 6, 2); }
+        if (fill) IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
         for (int i = 0; i < draws; i++) {
             int last = i == draws - 1;
             IDirect3DDevice9_SetTexture(dev, 0, (IDirect3DBaseTexture9 *)tex[last ? 0 : (i * 7 + frames) & 15]);
@@ -85,7 +93,7 @@ int main(void)
         D3DLOCKED_RECT lr; if (SUCCEEDED(IDirect3DSurface9_LockRect(sys, &lr, NULL, D3DLOCK_READONLY))) { px = ((DWORD *)((BYTE *)lr.pBits + H / 2 * lr.Pitch))[W / 2] & 0xffffff; IDirect3DSurface9_UnlockRect(sys); }
     }
     int fps10 = el > 0 ? (int)(frames * 10 / el) : 0;
-    P("d3dheavy %dx%d draws/frame %d frames %d fps x10 %d present %08lx pixel %06lx\n", W, H, draws, frames, fps10, phr, px);
+    P("d3dheavy %dx%d draws/frame %d fill %d frames %d fps x10 %d present %08lx pixel %06lx\n", W, H, draws, fill, frames, fps10, phr, px);
     P("SUMMARY %s\n", SUCCEEDED(phr) && px == 0x00ff80 && frames > 0 ? "PASS" : "FAIL");
     return 0;
 }

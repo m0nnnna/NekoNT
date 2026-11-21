@@ -162,6 +162,10 @@ static VKAPI_ATTR void VKAPI_CALL hk_vkDestroyInstance(VkInstance i, const VkAll
 static const char *const dma_exts[] = { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
                                         VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME };
 #define NDMAX (sizeof dma_exts / sizeof *dma_exts)
+/* NT_VKPACE=n (Session 8n, default 2): the guest's acquire waits while n of its presents are not retired by the compositor yet (frame
+   callback of the commit that showed them, or dropped); 0 = never (Session 8m's latest-wins mailbox, which starves the compositor of GPU
+   time when the game saturates it). Like Mesa's Wayland WSI FIFO wait for the previous frame callback, but for every present mode. */
+static uint32_t dma_pace(void) { const char *e = getenv("NT_VKPACE"); return e && *e ? (uint32_t)atoi(e) : 2; }
 static int dma_off(void) { const char *e = getenv("NT_DMABUF"); return e && *e == '0'; }
 static VKAPI_ATTR VkResult VKAPI_CALL hk_vkCreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *pd)
 {
@@ -222,7 +226,7 @@ static VKAPI_ATTR void VKAPI_CALL hk_vkFreeMemory(VkDevice d, VkDeviceMemory mm,
    sets bit k and FUTEX_WAKEs the freemask (the guest's acquire waits on it through ntlayer, 0xFEE op 2). Without a viewer the waiter frees the
    image itself. The main thread stays the only user of the queues; the threads only wait on/reset fences and do socket I/O. */
 struct dslot {
-    int used; uint32_t gen, n, fourcc, conn, held, inflight; VkDevice d; uint64_t mod;
+    int used; uint32_t gen, n, fourcc, conn, held, inflight, vseq, drop; VkDevice d; uint64_t mod;   /* vseq + drop: retired presents (NT_VKPACE) */
     VkImage img[VKB_DMA_IMAGES]; VkDeviceMemory mem[VKB_DMA_IMAGES]; VkFence fence[VKB_DMA_IMAGES]; int fd[VKB_DMA_IMAGES];
 };
 static struct dslot dsl[VKB_DMA_MAX];
@@ -237,6 +241,12 @@ static void dma_free_img(uint32_t slot, uint32_t k)   /* under dmx */
     volatile uint32_t *fm = dma_word(slot, 0);
     __atomic_fetch_or(fm, 1u << k, __ATOMIC_SEQ_CST);
     syscall(SYS_futex, fm, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);   /* not _PRIVATE: the waiter is ntlayer, another process on the same memfd */
+}
+static void dma_retired(uint32_t slot, struct dslot *s)   /* under dmx */
+{
+    volatile uint32_t *rw = dma_word(slot, 2);
+    __atomic_store_n(rw, s->vseq + s->drop, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, rw, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
 }
 static void *dma_reader(void *arg)
 {
@@ -254,6 +264,10 @@ static void *dma_reader(void *arg)
             if (m.image < s->n && (s->held & (1u << m.image))) { s->held &= ~(1u << m.image); dma_free_img(sl, m.image); }
         } else if (s && t == VKB_VM_FLAGS && n >= (ssize_t)sizeof(struct vkb_vm_flags)) {
             struct vkb_vm_flags m; memcpy(&m, b, sizeof m); __atomic_store_n(dma_word(sl, 1), m.flags & VKB_DMAF_MIRROR, __ATOMIC_SEQ_CST);
+            if (m.flags & VKB_DMAF_MIRROR) dma_retired(sl, s);   /* the guest stops pacing on a hidden window: wake a waiting acquire */
+        } else if (s && t == VKB_VM_FRAME && n >= (ssize_t)sizeof(struct vkb_vm_frame)) {
+            struct vkb_vm_frame m; memcpy(&m, b, sizeof m);
+            if ((int32_t)(m.seq - s->vseq) > 0) { s->vseq = m.seq; dma_retired(sl, s); }
         }
         pthread_mutex_unlock(&dmx);
     }
@@ -263,7 +277,7 @@ static void *dma_reader(void *arg)
         vsock = -1;
         for (uint32_t i = 0; i < VKB_DMA_MAX; i++) if (dsl[i].used) {
             uint32_t sl = i | dsl[i].gen << 8;
-            __atomic_store_n(dma_word(sl, 1), VKB_DMAF_MIRROR, __ATOMIC_SEQ_CST);
+            __atomic_store_n(dma_word(sl, 1), VKB_DMAF_MIRROR, __ATOMIC_SEQ_CST); dma_retired(sl, &dsl[i]);
             for (uint32_t k = 0; k < dsl[i].n; k++) if (dsl[i].held & (1u << k)) dma_free_img(sl, k);
             dsl[i].held = 0;
         }
@@ -291,7 +305,7 @@ static void *dma_waiter(void *arg)
         if (r == VK_SUCCESS && vsock >= 0 && s->conn == vconn) {
             if (send(vsock, &j.m, sizeof j.m, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)sizeof j.m) { s->held |= 1u << j.image; sent = 1; }
         }
-        if (!sent) dma_free_img(j.slot, j.image);
+        if (!sent) { dma_free_img(j.slot, j.image); s->drop++; dma_retired(j.slot, s); }
         pthread_cond_broadcast(&dcv);
         pthread_mutex_unlock(&dmx);
     }
@@ -436,7 +450,8 @@ static void dma_create(R *r, W *w)
             if (vsock < 0 || sendmsg(vsock, &mh, MSG_NOSIGNAL) != (ssize_t)sizeof m) { res = VK_ERROR_INITIALIZATION_FAILED; why = "viewer send failed"; }
             else {
                 s->used = 1; s->conn = vconn;
-                __atomic_store_n(dma_word(si, 1), 0, __ATOMIC_SEQ_CST);
+                __atomic_store_n(dma_word(si, 1), 0, __ATOMIC_SEQ_CST); s->vseq = s->drop = 0;
+                __atomic_store_n(dma_word(si, 2), 0, __ATOMIC_SEQ_CST); __atomic_store_n(dma_word(si, 3), dma_pace(), __ATOMIC_SEQ_CST);
                 __atomic_store_n(dma_word(si, 0), (1u << n) - 1, __ATOMIC_SEQ_CST);
             }
             pthread_mutex_unlock(&dmx);
@@ -459,6 +474,7 @@ static void dma_destroy(uint32_t sl)
     if (vsock >= 0 && s->conn == vconn) { struct vkb_vm_del m = { VKB_VM_DEL, sl }; if (send(vsock, &m, sizeof m, MSG_NOSIGNAL) < 0) {} }
     s->used = 0; s->gen = (s->gen + 1) & 0xffffff; s->held = 0;
     __atomic_store_n(dma_word(sl, 0), 0, __ATOMIC_SEQ_CST); __atomic_store_n(dma_word(sl, 1), 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(dma_word(sl, 2), 0, __ATOMIC_SEQ_CST); __atomic_store_n(dma_word(sl, 3), 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&dmx);
     dma_release(s);   /* the compositor keeps its own references to buffers it still shows */
 }

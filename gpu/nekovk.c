@@ -488,7 +488,7 @@ struct wswap {
        and flags words in the shared memory (vkb_wire.h). The readback path above stays as the GDI mirror: every gdi_ms (win32k's copy of the
        window stays current for GDI readers and whatever the subsurface does not cover), every present while ntgpu sets VKB_DMAF_MIRROR (no
        viewer, window covered), and once gdi_ms after the last present (trail: the image last presented and not mirrored, -1: none) */
-    int dma, trail; uint32_t slot, gdi_ms, acq; volatile LONG *fm; ULONGLONG lastmir, lastpres; VkQueue pq; CRITICAL_SECTION pcs;
+    int dma, trail; uint32_t slot, gdi_ms, acq, npres; volatile LONG *fm; ULONGLONG lastmir, lastpres; VkQueue pq; CRITICAL_SECTION pcs;
 };
 static struct wswap *sclist; static CRITICAL_SECTION sccs;   /* live swapchains (for the wait-idle drains) */
 static void sc_drain(struct wswap *s) { for (uint32_t k = 0; k < s->nrb; k++) if (s->idle[k]) WaitForSingleObject(s->idle[k], INFINITE); }
@@ -678,6 +678,15 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkAcquireNextImageKHR(VkDevice d, VkSwapchainKH
     (void)d; struct wswap *s = (struct wswap *)sc;
     if (s->dma) {   /* any image ntgpu marked free (the viewer released it); none: futex-wait on the freemask in ntlayer (0xFEE op 2) */
         ULONGLONG t0 = GetTickCount64(), ms = timeout == UINT64_MAX ? ~0ull : timeout / 1000000; uint32_t i;
+        /* NT_VKPACE (Session 8n): wait until fewer than pace of our presents are still to be drawn by the compositor (the viewer's frame
+           callback retires them), so the app's next frame starts on the compositor's beat instead of racing it for the GPU. Not while
+           the subsurface is hidden (no callbacks come), and never longer than 50 ms. */
+        for (LONG pace = s->fm[3]; pace > 0 && timeout && !(s->fm[1] & VKB_DMAF_MIRROR); ) {
+            LONG rt = s->fm[2]; if ((LONG)(s->npres - (uint32_t)rt) < pace) break;
+            ULONGLONG el = GetTickCount64() - t0; if (el >= 50 || el >= ms) break;
+            struct { uint64_t addr; uint32_t expect, ms; } wa = { (uintptr_t)&s->fm[2], (uint32_t)rt, (uint32_t)(50 - el) };
+            nt_gpu(2, &wa);
+        }
         for (;;) {
             LONG v = *s->fm;
             if (v) { i = (uint32_t)__builtin_ctz((unsigned)v); if (InterlockedCompareExchange(s->fm, v & ~(LONG)(1u << i), v) == v) break; continue; }
@@ -761,7 +770,7 @@ static VkResult present_dma(VkQueue q, struct wswap *s, uint32_t i, const VkPres
         R *rr = vkb_call(w); r = rr->err ? VK_ERROR_DEVICE_LOST : (VkResult)r_u32(rr); vkb_end(rr);
     }
     EnterCriticalSection(&s->pcs);
-    if (r == VK_SUCCESS) { s->lastpres = GetTickCount64(); if (!mir) s->trail = (int)i; }
+    if (r == VK_SUCCESS) { s->lastpres = GetTickCount64(); if (!mir) s->trail = (int)i; s->npres++; }
     else InterlockedOr(s->fm, (LONG)(1u << i));   /* not queued: the image is free again */
     LeaveCriticalSection(&s->pcs);
     if (t0) stats_frame(t0, __rdtsc(), 0);

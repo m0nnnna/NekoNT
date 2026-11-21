@@ -513,7 +513,7 @@ struct dms {
     uint32_t busy; int pend, shown, haslp, flags; struct vkb_vm_present lp;   /* busy: attached, not yet released; pend: mailbox */
     struct wl_surface *s, *ps; struct wl_subsurface *ss; struct wp_viewport *vp;
     int px, py, vx, vy, vw, vh;                                               /* position in the parent; visible rect V (screen) */
-    struct wl_callback *fcb; double fcb_t;
+    struct wl_callback *fcb; double fcb_t; uint32_t nrecv, fseq;   /* PRESENTs received; nrecv at the last commit (FRAME on its callback) */
     struct wl_surface *cs; struct wl_subsurface *css; struct wp_viewport *cvp; struct wl_shm_pool *cpool; unsigned *cpx; int cpfd;
     struct wl_buffer *cb[DNCB]; int cbusy[DNCB], cbuf, cshown; unsigned cser; int cr[4], cpos[2];   /* cursor plane */
 };
@@ -524,6 +524,7 @@ static volatile unsigned *dcur;
 static void dsend(int c, const void *m, size_t n) { if (c >= 0 && c < DCONN && dconn[c] >= 0 && send(dconn[c], m, n, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {} }
 static void drel(int c, uint32_t slot, uint32_t k) { struct vkb_vm_release m = { VKB_VM_RELEASE, slot, k }; dsend(c, &m, sizeof m); }
 static void dflags(struct dms *d, int f) { if (d->flags == f) return; d->flags = f; struct vkb_vm_flags m = { VKB_VM_FLAGS, d->slot, (uint32_t)f }; dsend(d->conn, &m, sizeof m); }
+static void dframe(struct dms *d, uint32_t seq) { struct vkb_vm_frame m = { VKB_VM_FRAME, d->slot, seq }; dsend(d->conn, &m, sizeof m); }
 static struct dms *dfind(int c, uint32_t slot) { for (int i = 0; i < DSLOTS; i++) if (dsl_[i].used && dsl_[i].conn == c && dsl_[i].slot == slot) return &dsl_[i]; return NULL; }
 static void dbuf_rel(void *data, struct wl_buffer *b)
 {
@@ -544,14 +545,16 @@ static void dpar_failed(void *data, struct zwp_linux_buffer_params_v1 *p)
     d->failed = 1; dflags(d, VKB_DMAF_MIRROR);
 }
 static const struct zwp_linux_buffer_params_v1_listener dpl = { dpar_created, dpar_failed };
-static void dfcb_done(void *data, struct wl_callback *cb, uint32_t t) { struct dms *d = data; if (d->fcb == cb) d->fcb = NULL; wl_callback_destroy(cb); }
+static void dfcb_done(void *data, struct wl_callback *cb, uint32_t t) { struct dms *d = data; if (d->fcb == cb) { d->fcb = NULL; dframe(d, d->fseq); } wl_callback_destroy(cb); }
 static const struct wl_callback_listener dfcbl = { dfcb_done };
 /* NT_VIEWSTATS: wp_presentation feedback of the commits (presented count + interval between presented frames, discarded count) */
-static void pf_sync(void *d, struct wp_presentation_feedback *f, struct wl_output *o) {}
+static unsigned long ds_vb[4]; static uint32_t ds_ref, ds_flg; static struct wl_output *ds_out;
+static void pf_sync(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { ds_out = o; }
 static void pf_presented(void *d, struct wp_presentation_feedback *f, uint32_t hi, uint32_t lo, uint32_t ns, uint32_t refresh, uint32_t shi, uint32_t slo, uint32_t fl)
 {
-    double t = ((uint64_t)hi << 32 | lo) + ns * 1e-9; ds_fb++;
-    if (ds_pl) { double dt = (t - ds_pl) * 1000; ds_fbn++; ds_psum += dt; ds_psq += dt * dt; if (dt > ds_pmax) ds_pmax = dt; }
+    double t = ((uint64_t)hi << 32 | lo) + ns * 1e-9; ds_fb++; ds_ref = refresh; ds_flg = fl;
+    if (ds_pl) { double dt = (t - ds_pl) * 1000; ds_fbn++; ds_psum += dt; ds_psq += dt * dt; if (dt > ds_pmax) ds_pmax = dt;
+        if (refresh) { int v = (int)(dt * 1e6 / refresh + 0.5); ds_vb[v <= 1 ? 0 : v >= 4 ? 3 : v - 1]++; } }   /* interval in refresh periods: <=1, 2, 3, >=4 */
     ds_pl = t; wp_presentation_feedback_destroy(f);
 }
 static void pf_discarded(void *d, struct wp_presentation_feedback *f) { ds_fbd++; wp_presentation_feedback_destroy(f); }
@@ -565,9 +568,11 @@ static void dstats(int commit)
     if (t - ds_t0 >= 2 && (ds_pres || ds_com)) {
         double dt = t - ds_t0; unsigned long ni = ds_com > 1 ? ds_com - 1 : 0;
         fprintf(stderr, "[ntview-wl] dmabuf: %.1f presents/s, %.1f commits/s (interval mean %.2f ms sd %.2f max %.2f), %lu superseded, %lu not shown;"
-                " presented %.1f/s (interval mean %.2f ms sd %.2f max %.2f), %lu discarded\n",
+                " presented %.1f/s (interval mean %.2f ms sd %.2f max %.2f), %lu discarded; vblanks 1:%lu 2:%lu 3:%lu 4+:%lu refresh %.3f Hz output %p flags %#x\n",
                 ds_pres / dt, ds_com / dt, ni ? ds_sum / ni : 0, dsd(ds_sum, ds_sq, ni), ds_max, ds_sup, ds_hid,
-                ds_fb / dt, ds_fbn ? ds_psum / ds_fbn : 0, dsd(ds_psum, ds_psq, ds_fbn), ds_pmax, ds_fbd);
+                ds_fb / dt, ds_fbn ? ds_psum / ds_fbn : 0, dsd(ds_psum, ds_psq, ds_fbn), ds_pmax, ds_fbd,
+                ds_vb[0], ds_vb[1], ds_vb[2], ds_vb[3], ds_ref ? 1e9 / ds_ref : 0, (void *)ds_out, ds_flg);
+        memset(ds_vb, 0, sizeof ds_vb);
         ds_t0 = t; ds_pres = ds_com = ds_sup = ds_hid = ds_fb = ds_fbd = ds_fbn = 0; ds_sum = ds_sq = ds_max = ds_psum = ds_psq = ds_pmax = 0; ds_last = 0;
     }
 }
@@ -585,7 +590,7 @@ static int dcovered(unsigned hwnd, int x, int y, int w, int h)
 static void dcur_hide(struct dms *d) { if (d->cshown) { wl_surface_attach(d->cs, NULL, 0, 0); wl_surface_commit(d->cs); d->cshown = 0; d->cr[2] = 0; } }
 static void dhide(struct dms *d)
 {
-    if (d->pend >= 0) { drel(d->conn, d->slot, d->pend); d->pend = -1; ds_hid++; }
+    if (d->pend >= 0) { drel(d->conn, d->slot, d->pend); d->pend = -1; ds_hid++; dframe(d, d->nrecv); }
     if (d->shown) { dcur_hide(d); wl_surface_attach(d->s, NULL, 0, 0); wl_surface_commit(d->s); d->shown = 0; }   /* the compositor releases the buffer */
 }
 /* place the swapchain surface for its last PRESENT; 0 = not visible (hidden, guest mirrors) */
@@ -656,7 +661,7 @@ static void dcursor(struct dms *d, int commit_parent)
 static int dcommit(struct dms *d)
 {
     if (d->pend < 0 || (d->fcb && now_s() - d->fcb_t < 0.25)) return 0;   /* a surface that is not drawn may never get its callback */
-    int k = d->pend; d->pend = -1; d->busy |= 1u << k;
+    int k = d->pend; d->pend = -1; d->busy |= 1u << k; d->fseq = d->nrecv;
     wl_surface_attach(d->s, d->b[k], 0, 0); wl_surface_damage_buffer(d->s, 0, 0, INT32_MAX, INT32_MAX);
     if (d->fcb) wl_callback_destroy(d->fcb);
     d->fcb = wl_surface_frame(d->s); wl_callback_add_listener(d->fcb, &dfcbl, d); d->fcb_t = now_s();
@@ -668,9 +673,10 @@ static int dcommit(struct dms *d)
 static void dpresent(int c, const struct vkb_vm_present *m)
 {
     struct dms *d = dfind(c, m->slot); ds_pres++;
-    if (!d || d->failed || m->image >= d->n || d->nbuf < (int)d->n) { drel(c, m->slot, m->image); ds_hid++; return; }   /* unknown / not imported (yet) */
+    if (d) d->nrecv++;
+    if (!d || d->failed || m->image >= d->n || d->nbuf < (int)d->n) { drel(c, m->slot, m->image); ds_hid++; if (d) dframe(d, d->nrecv); return; }   /* unknown / not imported (yet) */
     d->lp = *m; d->haslp = 1;
-    if (!dshow(d)) { drel(c, m->slot, m->image); ds_hid++; return; }
+    if (!dshow(d)) { drel(c, m->slot, m->image); ds_hid++; dframe(d, d->nrecv); return; }
     if (d->pend >= 0) { drel(c, d->slot, d->pend); ds_sup++; }
     d->pend = (int)m->image; dcommit(d);
 }
@@ -771,7 +777,7 @@ static void dma_tick(struct wl_display *dp, volatile unsigned *cur)
     }
     for (int i = 0; i < DSLOTS; i++) if (dsl_[i].used) {
         struct dms *d = &dsl_[i];
-        if (d->failed && d->pend >= 0) { drel(d->conn, d->slot, d->pend); d->pend = -1; }
+        if (d->failed && d->pend >= 0) { drel(d->conn, d->slot, d->pend); d->pend = -1; dframe(d, d->nrecv); }
         dcommit(d);
         if (d->shown && d->pend < 0) dcursor(d, 1);
     }
