@@ -62,6 +62,7 @@ int main(void){
     uint32_t idx; CK(vkAcquireNextImageKHR(dev,swc,UINT64_MAX,acq,0,&idx));
     /* the last frame is green 0x20C040 (B8G8R8A8: r=0x20 g=0xC0 b=0x40), earlier ones step through red */
     VkClearColorValue col={{f==frames-1?0x20/255.f:(f+1)/(float)frames,f==frames-1?0xC0/255.f:0,f==frames-1?0x40/255.f:0,1}};
+    if(getenv("VKP_ALT")&&f<frames-1){ col.float32[0]=f&1?0:1; col.float32[2]=f&1?1:0; }   /* VKP_ALT=1: pure red / pure blue alternate (tearing test) */
     VkImageSubresourceRange rr={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
     CK(vkResetCommandBuffer(cb,0)); VkCommandBufferBeginInfo bi={VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,0,VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}; CK(vkBeginCommandBuffer(cb,&bi));
     VkImageMemoryBarrier b1={VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,0,0,VK_ACCESS_TRANSFER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,im[idx],rr};
@@ -74,6 +75,7 @@ int main(void){
     VkSubmitInfo si={VK_STRUCTURE_TYPE_SUBMIT_INFO,0,1,&acq,&ws,1,&cb,1,&done}; CK(vkQueueSubmit(q,1,&si,0));
     VkResult pres; VkPresentInfoKHR pi={VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,0,1,&done,1,&swc,&idx,&pres}; CK(vkQueuePresentKHR(q,&pi));
     CK(vkQueueWaitIdle(q));   /* the command buffer is reused next frame */
+    if(getenv("VKP_FPS")){ static DWORD t0; if(!t0) t0=GetTickCount(); DWORD due=t0+(DWORD)((f+1)*1000.0/atoi(getenv("VKP_FPS"))), nw=GetTickCount(); if((int)(due-nw)>0) Sleep(due-nw); }   /* VKP_FPS=N: frame-rate cap */
     if(f<8||f==frames-1) printf("frame %d image %u present %d\n",f,idx,pres);
   }
   HDC dcw=GetDC(hw); COLORREF px=GetPixel(dcw,caps.currentExtent.width/2,caps.currentExtent.height/2); ReleaseDC(hw,dcw);

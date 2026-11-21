@@ -13,7 +13,8 @@ static void ntk_screen_cfg(void)
 /* Publish generation (cursor block header word [7]): bumped after anything that may have written the scan-out (every win32k service return,
    SynchronizeDriver, every baton hand-over), so the viewer only diffs window rects when it changed. */
 static u32 *ntk_pubgen;
-#define NTK_PUB() do { if (ntk_pubgen) __atomic_add_fetch(ntk_pubgen, 1, __ATOMIC_RELEASE); } while (0)
+static void ntk_scanout_publish(void);   /* copies the framebuf shadow's dirty rect to scan-out under the fb seqlock (see ntk_shadow_hook) */
+#define NTK_PUB() do { if (ntk_pubgen) { ntk_scanout_publish(); __atomic_add_fetch(ntk_pubgen, 1, __ATOMIC_RELEASE); } } while (0)
 /* ---------------- NT kernel shim: hosts LiberNT's win32k.sys in-process ---------------- */
 typedef u64 MS (*kfn16_t)(u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64);
 struct kmod { char name[64]; u8 *base; struct pe pe; };
@@ -406,10 +407,11 @@ static void kp_free(void *p)
     *(void **)p = kp_freel[cls]; kp_freel[cls] = b;
 }
 K(ExAllocatePool)(u32 t, u64 sz) { return (u64)kp_alloc(sz ? sz : 1); }
-K(ExAllocatePoolWithTag)(u32 t, u64 sz, u32 tag) { return (u64)kp_alloc(sz ? sz : 1); }
+static void ntk_pdev_note(void *p, int add);
+K(ExAllocatePoolWithTag)(u32 t, u64 sz, u32 tag) { void *p = kp_alloc(sz ? sz : 1); if (tag == 0x46554246 && (u32)sz == 0x140) ntk_pdev_note(p, 1); return (u64)p; }   /* 'FUBF' PDEV */
 K(ExAllocatePoolWithQuotaTag)(u32 t, u64 sz, u32 tag) { return (u64)kp_alloc(sz ? sz : 1); }
-K(ExFreePool)(void *p) { kp_free(p); return 0; }
-K(ExFreePoolWithTag)(void *p, u32 tag) { kp_free(p); return 0; }
+K(ExFreePool)(void *p) { ntk_pdev_note(p, 0); kp_free(p); return 0; }
+K(ExFreePoolWithTag)(void *p, u32 tag) { ntk_pdev_note(p, 0); kp_free(p); return 0; }
 K(Nop)(void) { return 0; }
 K(One)(void) { return 1; }
 K(KeInitializeEvent)(u8 *ev, u32 type, u8 st) { memset(ev, 0, 24); ev[0] = type == 1 ? 1 : 0; *(u32 *)(ev + 4) = st ? 1 : 0; ev[2] = 6; return 0; }
@@ -620,6 +622,75 @@ static void ntk_fb_init(void)
     if (getenv("NT_FBINIT")) memset(ntk_fb, 0x90, (size_t)FB_W * FB_H * 4);
     ntk_pubgen = (u32 *)(ntk_fb + NTK_CUR_OFF) + 7;
 }
+/* Tear-free scan-out. framebuf draws into a shadow surface and, left alone, copies dirty rects under 1 MB to scan-out at once but publishes
+   bigger ones (a 1080p game frame is 8 MB) one 1 MB stripe per SynchronizeDriver timer tick, so the viewer's copy mixes stripes of several
+   frames and shows them on an irregular ~60 Hz beat. framebuf has a publish hook for exactly this (PDEV.ShadowPublish, used by the rpi5vc4 and
+   dxgkrnl ports): when set, every dirty rect goes to the hook and the driver's own queue/stripe/timer paths stand down. Our hook only unions the
+   rect; ntk_scanout_publish (every NTK_PUB: service return, SynchronizeDriver, baton hand-over) copies it shadow -> scan-out inside a seqlock,
+   cursor-block word [14]: odd while copying, even when done. The viewer copies only when [14] is even and unchanged across its copy, so it
+   always shows whole frames, at game rate. The PDEV is found through its 'FUBF' pool allocation (EngAllocMem(FL_ZERO_MEMORY, 0x140)) and
+   validated by ScreenPtr == our scan-out; offsets are LiberNT framebuf.h x64 (checked against framebuf.dll). */
+#define NTK_FB_SEQ 14
+enum { PD_W = 0x1c, PD_H = 0x20, PD_DELTA = 0x24, PD_BPP = 0x28, PD_SCREEN = 0x40, PD_SHADOWPTR = 0x58, PD_SHADOWON = 0x60, PD_PUBLISH = 0x68,
+       PD_FLUSHVALID = 0x90, PD_PENDVALID = 0x94, PD_FLUSHSTARTED = 0x98 };
+static u8 *ntk_pdevs[8], *ntk_spdev; static i32 ntk_dirty[4]; static int ntk_dirty_on, ntk_shadow_off = -1;
+static void ntk_pdev_note(void *p, int add)
+{
+    if (add) { for (int i = 0; i < 8; i++) if (!ntk_pdevs[i]) { ntk_pdevs[i] = p; return; } return; }
+    if (!p) return; for (int i = 0; i < 8; i++) if (ntk_pdevs[i] == p) { ntk_pdevs[i] = NULL; if (ntk_spdev == p) ntk_spdev = NULL; }
+}
+static void ntk_dirty_add(i32 l, i32 t, i32 r, i32 b)
+{
+    if (r < l) { i32 x = l; l = r; r = x; } if (b < t) { i32 x = t; t = b; b = x; }
+    if (l >= r || t >= b) return;
+    if (!ntk_dirty_on) { ntk_dirty[0] = l; ntk_dirty[1] = t; ntk_dirty[2] = r; ntk_dirty[3] = b; ntk_dirty_on = 1; return; }
+    if (l < ntk_dirty[0]) ntk_dirty[0] = l; if (t < ntk_dirty[1]) ntk_dirty[1] = t; if (r > ntk_dirty[2]) ntk_dirty[2] = r; if (b > ntk_dirty[3]) ntk_dirty[3] = b;
+}
+/* PFRAMEBUF_SHADOW_PUBLISH(SURFOBJ *pso, const RECTL *prcl, CLIPOBJ *pco, FRAMEBUF_SHADOW_OPERATION op); CLIPOBJ: rclBounds at +4, iDComplexity at +0x14 */
+static void MS ntk_shadow_hook(void *pso, const i32 *rc, const u8 *pco, u32 op)
+{
+    (void)pso; (void)op; if (!rc) return;
+    i32 l = rc[0], t = rc[1], r = rc[2], b = rc[3];
+    if (r < l) { i32 x = l; l = r; r = x; } if (b < t) { i32 x = t; t = b; b = x; }
+    if (pco && pco[0x14]) { const i32 *cb = (const i32 *)(pco + 4); if (cb[0] > l) l = cb[0]; if (cb[1] > t) t = cb[1]; if (cb[2] < r) r = cb[2]; if (cb[3] < b) b = cb[3]; }
+    ntk_dirty_add(l, t, r, b);
+}
+static u32 *ntk_fb_seq(void) { return ntk_fb ? (u32 *)(ntk_fb + NTK_CUR_OFF) + NTK_FB_SEQ : NULL; }
+static void ntk_fb_seq_begin(void) { u32 *q = ntk_fb_seq(); if (q) { __atomic_store_n(q, *q | 1u, __ATOMIC_RELAXED); __atomic_thread_fence(__ATOMIC_RELEASE); } }
+static void ntk_fb_seq_end(void) { u32 *q = ntk_fb_seq(); if (q) __atomic_store_n(q, (*q | 1u) + 1u, __ATOMIC_RELEASE); }
+static int ntk_pdev_ok(u8 *p)
+{
+    return p && *(u8 **)(p + PD_SCREEN) == ntk_fb && *(u32 *)(p + PD_SHADOWON) && *(u8 **)(p + PD_SHADOWPTR) && p[PD_BPP] == 32 &&
+           *(u32 *)(p + PD_W) && *(u32 *)(p + PD_W) <= (u32)FB_W && *(u32 *)(p + PD_H) && *(u32 *)(p + PD_H) <= (u32)FB_H &&
+           *(u32 *)(p + PD_DELTA) >= *(u32 *)(p + PD_W) * 4 && (u64)*(u32 *)(p + PD_DELTA) * *(u32 *)(p + PD_H) <= (u64)FB_W * FB_H * 4;
+}
+static void ntk_scanout_publish(void)
+{
+    if (ntk_shadow_off < 0) ntk_shadow_off = getenv("NT_SHADOW_STRIPES") != NULL;   /* A/B switch: framebuf's own striped publishing */
+    if (ntk_shadow_off || !ntk_fb) return;
+    u8 *p = ntk_spdev;
+    if (!p || !ntk_pdev_ok(p) || *(void **)(p + PD_PUBLISH) != (void *)ntk_shadow_hook) {
+        p = NULL; for (int i = 0; i < 8 && !p; i++) if (ntk_pdev_ok(ntk_pdevs[i])) p = ntk_pdevs[i];
+        if (!p) return;
+        void **hk = (void **)(p + PD_PUBLISH); if (*hk && *hk != (void *)ntk_shadow_hook) return;   /* someone else's hook: leave it */
+        *hk = (void *)ntk_shadow_hook; ntk_spdev = p;
+        /* the driver's own queue no longer drains once the hook is set: take it over by republishing the whole screen */
+        *(u32 *)(p + PD_FLUSHVALID) = 0; *(u32 *)(p + PD_PENDVALID) = 0; *(u32 *)(p + PD_FLUSHSTARTED) = 0;
+        ntk_dirty_add(0, 0, (i32)*(u32 *)(p + PD_W), (i32)*(u32 *)(p + PD_H));
+        if (getenv("NT_MODELOG")) fprintf(stderr, "[ntk] scan-out publish hook on PDEV %p (%ux%u delta %u)\n", p, *(u32 *)(p + PD_W), *(u32 *)(p + PD_H), *(u32 *)(p + PD_DELTA));
+    }
+    if (!ntk_dirty_on) return;
+    ntk_dirty_on = 0;
+    i32 W = (i32)*(u32 *)(p + PD_W), H = (i32)*(u32 *)(p + PD_H); u32 delta = *(u32 *)(p + PD_DELTA);
+    i32 l = ntk_dirty[0] < 0 ? 0 : ntk_dirty[0], t = ntk_dirty[1] < 0 ? 0 : ntk_dirty[1], r = ntk_dirty[2] > W ? W : ntk_dirty[2], b = ntk_dirty[3] > H ? H : ntk_dirty[3];
+    if (l >= r || t >= b) return;
+    u32 bl = ((u32)l * 4) & ~63u, br = ((u32)r * 4 + 63) & ~63u; if (br > delta) br = delta;
+    const u8 *src = *(u8 **)(p + PD_SHADOWPTR); u8 *dst = *(u8 **)(p + PD_SCREEN);
+    ntk_fb_seq_begin();
+    if (bl == 0 && br == delta) memcpy(dst + (size_t)t * delta, src + (size_t)t * delta, (size_t)(b - t) * delta);
+    else for (i32 y = t; y < b; y++) memcpy(dst + (size_t)y * delta + bl, src + (size_t)y * delta + bl, br - bl);
+    ntk_fb_seq_end();
+}
 /* Spawn the viewer lazily, once the driver has published something other than the initial fill (the Firefox launcher process never draws). */
 static int ntk_viewer_up;
 static void ntk_viewer_maybe(void)
@@ -679,7 +750,7 @@ static void ntk_set_mode(u32 i)
 {
     ntk_modes_init(); i &= 0x7fffffff; if (i >= (u32)ntk_nmodes) return;
     ntk_fb_init(); u32 *o = ntk_modes[ntk_mode_cur], *n = ntk_modes[i]; u32 *cb = (u32 *)(ntk_fb + NTK_CUR_OFF);
-    if ((o[0] != n[0] || o[1] != n[1]) && cb[11]) memset(ntk_fb, 0, (size_t)FB_W * FB_H * 4);
+    if ((o[0] != n[0] || o[1] != n[1]) && cb[11]) { ntk_fb_seq_begin(); memset(ntk_fb, 0, (size_t)FB_W * FB_H * 4); ntk_fb_seq_end(); }
     ntk_mode_cur = (int)i; idev_w = (int)n[0]; idev_h = (int)n[1]; cb[11] = n[0]; cb[12] = n[1]; cb[13] = n[2];
     if (getenv("NT_INPUTLOG") || getenv("NT_MODELOG")) fprintf(stderr, "[ntk] display mode %u: %ux%u %u Hz\n", i, n[0], n[1], n[2]);
 }
