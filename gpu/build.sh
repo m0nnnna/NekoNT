@@ -14,6 +14,7 @@ x86_64-w64-mingw32-gcc -O2 -Iout/inc -o ../tests/vkpresent.exe ../tests/vkpresen
 x86_64-w64-mingw32-gcc -O2 -o ../tests/wasapi.exe ../tests/wasapi.c -lole32   # WASAPI render test (not GPU; lives here for the shared 32-bit toolchain)
 x86_64-w64-mingw32-gcc -O2 -o ../tests/wsaev.exe ../tests/wsaev.c -lws2_32   # WSAEventSelect connect test (not GPU, same reason)
 x86_64-w64-mingw32-gcc -O1 -mwindows -o ../tests/mlook.exe ../tests/mlook.c -luser32 -lgdi32   # mouse-look test, run with NT_INJECT_SCRIPT=tests/mlook.scr (not GPU, same reason)
+x86_64-w64-mingw32-gcc -O2 -o ../tests/d3dheavy.exe ../tests/d3dheavy.c -luser32 -lgdi32   # synthetic heavy D3D9 scene (bridge throughput under DXVK)
 x86_64-w64-mingw32-gcc -O1 -mwindows -o ../tests/modes.exe ../tests/modes.c -luser32 -lgdi32 -ld3d9   # display modes: EnumDisplaySettings / D3D9 adapter modes / ChangeDisplaySettings round trip -> C:\modes.txt
 # 32-bit (WoW64) ICD + tests: same sources, LiberNT's i686 ReactOS SDK toolchain (rosbe clang, flags from LiberNT
 # submodules/reactos-sdk-flags.cmake, as payloads/mesa32/build-mesa.sh); no i686 mingw gcc on this host. Output out32/ -> SysWOW64.
@@ -33,8 +34,9 @@ if [ -x $CC32 ] && [ -d $LIB32 ]; then
   $CC32 $CF32 -Wl,-entry,mainCRTStartup $LF32 -o ../tests/vkfill32.exe ../tests/vkfill.c $LL32
   $CC32 $CF32 -Wl,-entry,mainCRTStartup $LF32 -o ../tests/vkpresent32.exe ../tests/vkpresent.c -luser32 -lgdi32 $LL32
   $CC32 $CF32 -Wno-unused -Wl,-entry,WinMainCRTStartup,--subsystem,windows $LF32 -o ../tests/d3d9_32.exe ../tests/w11/d3d9.c -luser32 -lgdi32 $LL32   # 32-bit build of the w11 d3d9 test
+  $CC32 $CF32 -Wl,-entry,mainCRTStartup $LF32 -o ../tests/d3dheavy32.exe ../tests/d3dheavy.c -luser32 -lgdi32 $LL32
   $CC32 $CF32 -Wl,-entry,mainCRTStartup $LF32 -o ../tests/wasapi32.exe ../tests/wasapi.c -lole32 $LL32
   $CC32 $CF32 -Wl,-entry,mainCRTStartup $LF32 -o ../tests/wsaev32.exe ../tests/wsaev.c -lws2_32 $LL32
-  echo "gpu: out32/nekovk.dll, out32/nekovk_icd.json, tests/vkfill32.exe, tests/vkpresent32.exe, tests/d3d9_32.exe, tests/wasapi32.exe, tests/wsaev32.exe"
+  echo "gpu: out32/nekovk.dll, out32/nekovk_icd.json, tests/vkfill32.exe, tests/vkpresent32.exe, tests/d3d9_32.exe, tests/d3dheavy32.exe, tests/wasapi32.exe, tests/wsaev32.exe"
 fi
-echo "gpu: ntgpu, out/nekovk.dll, out/nekovk_icd.json, tests/vkfill.exe, tests/vkpresent.exe, tests/wasapi.exe"
+echo "gpu: ntgpu, out/nekovk.dll, out/nekovk_icd.json, tests/vkfill.exe, tests/vkpresent.exe, tests/d3dheavy.exe, tests/wasapi.exe"

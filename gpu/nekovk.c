@@ -200,7 +200,9 @@ VKAPI_ATTR void VKAPI_CALL W_vkFreeCommandBuffers(VkDevice d, VkCommandPool p, u
    DXVK finds out a pool is full that way) is a synchronous call with the host's result. A queued allocation that still fails (out of
    host/device memory) is logged by ntgpu and its ids map to VK_NULL_HANDLE. Everything under cs (one order with the queue). ---- */
 #define DS_SCALE 4
+#define DS_PERSET 16   /* host pools hold at least maxSets x this many of each type the app lists (see W_vkCreateDescriptorPool) */
 #define DS_NT 11   /* VK_DESCRIPTOR_TYPE_SAMPLER .. VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT */
+static uint32_t ds_maxper[DS_NT];   /* largest per-set count of each type among the layouts created so far */
 struct dspool { struct dspool *next; uint64_t h; uint32_t max, used, freed, cap[DS_NT], use[DS_NT], nid, aid, *ids; };
 struct dslay { struct dslay *next; uint64_t h; int ok; uint32_t cnt[DS_NT]; };
 #define DS_NB 256
@@ -217,15 +219,19 @@ static void ds_putid(uint32_t id)
 static void ds_release(struct dspool *p) { for (uint32_t i = 0; i < p->nid; i++) ds_putid(p->ids[i]); p->nid = 0; p->used = 0; p->freed = 0; memset(p->use, 0, sizeof p->use); }
 VKAPI_ATTR VkResult VKAPI_CALL W_vkCreateDescriptorPool(VkDevice d, const VkDescriptorPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorPool *pp)
 {
-    /* the host pool gets DS_SCALE x the per-type counts: apps size pools by an expected type mix (DXVK d3d9: 512 sampled images for 1024
-       sets) and run over it; on a lenient driver that succeeds but leaves the pool outside the guarantee (synchronous from then on), with
-       the headroom the sets run out first. A pool holding more than asked is legal (any driver may) */
+    /* the host pool gets, per type the app lists, max(DS_SCALE x its count, maxSets x the largest per-set count of that type (at least
+       DS_PERSET)): apps size pools by an expected type mix (DXVK d3d9: 512 sampled images for 1024 sets, but 8 per set in its fixed-function
+       layout) and run over it; on a lenient driver that succeeds but leaves the pool outside the guarantee (synchronous from then on); with
+       the headroom maxSets runs out first. A pool holding more than asked is legal (any driver may) */
     VkDescriptorPoolSize *ps = ci->poolSizeCount ? malloc(ci->poolSizeCount * sizeof *ps) : NULL;
     if (ci->poolSizeCount && !ps) return VK_ERROR_OUT_OF_HOST_MEMORY;
     VkDescriptorPoolCreateInfo c2 = *ci; c2.pPoolSizes = ps;
     for (uint32_t i = 0; i < ci->poolSizeCount; i++) {
         ps[i] = ci->pPoolSizes[i];
-        if ((uint32_t)ps[i].type < DS_NT) ps[i].descriptorCount = ps[i].descriptorCount > UINT32_MAX / DS_SCALE ? UINT32_MAX : ps[i].descriptorCount * DS_SCALE;
+        if ((uint32_t)ps[i].type >= DS_NT || !ps[i].descriptorCount) continue;
+        uint64_t per = ds_maxper[ps[i].type] > DS_PERSET ? ds_maxper[ps[i].type] : DS_PERSET, a = (uint64_t)ps[i].descriptorCount * DS_SCALE, b = (uint64_t)ci->maxSets * per;
+        if (b > a) a = b;
+        ps[i].descriptorCount = a > 0x1000000 ? (ps[i].descriptorCount > 0x1000000 ? ps[i].descriptorCount : 0x1000000) : (uint32_t)a;   /* sanity cap 16M */
     }
     EnterCriticalSection(&cs);
     VkResult r = G_vkCreateDescriptorPool(d, &c2, a, pp);
@@ -269,6 +275,7 @@ VKAPI_ATTR VkResult VKAPI_CALL W_vkCreateDescriptorSetLayout(VkDevice d, const V
                 const VkDescriptorSetLayoutBindingFlagsCreateInfo *bf = (const void *)x;
                 for (uint32_t i = 0; i < bf->bindingCount; i++) if (bf->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) l->ok = 0;
             }
+        for (int t = 0; t < DS_NT; t++) if (l->cnt[t] > ds_maxper[t]) ds_maxper[t] = l->cnt[t];
         l->next = dsl[DS_B(l->h)]; dsl[DS_B(l->h)] = l;
     }
     LeaveCriticalSection(&cs); return r;
