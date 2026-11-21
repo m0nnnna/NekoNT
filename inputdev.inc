@@ -51,7 +51,7 @@ static void idev_push(int kind, const u8 *rec) { if (kind == IDEV_KBD) { memcpy(
    active, [10] relative mode, published for ntview-wl (it then locks the host pointer and sends type 4). While relative, an absolute host
    move (type 1: an unlocked viewer, ntview X11, NT_INJECT_*) is turned into the delta from the previous host position.
    NT_RELMOUSE=0 disables. */
-static u32 *idev_curblk(void);
+static u32 *idev_curblk(void); static void ntk_view_wake(void);
 static int idev_btns, idev_rel, idev_ax = -1, idev_ay;
 static u32 idev_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (u32)((u64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000); }
 static void idev_relmode_update(void)
@@ -62,7 +62,7 @@ static void idev_relmode_update(void)
     /* enter: hidden and just warped (or clipped); stay while a button is held (mouse-look holding still warps nothing) or warps go on */
     int rel = !c[2] && (c[9] || age < 250 || (idev_rel && (idev_btns || age < 2000)));
     if (rel != idev_rel && getenv("NT_INPUTLOG")) fprintf(stderr, "[idev] relative mode %s (hidden=%d warp_age=%u clip=%u btns=%#x)\n", rel ? "ON" : "off", !c[2], age, c[9], idev_btns);
-    idev_rel = rel; if (c[10] != (u32)rel) c[10] = rel;
+    idev_rel = rel; if (c[10] != (u32)rel) { c[10] = rel; ntk_view_wake(); }
 }
 /* translate one host event into class-driver records */
 static void idev_feed(struct ntin *e)

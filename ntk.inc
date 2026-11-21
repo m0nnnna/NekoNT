@@ -607,7 +607,10 @@ static u8 *ntk_fb; static int ntk_fb_fd = -1;
 struct ntk_wle { u32 hwnd; i32 x, y, w, h; u32 style, exstyle, owner, pad[4]; char title[128]; };
 #define NTK_FB_TOTAL (NTK_WL_OFF + 16 + NTK_WL_MAX * sizeof(struct ntk_wle))
 static u32 *idev_curblk(void) { return ntk_fb ? (u32 *)(ntk_fb + NTK_CUR_OFF) : NULL; }
-static void ntk_cur_bump(void) { u32 *h = (u32 *)(ntk_fb + NTK_CUR_OFF); h[0] = 0x5543544e; __atomic_add_fetch(&h[1], 1, __ATOMIC_RELEASE); }
+/* wakes the viewer's waiter thread, which FUTEX_WAITs on cursor-block word [14] (the fb seqlock) through its own mapping of the memfd:
+   shared, not _PRIVATE. Called after each published frame, cursor change and relative-mode change, so the viewer never polls for them. */
+static void ntk_view_wake(void) { if (ntk_fb) syscall(SYS_futex, (u32 *)(ntk_fb + NTK_CUR_OFF) + 14, FUTEX_WAKE, 0x7fffffff, NULL, NULL, 0); }
+static void ntk_cur_bump(void) { u32 *h = (u32 *)(ntk_fb + NTK_CUR_OFF); h[0] = 0x5543544e; __atomic_add_fetch(&h[1], 1, __ATOMIC_RELEASE); ntk_view_wake(); }
 static u8 ntk_video_dev[0x200], ntk_video_file[0x100];
 struct kirp { u32 magic; u32 ioctl; u8 *in; u32 inlen; u8 *out; u32 outlen; u64 *iosb; u8 *event; };
 static void ntk_spawn_viewer(void);
@@ -657,7 +660,7 @@ static void MS ntk_shadow_hook(void *pso, const i32 *rc, const u8 *pco, u32 op)
 }
 static u32 *ntk_fb_seq(void) { return ntk_fb ? (u32 *)(ntk_fb + NTK_CUR_OFF) + NTK_FB_SEQ : NULL; }
 static void ntk_fb_seq_begin(void) { u32 *q = ntk_fb_seq(); if (q) { __atomic_store_n(q, *q | 1u, __ATOMIC_RELAXED); __atomic_thread_fence(__ATOMIC_RELEASE); } }
-static void ntk_fb_seq_end(void) { u32 *q = ntk_fb_seq(); if (q) __atomic_store_n(q, (*q | 1u) + 1u, __ATOMIC_RELEASE); }
+static void ntk_fb_seq_end(void) { u32 *q = ntk_fb_seq(); if (q) { __atomic_store_n(q, (*q | 1u) + 1u, __ATOMIC_RELEASE); ntk_view_wake(); } }
 static int ntk_pdev_ok(u8 *p)
 {
     return p && *(u8 **)(p + PD_SCREEN) == ntk_fb && *(u32 *)(p + PD_SHADOWON) && *(u8 **)(p + PD_SHADOWPTR) && p[PD_BPP] == 32 &&
