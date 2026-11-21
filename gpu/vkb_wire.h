@@ -20,6 +20,9 @@ struct vkb_ctl { uint32_t magic, req_len, rep_len, pad; uint64_t heap_off, heap_
 
 /* bridge-private commands (ids above the generated range) */
 #define VKB_CMD_MAPINFO 0x7ffffff0u   /* (u64 memory) -> (u64 heap offset or ~0) */
+/* (u64 device, u32 queued, VkDescriptorSetAllocateInfo, u32 ids[descriptorSetCount]) -> (u32 VkResult). Descriptor sets are guest-assigned
+   ids (1, 2, ...) that the host maps to its sets on decode; the guest queues the call (queued = 1) when the pool provably has room */
+#define VKB_CMD_ALLOCDS 0x7ffffff1u
 
 #ifndef VKB_LAYOUT_ONLY   /* ntlayer (gpu.inc) needs only the layout above */
 #include <string.h>

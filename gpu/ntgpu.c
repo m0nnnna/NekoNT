@@ -50,8 +50,22 @@ PFN_vkVoidFunction vkb_hproc(const char *names)
     for (const char *n = names; *n; n += strlen(n) + 1) { PFN_vkVoidFunction f = vkGetInstanceProcAddr(g_inst, n); if (f) return f; }
     return NULL;
 }
+/* guest descriptor set id -> host set (VKB_CMD_ALLOCDS fills it; every decoded VkDescriptorSet goes through vkb_xds) */
+static VkDescriptorSet *dstab; static uint32_t dscap;
+static void vkb_xds(VkDescriptorSet *p, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t v = (uint64_t)(uintptr_t)p[i];
+        if (v && v < dscap) p[i] = dstab[v];
+        else { if (v) fprintf(stderr, "[ntgpu] unknown descriptor set id %llu\n", (unsigned long long)v); p[i] = VK_NULL_HANDLE; }
+    }
+}
+#define VKB_XDS(p, n) vkb_xds((VkDescriptorSet *)(p), (n))
+static void vkb_qres(uint32_t id, VkResult ret);   /* a QUEUED command failed: nobody waits for its result, so say so */
+#define VKB_QRES(id, ret) do { if ((ret) < 0) vkb_qres((id), (ret)); } while (0)
 #define VKB_HOST
 #include "vkb_gen.h"
+static void vkb_qres(uint32_t id, VkResult ret) { fprintf(stderr, "[ntgpu] queued %s failed: %d\n", vkb_cmdname[id], (int)ret); }
 
 /* ---- shared heap (first fit, coalescing free list of [off, off+size)) ---- */
 static uint8_t *shm; static struct vkb_ctl *ctl;
@@ -216,6 +230,18 @@ int main(int argc, char **argv)
                 uint64_t m = r_u64(&r), off = ~0ull;
                 for (struct mem *x = meml; x; x = x->next) if ((uint64_t)(uintptr_t)x->m == m) off = x->off;
                 w_u64(&w, off);
+            } else if (id == VKB_CMD_ALLOCDS) {
+                VkDevice d = (VkDevice)VKB_U2DH(r_u64(&r)); uint32_t queued = r_u32(&r);
+                VkDescriptorSetAllocateInfo ai; DF_VkDescriptorSetAllocateInfo(&r, &ai, 0);
+                uint32_t n = ai.descriptorSetCount, *ids = vkb_alloc((size_t)(n ? n : 1) * 4); r_get(&r, ids, (size_t)n * 4);
+                VkDescriptorSet *ds = vkb_alloc((size_t)(n ? n : 1) * sizeof *ds);
+                VkResult res = r.err ? VK_ERROR_INITIALIZATION_FAILED : P_vkAllocateDescriptorSets()(d, &ai, ds);
+                for (uint32_t i = 0; i < n && !r.err; i++) {
+                    if (ids[i] >= dscap) { uint32_t c = dscap ? dscap : 4096; while (c <= ids[i]) c *= 2; dstab = realloc(dstab, c * sizeof *dstab); memset(dstab + dscap, 0, (c - dscap) * sizeof *dstab); dscap = c; }
+                    dstab[ids[i]] = res == VK_SUCCESS ? ds[i] : VK_NULL_HANDLE;
+                }
+                if (res != VK_SUCCESS && queued) fprintf(stderr, "[ntgpu] queued vkAllocateDescriptorSets failed: %d\n", (int)res);
+                w_u32(&w, (uint32_t)res);
             } else if (id < VKB_NCMD && vkb_htab[id]) {
                 if (vkb_trace) fprintf(stderr, "[ntgpu] %s\n", vkb_cmdname[id]);
                 cur_cmd = id; vkb_htab[id](&r, &w); cur_cmd = ~0u;

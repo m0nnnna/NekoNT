@@ -86,18 +86,20 @@ static W *vkb_begin(uint32_t id)
 /* NEKOVK_STATS=1 (guest env; NTENV_NEKOVK_STATS=1 from the host): every ~2 s, OutputDebugString a line with presents/s, bridge
    round trips per frame and where the time goes (round trips, present GPU copy + fence wait, GDI blit). Timed with rdtsc. */
 static int st_on = -1; static uint64_t st_t0, st_q0, st_calls, st_call_tsc, st_frames, st_copy_tsc, st_blit_tsc;
+#define ST_NH 1024   /* round trips by the command that forced them (the last record; ST_NH-3: MAPINFO, ST_NH-2: ALLOCDS, ST_NH-1: a queue flush) */
+static uint32_t st_hist[ST_NH];
 static int stats_on(void)
 {
     if (st_on < 0) { char b[8]; st_on = GetEnvironmentVariableA("NEKOVK_STATS", b, sizeof b) > 0 && b[0] != '0'; }
     return st_on;
 }
-static long vkb_send(uint32_t len)
+static long vkb_send(uint32_t len, uint32_t id)
 {
     struct vkb_ctl *ctl = (struct vkb_ctl *)shm;
     ctl->req_len = len; ctl->rep_len = 0; qlen = 0;
     uint64_t t = st_on > 0 ? __rdtsc() : 0;
     long st = nt_gpu(1, NULL);
-    if (t) { st_calls++; st_call_tsc += __rdtsc() - t; }
+    if (t) { st_calls++; st_call_tsc += __rdtsc() - t; st_hist[id < ST_NH - 3 ? id : id == VKB_CMD_MAPINFO ? ST_NH - 3 : id == VKB_CMD_ALLOCDS ? ST_NH - 2 : ST_NH - 1]++; }
     return st;
 }
 static uint32_t vkb_seal(W *w)   /* close the record being written: its length in the slot before it; returns the record's size */
@@ -109,8 +111,9 @@ static R *vkb_call(W *w)
 {
     struct vkb_ctl *ctl = (struct vkb_ctl *)shm;
     tr.err = 1; tr.p = tr.end = shm + VKB_REP_OFF;
-    if (w->err) { if (qlen) vkb_send(qlen); return &tr; }   /* request did not fit (queued records still go) */
-    long st = vkb_send(qlen + vkb_seal(w));
+    uint32_t id; memcpy(&id, shm + VKB_REQ_OFF + qlen + 4, 4);
+    if (w->err) { if (qlen) vkb_send(qlen, ST_NH - 1); return &tr; }   /* request did not fit (queued records still go) */
+    long st = vkb_send(qlen + vkb_seal(w), id);
     if (st != 0 || !ctl->rep_len) return &tr;
     tr.err = 0; tr.end = shm + VKB_REP_OFF + ctl->rep_len;
     return &tr;
@@ -120,12 +123,13 @@ static R *vkb_post(W *w)
     tr.err = 0; tr.p = tr.end = shm + VKB_REP_OFF;   /* no outputs */
     if (w->err) return &tr;                          /* did not fit: dropped, as a failed void call was before */
     qlen += vkb_seal(w);
-    if (qlen >= VKB_QFLUSH) vkb_send(qlen);
+    if (qlen >= VKB_QFLUSH) vkb_send(qlen, ST_NH - 1);
     return &tr;
 }
 static void vkb_end(R *r) { (void)r; LeaveCriticalSection(&cs); }
 
 #include "vkb_gen.h"
+_Static_assert(VKB_NCMD < ST_NH - 3, "ST_NH");
 
 /* ---- guest-only commands ---- */
 static int gcmp(const void *k, const void *e) { return strcmp((const char *)k, ((const struct vkb_gent *)e)->name); }
@@ -186,6 +190,133 @@ VKAPI_ATTR void VKAPI_CALL W_vkFreeCommandBuffers(VkDevice d, VkCommandPool p, u
 {
     G_vkFreeCommandBuffers(d, p, n, cb);
     for (uint32_t i = 0; i < n; i++) dh_free(cb[i]);
+}
+
+/* ---- descriptor sets (ours): the guest assigns the handles (ids 1, 2, ...; the host maps them to its sets, ntgpu.c vkb_xds), so an
+   allocation needs no reply when it cannot fail. The spec guarantees that: an allocation within the pool's maxSets and per-type counts
+   does not fail with OUT_OF_POOL_MEMORY / FRAGMENTED_POOL if no set was freed from the pool since its creation or last reset. So the
+   guest mirrors each pool's usage (core descriptor types, per-type counts from each layout) and queues such allocations (VKB_CMD_ALLOCDS
+   with queued = 1); anything else (unknown pool/layout, a pNext, variable counts, non-core types, a freed-from pool, over the limits:
+   DXVK finds out a pool is full that way) is a synchronous call with the host's result. A queued allocation that still fails (out of
+   host/device memory) is logged by ntgpu and its ids map to VK_NULL_HANDLE. Everything under cs (one order with the queue). ---- */
+#define DS_SCALE 4
+#define DS_NT 11   /* VK_DESCRIPTOR_TYPE_SAMPLER .. VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT */
+struct dspool { struct dspool *next; uint64_t h; uint32_t max, used, freed, cap[DS_NT], use[DS_NT], nid, aid, *ids; };
+struct dslay { struct dslay *next; uint64_t h; int ok; uint32_t cnt[DS_NT]; };
+#define DS_NB 256
+static struct dspool *dsp[DS_NB]; static struct dslay *dsl[DS_NB];
+static uint32_t *ds_free, ds_nfree, ds_afree, ds_next = 1;   /* recycled ids; next fresh id */
+#define DS_B(h) ((uint32_t)(((uint64_t)(h) >> 4) ^ ((uint64_t)(h) >> 12)) % DS_NB)
+static struct dspool *ds_pool(uint64_t h) { struct dspool *p = dsp[DS_B(h)]; while (p && p->h != h) p = p->next; return p; }
+static struct dslay *ds_lay(uint64_t h) { struct dslay *l = dsl[DS_B(h)]; while (l && l->h != h) l = l->next; return l; }
+static void ds_putid(uint32_t id)
+{
+    if (ds_nfree == ds_afree) { uint32_t n = ds_afree ? ds_afree * 2 : 1024, *f = realloc(ds_free, n * sizeof *f); if (!f) return; ds_free = f; ds_afree = n; }
+    ds_free[ds_nfree++] = id;
+}
+static void ds_release(struct dspool *p) { for (uint32_t i = 0; i < p->nid; i++) ds_putid(p->ids[i]); p->nid = 0; p->used = 0; p->freed = 0; memset(p->use, 0, sizeof p->use); }
+VKAPI_ATTR VkResult VKAPI_CALL W_vkCreateDescriptorPool(VkDevice d, const VkDescriptorPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorPool *pp)
+{
+    /* the host pool gets DS_SCALE x the per-type counts: apps size pools by an expected type mix (DXVK d3d9: 512 sampled images for 1024
+       sets) and run over it; on a lenient driver that succeeds but leaves the pool outside the guarantee (synchronous from then on), with
+       the headroom the sets run out first. A pool holding more than asked is legal (any driver may) */
+    VkDescriptorPoolSize *ps = ci->poolSizeCount ? malloc(ci->poolSizeCount * sizeof *ps) : NULL;
+    if (ci->poolSizeCount && !ps) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkDescriptorPoolCreateInfo c2 = *ci; c2.pPoolSizes = ps;
+    for (uint32_t i = 0; i < ci->poolSizeCount; i++) {
+        ps[i] = ci->pPoolSizes[i];
+        if ((uint32_t)ps[i].type < DS_NT) ps[i].descriptorCount = ps[i].descriptorCount > UINT32_MAX / DS_SCALE ? UINT32_MAX : ps[i].descriptorCount * DS_SCALE;
+    }
+    EnterCriticalSection(&cs);
+    VkResult r = G_vkCreateDescriptorPool(d, &c2, a, pp);
+    struct dspool *p = r == VK_SUCCESS ? calloc(1, sizeof *p) : NULL;
+    if (p) {
+        p->h = (uint64_t)*pp; p->max = ci->maxSets;
+        for (uint32_t i = 0; i < ci->poolSizeCount; i++)   /* other types (inline uniform blocks, mutable, ...) only make allocations synchronous */
+            if ((uint32_t)ps[i].type < DS_NT) p->cap[ps[i].type] += ps[i].descriptorCount;
+        p->next = dsp[DS_B(p->h)]; dsp[DS_B(p->h)] = p;
+    }
+    LeaveCriticalSection(&cs); free(ps); return r;
+}
+VKAPI_ATTR void VKAPI_CALL W_vkDestroyDescriptorPool(VkDevice d, VkDescriptorPool h, const VkAllocationCallbacks *a)
+{
+    EnterCriticalSection(&cs);
+    G_vkDestroyDescriptorPool(d, h, a);
+    for (struct dspool **pp = &dsp[DS_B(h)]; h && *pp; pp = &(*pp)->next)
+        if ((*pp)->h == (uint64_t)h) { struct dspool *p = *pp; *pp = p->next; ds_release(p); free(p->ids); free(p); break; }
+    LeaveCriticalSection(&cs);
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_vkResetDescriptorPool(VkDevice d, VkDescriptorPool h, VkDescriptorPoolResetFlags f)
+{
+    EnterCriticalSection(&cs);
+    VkResult r = G_vkResetDescriptorPool(d, h, f);
+    struct dspool *p = ds_pool((uint64_t)h); if (p) ds_release(p);
+    LeaveCriticalSection(&cs); return r;
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_vkCreateDescriptorSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorSetLayout *pl)
+{
+    EnterCriticalSection(&cs);
+    VkResult r = G_vkCreateDescriptorSetLayout(d, ci, a, pl);
+    struct dslay *l = r == VK_SUCCESS ? calloc(1, sizeof *l) : NULL;
+    if (l) {
+        l->h = (uint64_t)*pl; l->ok = 1;
+        for (uint32_t i = 0; i < ci->bindingCount; i++) {
+            const VkDescriptorSetLayoutBinding *b = &ci->pBindings[i];
+            if ((uint32_t)b->descriptorType < DS_NT) l->cnt[b->descriptorType] += b->descriptorCount; else if (b->descriptorCount) l->ok = 0;
+        }
+        for (const VkBaseInStructure *x = ci->pNext; x; x = x->pNext)   /* variable-count bindings: sizes come with the allocation */
+            if (x->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO) {
+                const VkDescriptorSetLayoutBindingFlagsCreateInfo *bf = (const void *)x;
+                for (uint32_t i = 0; i < bf->bindingCount; i++) if (bf->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) l->ok = 0;
+            }
+        l->next = dsl[DS_B(l->h)]; dsl[DS_B(l->h)] = l;
+    }
+    LeaveCriticalSection(&cs); return r;
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_vkAllocateDescriptorSets(VkDevice d, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *out)
+{
+    uint32_t n = ai->descriptorSetCount, need[DS_NT] = { 0 }, *ids = n ? malloc(n * sizeof *ids) : NULL;
+    if (n && !ids) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    EnterCriticalSection(&cs);
+    struct dspool *p = ds_pool((uint64_t)ai->descriptorPool);
+    int fits = p && !p->freed && !ai->pNext && p->used + n <= p->max;
+    for (uint32_t i = 0; i < n && fits; i++) {
+        struct dslay *l = ds_lay((uint64_t)ai->pSetLayouts[i]);
+        if (!l || !l->ok) fits = 0; else for (int t = 0; t < DS_NT; t++) need[t] += l->cnt[t];
+    }
+    for (int t = 0; t < DS_NT && fits; t++) if (p->use[t] + need[t] > p->cap[t]) fits = 0;
+    for (uint32_t i = 0; i < n; i++) ids[i] = ds_nfree ? ds_free[--ds_nfree] : ds_next++;
+    W *w = vkb_begin(VKB_CMD_ALLOCDS);
+    w_u64(w, VKB_DH2U(d)); w_u32(w, (uint32_t)fits); EF_VkDescriptorSetAllocateInfo(w, ai, 0); w_put(w, ids, (size_t)n * 4);
+    VkResult ret = VK_SUCCESS; R *r;
+    if (fits) r = vkb_post(w);
+    else { r = vkb_call(w); ret = (VkResult)r_u32(r); }
+    if (r->err) ret = VK_ERROR_DEVICE_LOST;
+    vkb_end(r);
+    if (ret == VK_SUCCESS && p && n) {
+        uint32_t *x = p->nid + n > p->aid ? realloc(p->ids, (p->aid = (p->nid + n) * 2) * sizeof *x) : p->ids;
+        if (x) { p->ids = x; memcpy(p->ids + p->nid, ids, n * sizeof *ids); p->nid += n; }
+        p->used += n; for (int t = 0; t < DS_NT; t++) p->use[t] += need[t];
+        if (!fits) p->freed = 1;   /* usage no longer exact (unknown layouts or types): stay synchronous until a reset */
+    }
+    if (ret == VK_SUCCESS) for (uint32_t i = 0; i < n; i++) out[i] = (VkDescriptorSet)(uintptr_t)ids[i];
+    else { for (uint32_t i = 0; i < n; i++) { ds_putid(ids[i]); out[i] = VK_NULL_HANDLE; } }
+    LeaveCriticalSection(&cs); free(ids);
+    return ret;
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_vkFreeDescriptorSets(VkDevice d, VkDescriptorPool h, uint32_t n, const VkDescriptorSet *sets)
+{
+    EnterCriticalSection(&cs);
+    VkResult r = G_vkFreeDescriptorSets(d, h, n, sets);
+    struct dspool *p = ds_pool((uint64_t)h);
+    if (p) {
+        p->freed = 1;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t id = (uint32_t)(uintptr_t)sets[i]; if (!id) continue;
+            for (uint32_t k = 0; k < p->nid; k++) if (p->ids[k] == id) { p->ids[k] = p->ids[--p->nid]; ds_putid(id); break; }
+        }
+    }
+    LeaveCriticalSection(&cs); return r;
 }
 
 /* ---- descriptor update templates (ours). pData of a template update is laid out by the template's entries (offset, stride), which only the
@@ -439,15 +570,26 @@ static void stats_frame(uint64_t t0, uint64_t t1, uint64_t t2)
 {
     st_frames++; st_copy_tsc += t1 - t0; st_blit_tsc += t2 - t1;
     LARGE_INTEGER q, f; QueryPerformanceCounter(&q);
-    if (!st_q0) { st_q0 = q.QuadPart; st_t0 = t2; st_frames = st_calls = st_call_tsc = st_copy_tsc = st_blit_tsc = 0; return; }
+    if (!st_q0) { st_q0 = q.QuadPart; st_t0 = t2; st_frames = st_calls = st_call_tsc = st_copy_tsc = st_blit_tsc = 0; memset(st_hist, 0, sizeof st_hist); return; }
     QueryPerformanceFrequency(&f);
     double sec = (double)(q.QuadPart - st_q0) / (double)f.QuadPart; if (sec < 2.0) return;
     uint64_t tpus = (t2 - st_t0) / (uint64_t)(sec * 1e6) + 1, fr = st_frames;   /* tsc ticks per us */
-    char b[256];   /* wsprintfA (user32): no float formatting, so fps in tenths and times in us */
+    char b[1024];   /* wsprintfA (user32): no float formatting, so fps in tenths and times in us */
     wsprintfA(b, "[nekovk] fps x10 %u | per frame: %u round trips %u us, present copy+wait %u us, blit %u us, frame %u us\n",
               (unsigned)(fr * 10 / sec), (unsigned)(st_calls / fr), (unsigned)(st_call_tsc / tpus / fr), (unsigned)(st_copy_tsc / tpus / fr),
               (unsigned)(st_blit_tsc / tpus / fr), (unsigned)(sec * 1e6 / fr));
     OutputDebugStringA(b);
+    /* the top round-trip causes (per frame, x10) */
+    int n = wsprintfA(b, "[nekovk] round trips/frame x10:");
+    for (int k = 0; k < 8; k++) {
+        uint32_t best = 0; int bi = -1;
+        for (int i = 0; i < ST_NH; i++) if (st_hist[i] > best) { best = st_hist[i]; bi = i; }
+        if (bi < 0) break;
+        n += wsprintfA(b + n, " %s %u", bi == ST_NH - 1 ? "(flush)" : bi == ST_NH - 2 ? "ALLOCDS" : bi == ST_NH - 3 ? "MAPINFO" : bi < VKB_NCMD ? vkb_cmdname[bi] + 2 : "?",
+                       (unsigned)(best * 10 / fr));
+        st_hist[bi] = 0;
+    }
+    lstrcatA(b + n, "\n"); OutputDebugStringA(b); memset(st_hist, 0, sizeof st_hist);
     st_q0 = q.QuadPart; st_t0 = t2; st_frames = st_calls = st_call_tsc = st_copy_tsc = st_blit_tsc = 0;
 }
 static VkResult present1(VkQueue q, struct wswap *s, uint32_t i, const VkPresentInfoKHR *pi)
