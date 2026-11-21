@@ -21,6 +21,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <sys/eventfd.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 struct ev { unsigned type; int a, b, c; };
 static int ifd = -1, W, H, running = 1, configured;
 static unsigned *fb, *prev;
@@ -120,12 +125,64 @@ static void reg(void *d, struct wl_registry *r, uint32_t id, const char *i, uint
     else if (!strcmp(i, "wl_seat")) { seat = wl_registry_bind(r, id, &wl_seat_interface, 5); wl_seat_add_listener(seat, &sl, NULL); }
 }
 static const struct wl_registry_listener rl = { reg, p_noop };
+/* ---- frame pacing + tear-free copy (desktop mode) ----
+   ntlayer copies each finished frame to scan-out inside a seqlock (cursor-block word [14]: odd while it writes) and FUTEX_WAKEs that word
+   after every frame, cursor change and relative-mode change. A waiter thread sleeps on it and pokes an eventfd, so the main loop sleeps in
+   poll() on {wayland fd, eventfd} with no polling. Commits are paced by wl_surface_frame: one commit per compositor refresh, each one the
+   latest whole frame, copied straight from the memfd into a free wl_shm buffer (copy, then recheck [14]; retry if a write overlapped). */
+#define FB_SEQ 14
+static volatile unsigned *wcur; static int evfd = -1;
+static void *waiter(void *a)
+{
+    unsigned ls = ~0u, lc = ~0u, lr = ~0u;
+    for (;;) {
+        unsigned s = __atomic_load_n(&wcur[FB_SEQ], __ATOMIC_ACQUIRE), c = wcur[1], r = wcur[10];
+        if ((!(s & 1) && s != ls) || c != lc || r != lr) { if (!(s & 1)) ls = s; lc = c; lr = r; uint64_t one = 1; (void)!write(evfd, &one, 8); }
+        struct timespec to = { 0, 50000000 };   /* safety only: ntlayer wakes us */
+        syscall(SYS_futex, &wcur[FB_SEQ], FUTEX_WAIT, s, &to, NULL, 0);
+    }
+    return a;
+}
+static unsigned long st_retry, st_giveup;
+/* seqlock copy of n pixels; 1 = whole frame (seq *gen), 0 = writer kept overlapping (retry on the next wake) */
+static int fb_snap(unsigned *d, const unsigned *f, size_t n, volatile unsigned *cur, unsigned *gen)
+{
+    if (!cur) { memcpy(d, f, n * 4); *gen = 0; return 1; }
+    for (int k = 0; k < 16; k++) {
+        unsigned s1 = __atomic_load_n(&cur[FB_SEQ], __ATOMIC_ACQUIRE);
+        if (s1 & 1) { st_retry++; struct timespec ts = { 0, 100000 }; nanosleep(&ts, NULL); continue; }
+        memcpy(d, f, n * 4);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&cur[FB_SEQ], __ATOMIC_RELAXED) == s1) { *gen = s1; return 1; }
+        st_retry++;
+    }
+    st_giveup++; return 0;
+}
+static int fcb_pending; static double fcb_t;
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static void fcb_done(void *d, struct wl_callback *cb, uint32_t t) { wl_callback_destroy(cb); fcb_pending = 0; }
+static const struct wl_callback_listener fcbl = { fcb_done };
+/* NT_VIEWSTATS=1: every 2 s, commits/s, how many carried a new frame, commit interval mean/stddev/max, seqlock retries */
+static int vstats; static double st_t0, st_last, st_sum, st_sq, st_max; static unsigned long st_n, st_ni, st_new, st_skip;
+static void stats_commit(int newframe, unsigned gdelta)
+{
+    if (!vstats) return;
+    double t = now_s(); if (!st_t0) st_t0 = t;
+    if (st_last) { double dt = (t - st_last) * 1000; st_ni++; st_sum += dt; st_sq += dt * dt; if (dt > st_max) st_max = dt; }
+    st_last = t; st_n++; st_new += newframe; if (newframe && gdelta > 2) st_skip += gdelta / 2 - 1;
+    if (t - st_t0 >= 2) {
+        double m = st_ni ? st_sum / st_ni : 0, v = st_ni ? st_sq / st_ni - m * m : 0, sd = 0; if (v > 0) { sd = v; for (int i = 0; i < 30; i++) sd = 0.5 * (sd + v / sd); }
+        fprintf(stderr, "[ntview-wl] %.1f commits/s (%.1f new frames/s, %lu publishes skipped) interval mean %.2f ms sd %.2f max %.2f; seq retries %lu giveups %lu\n",
+                st_n / (t - st_t0), st_new / (t - st_t0), st_skip, m, sd, st_max, st_retry, st_giveup);
+        st_t0 = t; st_n = st_ni = st_new = st_skip = 0; st_sum = st_sq = st_max = 0; st_retry = st_giveup = 0; st_last = t;
+    }
+}
 static int desktop_main(int fd)
 {
     struct stat st; size_t fbsz = (size_t)W * H * 4, cursz = 64 + 64 * 64 * 4; int hascur = fstat(fd, &st) == 0 && (size_t)st.st_size >= fbsz + cursz;
     fb = mmap(NULL, fbsz + (hascur ? cursz : 0), PROT_READ, MAP_SHARED, fd, 0); if (fb == MAP_FAILED) { perror("ntview-wl mmap"); return 1; }
     volatile unsigned *cur = hascur ? (volatile unsigned *)((char *)fb + fbsz) : NULL;
-    prev = calloc((size_t)W * H, 4);
+    vstats = getenv("NT_VIEWSTATS") && *getenv("NT_VIEWSTATS") != '0';
     struct wl_display *dp = wl_display_connect(NULL); if (!dp) { fprintf(stderr, "ntview-wl: no wayland display\n"); return 1; }
     wl_registry_add_listener(wl_display_get_registry(dp), &rl, NULL); wl_display_roundtrip(dp);
     if (!comp || !shm || !wm) { fprintf(stderr, "ntview-wl: missing globals\n"); return 1; }
@@ -139,30 +196,40 @@ static int desktop_main(int fd)
     xdg_toplevel_set_title(tl, "LiberNT on Linux (ntlayer)"); xdg_toplevel_set_app_id(tl, "ntlayer");
     xdg_toplevel_set_min_size(tl, W, H); xdg_toplevel_set_max_size(tl, W, H);
     wl_surface_commit(surf);
-    int CW = W, CH = H; int first = 1; unsigned cser = 0; int ox = 0, oy = 0, ow = 0, oh = 0; /* last drawn cursor rect */
+    evfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (cur) { pthread_t th; wcur = cur; pthread_create(&th, NULL, waiter, NULL); }
+    int CW = W, CH = H; int first = 1; unsigned cser = 0, gen = 0; int ox = 0, oy = 0, ow = 0, oh = 0; /* last drawn cursor rect */
     while (running) {
         while (wl_display_prepare_read(dp) != 0) wl_display_dispatch_pending(dp);
         wl_display_flush(dp);
-        struct pollfd pfd = { wl_display_get_fd(dp), POLLIN, 0 };
-        if (poll(&pfd, 1, 8) > 0) wl_display_read_events(dp); else wl_display_cancel_read(dp);
-        wl_display_dispatch_pending(dp);
+        struct pollfd pfd[2] = { { wl_display_get_fd(dp), POLLIN, 0 }, { evfd, POLLIN, 0 } };
+        /* sleep until the compositor (input, frame callback, buffer release) or ntlayer (new frame, cursor) wakes us; 100 ms is a safety net
+           for getppid (no cursor block: old 8 ms poll, nothing would wake us) */
+        if (poll(pfd, 2, cur ? 100 : 8) > 0 && (pfd[0].revents & POLLIN)) wl_display_read_events(dp); else wl_display_cancel_read(dp);
+        if (pfd[1].revents & POLLIN) { uint64_t v; (void)!read(evfd, &v, 8); }
+        if (wl_display_dispatch_pending(dp) < 0) { fprintf(stderr, "ntview-wl: wayland connection error %d\n", wl_display_get_error(dp)); break; }
         if (getppid() != parent) break;
         relmode_tick(cur);
         if (!configured) continue;
         { unsigned mw = cur && cur[0] == 0x5543544e ? cur[11] : 0, mh = mw ? cur[12] : 0;
           if (mw >= 64 && mh >= 64 && mw <= (unsigned)W && mh <= (unsigned)H && ((int)mw != CW || (int)mh != CH)) {   /* display mode switch: window follows the mode */
-            CW = (int)mw; CH = (int)mh; sz = (size_t)CW * CH * 4; memset(prev, 0, (size_t)W * H * 4);
+            CW = (int)mw; CH = (int)mh; sz = (size_t)CW * CH * 4;
             for (int k = 0; k < 2; k++) { wl_buffer_destroy(bufs[k].b); bufs[k].busy = 0; bufs[k].px = pool_px + (size_t)k * W * H; bufs[k].b = wl_shm_pool_create_buffer(pool, (size_t)k * W * H * 4, CW, CH, CW * 4, WL_SHM_FORMAT_XRGB8888); wl_buffer_add_listener(bufs[k].b, &bl, &bufs[k].busy); }
             xdg_toplevel_set_min_size(tl, CW, CH); xdg_toplevel_set_max_size(tl, CW, CH); first = 1; cser = ~0u; ox = oy = ow = oh = 0; } }
-        const unsigned *f = fb; int y0 = CH, y1 = -1;
-        if (first) y0 = 0, y1 = CH - 1;
-        else for (int y = 0; y < CH; y++) if (memcmp(prev + (size_t)y * CW, f + (size_t)y * CW, (size_t)CW * 4)) { if (y0 == CH) y0 = y; y1 = y; }
+        /* one commit per refresh: wait for the last commit's frame callback (a hidden surface may never get one: give up after 250 ms) */
+        if (fcb_pending && now_s() - fcb_t < 0.25) continue;
+        unsigned sq = cur ? __atomic_load_n(&cur[FB_SEQ], __ATOMIC_ACQUIRE) : 0;
+        /* no seqlock word (old ntlayer, or NT_SHADOW_STRIPES): the publish generation [7] says "may have changed" */
+        unsigned g = sq ? sq : cur ? __atomic_load_n(&cur[7], __ATOMIC_ACQUIRE) : 1;
+        int newframe = first || !cur || (sq ? !(sq & 1) && sq != gen : g != gen);
         unsigned ns = cur && cur[0] == 0x5543544e ? __atomic_load_n(&cur[1], __ATOMIC_ACQUIRE) : 0;
         int cmoved = ns != cser;
-        if (y1 < 0 && !cmoved) continue;
-        int i = !bufs[0].busy ? 0 : !bufs[1].busy ? 1 : -1; if (i < 0) continue;
-        if (y1 >= 0) memcpy(prev + (size_t)y0 * CW, f + (size_t)y0 * CW, (size_t)(y1 - y0 + 1) * CW * 4);
-        unsigned *d = bufs[i].px; memcpy(d, prev, sz);
+        if (!newframe && !cmoved) continue;
+        int i = !bufs[0].busy ? 0 : !bufs[1].busy ? 1 : -1; if (i < 0) continue;   /* a release event wakes us */
+        unsigned *d = bufs[i].px, got;
+        /* the free buffer holds an older frame, so it is always refilled whole (one memcpy, no diff); damage stays coarse */
+        if (!fb_snap(d, fb, (size_t)CW * CH, sq ? cur : NULL, &got)) continue;   /* writer kept overlapping: its seq_end wakes us */
+        unsigned gdelta = sq ? got - gen : 0; if (sq) gen = got; else gen = g;
         int nx = 0, ny = 0, nw = 0, nh = 0;
         if (ns && cur[2]) {
             nx = (int)cur[3]; ny = (int)cur[4]; nw = cur[5] > 64 ? 64 : cur[5]; nh = cur[6] > 64 ? 64 : cur[6];
@@ -174,12 +241,12 @@ static int desktop_main(int fd)
         }
         cser = ns; bufs[i].busy = 1;
         wl_surface_attach(surf, bufs[i].b, 0, 0);
-        /* the other buffer may be a frame behind, but the copy above is complete; damage is relative to the last commit */
-        if (y1 >= 0) wl_surface_damage_buffer(surf, 0, y0, CW, y1 - y0 + 1);
-        if (ow) wl_surface_damage_buffer(surf, ox, oy, ow, oh);
-        if (nw) wl_surface_damage_buffer(surf, nx, ny, nw, nh);
+        if (newframe) wl_surface_damage_buffer(surf, 0, 0, CW, CH);
+        else { if (ow) wl_surface_damage_buffer(surf, ox, oy, ow, oh); if (nw) wl_surface_damage_buffer(surf, nx, ny, nw, nh); }
         ox = nx; oy = ny; ow = nw; oh = nh;
+        struct wl_callback *cb = wl_surface_frame(surf); wl_callback_add_listener(cb, &fcbl, NULL); fcb_pending = 1; fcb_t = now_s();
         wl_surface_commit(surf); first = 0;
+        stats_commit(newframe, gdelta);
     }
     kill(parent, SIGTERM);
     return 0;
@@ -194,9 +261,10 @@ struct win {
     struct wl_surface *s; struct xdg_surface *xs; struct xdg_toplevel *tl; struct xdg_popup *pp; struct zxdg_toplevel_decoration_v1 *dec;
     struct wl_shm_pool *pool; int pfd; unsigned *px; size_t psz; int bw, bh; struct { struct wl_buffer *b; int busy; } buf[2];
     int dirty, ocx, ocy, ocw, och, cur_drawn; int pend_w, pend_h; long last_req; int req_w, req_h, maxed, req_max, ntmax; char title[128]; struct win *parent;
+    struct wl_callback *fcb; double fcb_t;                             /* frame callback of the last commit (pacing) */
 };
 static struct win wins[WL_MAX]; static struct wle wl[WL_MAX]; static int nwl;
-static volatile unsigned *wlh; static const unsigned *fbp;
+static volatile unsigned *wlh; static const unsigned *fbp; static unsigned *snap;
 static struct win *win_by_surf(struct wl_surface *f) { for (int i = 0; i < WL_MAX; i++) if (wins[i].used && wins[i].s == f) return &wins[i]; return NULL; }
 static struct win *win_by_hwnd(unsigned h) { for (int i = 0; i < WL_MAX; i++) if (wins[i].used && wins[i].hwnd == h) return &wins[i]; return NULL; }
 static void sm_pointer_enter(struct wl_surface *f) { struct win *w = win_by_surf(f); if (w) { pofx = w->cx; pofy = w->cy; } }
@@ -233,6 +301,7 @@ static void win_destroy(struct win *w)
 {
     win_free_bufs(w);
     if (w->dec) zxdg_toplevel_decoration_v1_destroy(w->dec); if (w->pp) xdg_popup_destroy(w->pp); if (w->tl) xdg_toplevel_destroy(w->tl);
+    if (w->fcb) wl_callback_destroy(w->fcb);
     if (w->xs) xdg_surface_destroy(w->xs); if (w->s) wl_surface_destroy(w->s);
     if (psurf == w->s) psurf = NULL;
     memset(w, 0, sizeof *w); w->pfd = -1;
@@ -335,23 +404,34 @@ static void blend_cursor(unsigned *d, int bw, int bh, int ox, int oy, volatile u
             unsigned s = cp[cy * 64 + cx], a = s >> 24; if (!a) continue; unsigned *o = d + (size_t)yy * bw + xx;
             if (a == 255) *o = s; else { unsigned b = *o, r = (((s >> 16) & 255) * a + ((b >> 16) & 255) * (255 - a)) / 255, g = (((s >> 8) & 255) * a + ((b >> 8) & 255) * (255 - a)) / 255, bl2 = ((s & 255) * a + (b & 255) * (255 - a)) / 255; *o = r << 16 | g << 8 | bl2; } } }
 }
+static void sfcb_done(void *d, struct wl_callback *cb, uint32_t t) { struct win *w = d; wl_callback_destroy(cb); if (w->fcb == cb) w->fcb = NULL; }
+static const struct wl_callback_listener sfcbl = { sfcb_done };
+/* a window waiting for its last commit's frame callback is left alone (not scanned, not copied, not committed): the next pass after the
+   callback diffs against what it last showed, so it shows the latest frame once per refresh. Hidden surfaces may never get one: 250 ms. */
+static int win_waiting(struct win *w) { return w->fcb && now_s() - w->fcb_t < 0.25; }
 static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhdr, struct wl_display *dp)
 {
     wlh = wlhdr; seamless = 1; fbp = fb;
     for (int i = 0; i < WL_MAX; i++) wins[i].pfd = -1;
-    unsigned cser = 0, last_pg = 0; int lcx = 0, lcy = 0, lcw = 0, lch = 0, first = 1, ever = 0, quiet_ticks = 0; long idle_empty = 0;
+    unsigned cser = 0, last_pg = 0; int lcx = 0, lcy = 0, lcw = 0, lch = 0, first = 1, ever = 0, quiet_ticks = 0; double idle_t = 0;
+    vstats = getenv("NT_VIEWSTATS") && *getenv("NT_VIEWSTATS") != '0';
+    evfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (cur) { pthread_t th; wcur = cur; pthread_create(&th, NULL, waiter, NULL); }
     while (running) {
         while (wl_display_prepare_read(dp) != 0) wl_display_dispatch_pending(dp);
         wl_display_flush(dp);
-        struct pollfd pfd = { wl_display_get_fd(dp), POLLIN, 0 };
-        if (poll(&pfd, 1, 8) > 0) wl_display_read_events(dp); else wl_display_cancel_read(dp);
+        /* a new frame / cursor change (eventfd from the waiter) or a frame callback / input (wayland fd) wakes us at once; the 8 ms tick
+           stays for window-list changes and the resize debounce */
+        struct pollfd pfd[2] = { { wl_display_get_fd(dp), POLLIN, 0 }, { evfd, POLLIN, 0 } };
+        if (poll(pfd, 2, 8) > 0 && (pfd[0].revents & POLLIN)) wl_display_read_events(dp); else wl_display_cancel_read(dp);
+        if (pfd[1].revents & POLLIN) { uint64_t v; (void)!read(evfd, &v, 8); }
         if (wl_display_dispatch_pending(dp) < 0) { fprintf(stderr, "ntview-wl: wayland connection error %d\n", wl_display_get_error(dp)); break; }
         flush_resize();
         if (getppid() != parent) break;
         relmode_tick(cur);
         if (read_winlist()) sync_windows();
         int any = 0; for (int i = 0; i < WL_MAX; i++) if (wins[i].used) any = 1;
-        if (any) ever = 1, idle_empty = 0; else if (ever && ++idle_empty > 125 * 30) break;   /* all NT windows gone for 30 s */
+        if (any) ever = 1, idle_t = 0; else if (ever) { if (!idle_t) idle_t = now_s(); else if (now_s() - idle_t > 30) break; }   /* all NT windows gone for 30 s */
         /* changed rows inside each shown window's crop since the last pass. Only the window rects are compared/copied (the NT screen is
            large, e.g. 3840x2160, and mostly empty desktop): all bands are found first, then copied into prev, so overlapping windows all
            see a change. A window that is (re)configured, moved or resized (dirty) re-copies its whole rect, since prev is stale outside
@@ -360,13 +440,33 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
            nothing to diff (a full pass still runs every ~100 ms as a safety net). Read before scanning, so a write during the pass shows up
            as a new generation on the next tick. */
         unsigned pg = cur ? __atomic_load_n(&cur[7], __ATOMIC_ACQUIRE) : 0; int scan = first || !cur || pg != last_pg || ++quiet_ticks >= 12;
+        int wy0[WL_MAX], wy1[WL_MAX], held = 0, want[WL_MAX], nwant = 0;
+        /* seqlock (word [14], odd while ntlayer copies a frame to scan-out): the rects to diff are first snapshotted out of the memfd with
+           the same copy/recheck as desktop mode (a plain row copy is short enough to fit between two 175 Hz frame writes; the diff below is
+           not), then diffed and copied from the snapshot. A writer that keeps overlapping: show nothing now, its seq_end wakes us again. */
+        for (int i = 0; i < WL_MAX; i++) { struct win *w = &wins[i]; want[i] = w->used && w->configured && w->cw > 0 && w->ch > 0 && !win_waiting(w) && (first || w->dirty || scan); nwant += want[i]; }
+        const unsigned *src = fbp;
+        if (nwant && cur && __atomic_load_n(&cur[FB_SEQ], __ATOMIC_ACQUIRE)) {
+            if (!snap) snap = malloc((size_t)W * H * 4);
+            int ok = 0;
+            for (int k = 0; k < 16 && !ok; k++) {
+                unsigned s1 = __atomic_load_n(&cur[FB_SEQ], __ATOMIC_ACQUIRE);
+                if (s1 & 1) { st_retry++; struct timespec ts = { 0, 100000 }; nanosleep(&ts, NULL); continue; }
+                for (int i = 0; i < WL_MAX; i++) if (want[i]) { struct win *w = &wins[i];
+                    for (int y = w->cy; y < w->cy + w->ch; y++) memcpy(snap + (size_t)y * W + w->cx, fbp + (size_t)y * W + w->cx, (size_t)w->cw * 4); }
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&cur[FB_SEQ], __ATOMIC_RELAXED) == s1) ok = 1; else st_retry++;
+            }
+            if (!ok) { st_giveup++; continue; }   /* last_pg untouched: this generation is diffed on the next pass */
+            src = snap;
+        }
         if (scan) last_pg = pg, quiet_ticks = 0;
-        int wy0[WL_MAX], wy1[WL_MAX];
         for (int i = 0; i < WL_MAX; i++) {
             struct win *w = &wins[i]; wy0[i] = H; wy1[i] = -1; if (!w->used || !w->configured || w->cw <= 0 || w->ch <= 0) continue;
+            if (win_waiting(w)) { held = 1; continue; }
             if (first || w->dirty) { wy0[i] = w->cy; wy1[i] = w->cy + w->ch - 1; continue; }
             if (!scan) continue;
-            const unsigned *p = prev + (size_t)w->cy * W + w->cx, *f = fbp + (size_t)w->cy * W + w->cx; size_t n = (size_t)w->cw * 4;
+            const unsigned *p = prev + (size_t)w->cy * W + w->cx, *f = src + (size_t)w->cy * W + w->cx; size_t n = (size_t)w->cw * 4;
             int a = 0, b = w->ch - 1;
             while (a <= b && !memcmp(p + (size_t)a * W, f + (size_t)a * W, n)) a++;
             if (a > b) continue;
@@ -374,15 +474,17 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
             wy0[i] = w->cy + a; wy1[i] = w->cy + b;
         }
         for (int i = 0; i < WL_MAX; i++) if (wy1[i] >= 0) { struct win *w = &wins[i];
-            for (int y = wy0[i]; y <= wy1[i]; y++) memcpy(prev + (size_t)y * W + w->cx, fbp + (size_t)y * W + w->cx, (size_t)w->cw * 4); }
-        first = 0;
+            for (int y = wy0[i]; y <= wy1[i]; y++) memcpy(prev + (size_t)y * W + w->cx, src + (size_t)y * W + w->cx, (size_t)w->cw * 4); }
+        first = 0; if (held) last_pg = ~pg;   /* a window that sat this pass out still has to diff this generation once its callback lands */
         unsigned ns = cur && cur[0] == 0x5543544e ? __atomic_load_n(&cur[1], __ATOMIC_ACQUIRE) : 0;
         int ncx = 0, ncy = 0, ncw = 0, nch = 0; if (ns && cur[2]) { ncx = (int)cur[3]; ncy = (int)cur[4]; ncw = cur[5] > 64 ? 64 : cur[5]; nch = cur[6] > 64 ? 64 : cur[6]; }
         int cmoved = ns != cser || ncx != lcx || ncy != lcy;
+        int ncommit = 0, nnew = 0;
         for (int i = 0; i < WL_MAX; i++) {
             struct win *w = &wins[i]; if (!w->used || !w->configured) continue;
             int y0 = wy0[i], y1 = wy1[i], band = y1 >= 0;
             int cin = cmoved && ((lcw && lcx < w->cx + w->cw && lcx + lcw > w->cx && lcy < w->cy + w->ch && lcy + lch > w->cy) || (ncw && ncx < w->cx + w->cw && ncx + ncw > w->cx && ncy < w->cy + w->ch && ncy + nch > w->cy));
+            if (win_waiting(w)) { if (cin) w->dirty = 1; continue; }   /* cursor damage is tracked per pass: redraw that window whole later */
             if (!band && !cin && !w->dirty) continue;
             win_bufs(w);
             int b = !w->buf[0].busy ? 0 : !w->buf[1].busy ? 1 : -1; if (b < 0) continue;
@@ -396,8 +498,12 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
                 if (lcw) wl_surface_damage_buffer(w->s, lcx - w->cx, lcy - w->cy, lcw, lch);
                 if (ncw) wl_surface_damage_buffer(w->s, ncx - w->cx, ncy - w->cy, ncw, nch);
             }
+            if (w->fcb) wl_callback_destroy(w->fcb);
+            w->fcb = wl_surface_frame(w->s); wl_callback_add_listener(w->fcb, &sfcbl, w); w->fcb_t = now_s();
+            ncommit++; nnew += band || w->dirty;
             w->dirty = 0; wl_surface_commit(w->s);
         }
+        if (ncommit) stats_commit(nnew > 0, 0);
         cser = ns; lcx = ncx; lcy = ncy; lcw = ncw; lch = nch;
     }
     kill(parent, SIGTERM);

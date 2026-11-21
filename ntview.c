@@ -47,7 +47,7 @@ int main(int argc, char **argv)
     GC gc = XCreateGC(d, win, 0, NULL);
     char *buf = malloc((size_t)w * h * 4);
     XImage *img = XCreateImage(d, DefaultVisual(d, s), DefaultDepth(d, s), ZPixmap, 0, buf, w, h, 32, w * 4);
-    unsigned *prev = calloc((size_t)w * h, 4);
+    unsigned *prev = calloc((size_t)w * h, 4), lastseq = 0;
     /* Relative (captured) mouse for games: Right Ctrl toggles. The pointer is grabbed, hidden and re-centred after every motion event; the
        displacement goes to the guest as a type-4 event (the class driver's MOUSE_MOVE_RELATIVE record -> WM_INPUT lLastX/lLastY). */
     int cap = 0, cx = w / 2, cy = h / 2; Cursor blank; { char z[8] = {0}; Pixmap pm = XCreateBitmapFromData(d, win, z, 8, 8); XColor c = {0}; blank = XCreatePixmapCursor(d, pm, pm, &c, &c, 0, 0); }
@@ -63,13 +63,26 @@ int main(int argc, char **argv)
             else if (e.type == KeyPress || e.type == KeyRelease) { int ext, sc = key_scan(e.xkey.keycode, &ext), up = e.type == KeyRelease;
                 if (up && XPending(d)) { XEvent n; XPeekEvent(d, &n); if (n.type == KeyPress && n.xkey.time == e.xkey.time && n.xkey.keycode == e.xkey.keycode) continue; } /* autorepeat */
                 if (sc) send_ev(3, sc, (ext ? 1 : 0) | (up ? 2 : 0), 0); }
-            if (e.type == ClientMessage && (Atom)e.xclient.data.l[0] == del) { kill(parent, SIGTERM); return 0; } if (e.type == Expose) prev[0] = ~fb[0]; }
+            if (e.type == ClientMessage && (Atom)e.xclient.data.l[0] == del) { kill(parent, SIGTERM); return 0; } if (e.type == Expose) prev[0] = ~fb[0], lastseq = 0; }
         { unsigned mw = cur && cur[0] == 0x5543544e ? cur[11] : 0, mh = mw ? cur[12] : 0;   /* display mode switch: window follows the mode */
           if (mw >= 64 && mh >= 64 && (int)mw <= w0 && (int)mh <= h0 && ((int)mw != w || (int)mh != h)) {
             w = (int)mw; h = (int)mh; XSetWMNormalHints(d, win, &(XSizeHints){ .flags = PMinSize | PMaxSize, .min_width = w, .max_width = w, .min_height = h, .max_height = h });
             XResizeWindow(d, win, w, h); img->data = NULL; XFree(img); img = XCreateImage(d, DefaultVisual(d, s), DefaultDepth(d, s), ZPixmap, 0, buf, w, h, 32, w * 4);
-            memset(prev, 0, (size_t)w0 * h0 * 4); cx = w / 2; cy = h / 2; } }
+            memset(prev, 0, (size_t)w0 * h0 * 4); lastseq = 0; cx = w / 2; cy = h / 2; } }
         const unsigned *src = fb; int dirty = 0;
+        /* seqlock on cursor-block word [14] (ntlayer keeps it odd while it copies a frame to scan-out): a changed even value is a new whole
+           frame; copy it and keep it only if the value held across the copy. 0 = old ntlayer without it: diff against prev as before. */
+        unsigned s1 = cur && cur[0] == 0x5543544e ? __atomic_load_n(&cur[14], __ATOMIC_ACQUIRE) : 0;
+        if (s1) {
+            if (!(s1 & 1) && s1 != lastseq) {
+                for (size_t i = 0; i < (size_t)w * h; i++) ((unsigned *)buf)[i] = src[i] & 0xffffff;
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&cur[14], __ATOMIC_RELAXED) == s1) { lastseq = s1; XPutImage(d, win, gc, img, 0, 0, 0, 0, w, h); XFlush(d); }
+            }
+            usleep(s1 & 1 ? 1000 : 8000);
+            if (getppid() != parent) return 0;
+            continue;
+        }
         for (int y = 0; y < h && !dirty; y++) if (memcmp(prev + (size_t)y * w, src + (size_t)y * w, (size_t)w * 4)) dirty = 1;
         if (dirty) { for (size_t i = 0; i < (size_t)w * h; i++) ((unsigned *)buf)[i] = src[i] & 0xffffff; memcpy(prev, src, (size_t)w * h * 4); XPutImage(d, win, gc, img, 0, 0, 0, 0, w, h); XFlush(d); }
         usleep(16000);
