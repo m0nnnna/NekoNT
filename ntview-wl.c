@@ -322,6 +322,7 @@ struct win {
     struct wl_shm_pool *pool; int pfd; unsigned *px; size_t psz; int bw, bh; struct { struct wl_buffer *b; int busy; } buf[NBUF];
     int dirty, ocx, ocy, ocw, och, cur_drawn; int pend_w, pend_h; long last_req; int req_w, req_h, maxed, req_max, ntmax; char title[128]; struct win *parent;
     struct wl_callback *fcb; double fcb_t;                             /* frame callback of the last commit (pacing) */
+    int dmacov;                                                        /* client rect under a shown dmabuf swapchain: not diffed */
     int rdy, rfull, ry0, ry1, rc[4], kc[4];                            /* mailbox: ready buffer, its damage since the last commit (full or
                                                                           window rows ry0..ry1), its cursor rect, cursor rect last committed */
 };
@@ -746,6 +747,15 @@ static void dma_parent_gone(struct wl_surface *ps)
         if (!d->used || d->ps != ps) continue;
         dhide(d); wl_subsurface_destroy(d->ss); d->ss = NULL; d->ps = NULL; dflags(d, VKB_DMAF_MIRROR); }
 }
+/* is w's whole client rect under one of its shown swapchain subsurfaces? Then its shm picture is never seen: seamless_main skips the
+   snapshot/diff/fill of it (a 1920x1044 game window cost ~8 MB of memcmp+memcpy per wake, ~0.7 core, and the busy loop answered frame
+   callbacks late, so commits missed the latch and NT_VKPACE ran on every second vblank). */
+static int win_dmacovered(const struct win *w)
+{
+    for (int i = 0; i < DSLOTS; i++) { const struct dms *d = &dsl_[i];
+        if (d->used && d->shown && d->ps == w->s && d->vx <= w->cx && d->vy <= w->cy && d->vx + d->vw >= w->cx + w->cw && d->vy + d->vh >= w->cy + w->ch) return 1; }
+    return 0;
+}
 static void dma_tick(struct wl_display *dp, volatile unsigned *cur)
 {
     if (dlsn < 0) return;
@@ -820,7 +830,10 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
         /* seqlock (word [14], odd while ntlayer copies a frame to scan-out): the rects to diff are first snapshotted out of the memfd with
            the same copy/recheck as desktop mode (a plain row copy is short enough to fit between two 175 Hz frame writes; the diff below is
            not), then diffed and copied from the snapshot. A writer that keeps overlapping: show nothing now, its seq_end wakes us again. */
-        for (int i = 0; i < WL_MAX; i++) { struct win *w = &wins[i]; want[i] = w->used && w->configured && w->cw > 0 && w->ch > 0 && (first || w->dirty || scan); nwant += want[i]; }
+        /* a window covered by its swapchain is only copied when dirty (configure/resize) and redrawn whole once uncovered: prev is stale there */
+        for (int i = 0; i < WL_MAX; i++) { struct win *w = &wins[i]; if (!w->used) continue;
+            int c = w->configured && win_dmacovered(w); if (w->dmacov && !c) w->dirty = 1; w->dmacov = c; }
+        for (int i = 0; i < WL_MAX; i++) { struct win *w = &wins[i]; want[i] = w->used && w->configured && w->cw > 0 && w->ch > 0 && (first || w->dirty || (scan && !w->dmacov)); nwant += want[i]; }
         const unsigned *src = fbp;
         if (nwant && cur && __atomic_load_n(&cur[FB_SEQ], __ATOMIC_ACQUIRE)) {
             if (!snap) snap = malloc((size_t)W * H * 4);
@@ -840,7 +853,7 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
         for (int i = 0; i < WL_MAX; i++) {
             struct win *w = &wins[i]; wy0[i] = H; wy1[i] = -1; if (!w->used || !w->configured || w->cw <= 0 || w->ch <= 0) continue;
             if (first || w->dirty) { wy0[i] = w->cy; wy1[i] = w->cy + w->ch - 1; continue; }
-            if (!scan) continue;
+            if (!scan || w->dmacov) continue;
             const unsigned *p = prev + (size_t)w->cy * W + w->cx, *f = src + (size_t)w->cy * W + w->cx; size_t n = (size_t)w->cw * 4;
             int a = 0, b = w->ch - 1;
             while (a <= b && !memcmp(p + (size_t)a * W, f + (size_t)a * W, n)) a++;
@@ -859,7 +872,7 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
             struct win *w = &wins[i]; if (!w->used || !w->configured) continue;
             int y0 = wy0[i], y1 = wy1[i], band = y1 >= 0;
             int cin = cmoved && ((lcw && lcx < w->cx + w->cw && lcx + lcw > w->cx && lcy < w->cy + w->ch && lcy + lch > w->cy) || (ncw && ncx < w->cx + w->cw && ncx + ncw > w->cx && ncy < w->cy + w->ch && ncy + nch > w->cy));
-            if (!band && !cin && !w->dirty) continue;
+            if (!band && (!cin || (w->dmacov && vporter)) && !w->dirty) continue;   /* the cursor over a covered window is the swapchain's cursor plane */
             win_bufs(w);
             int b = -1; for (int k = 0; k < NBUF; k++) if (!w->buf[k].busy && k != w->rdy) { b = k; break; }
             if (b < 0) { w->dirty = 1; continue; }   /* rare (the compositor holds two): redraw it whole on a later pass */
