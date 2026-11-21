@@ -118,6 +118,12 @@ static int afd_setaf(struct handle *h, struct afds *s, int af)
     if (h->fd >= 0) close(h->fd); h->fd = nf; s->af = af; return 0;
 }
 
+/* A TCP connect to a host that never answers gives up after 21 s on Windows (2 SYN retransmissions, 3+6+12 s); Linux retries 6 times, 127 s.
+   Code that relies on that bound waits 6x longer here: LiberNT wininet (Wine 11.14 sync) connects in blocking mode, so its connect timeout
+   never applies, and Wow.exe's exit waited ~130 s for a failing HTTP request. TCP_USER_TIMEOUT caps the SYN phase to the Windows value and is
+   cleared once the connect is up, so it does not change data retransmission. NT_CONNTIMEOUT=<ms> overrides; 0 = the host's own timeout. */
+static int afd_conntmo(void) { static int t = -1; if (t < 0) { const char *e = getenv("NT_CONNTIMEOUT"); t = e ? atoi(e) : 21000; if (t < 0) t = 0; } return t; }
+static void afd_connbound(int fd, int on) { unsigned v = on ? (unsigned)afd_conntmo() : 0; if (afd_conntmo()) setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &v, sizeof v); }
 /* current level of the AFD_EVENT_* conditions; also settles a pending connect */
 static u32 afd_level(struct handle *h, struct afds *s)
 {
@@ -127,7 +133,7 @@ static u32 afd_level(struct handle *h, struct afds *s)
     if (s->state == AFDST_CONNECTING) {
         if (pf.revents & (POLLOUT | POLLERR | POLLHUP)) {
             int er = 0; socklen_t el = sizeof er; getsockopt(h->fd, SOL_SOCKET, SO_ERROR, &er, &el);
-            if (er) { s->connerr = afd_errst(er); s->state = AFDST_BOUND; } else { s->state = AFDST_CONNECTED; s->connerr = 0; }
+            if (er) { s->connerr = afd_errst(er); s->state = AFDST_BOUND; } else { s->state = AFDST_CONNECTED; s->connerr = 0; if (s->type == SOCK_STREAM) afd_connbound(h->fd, 0); }
         } else return 0;
     }
     /* Linux poll() reports POLLOUT|POLLHUP on a stream socket that was never connected (or whose connect failed); afd.sys has no event for it
@@ -381,11 +387,12 @@ static NTSTATUS afd_ioctl2(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb
         if (s->state == AFDST_CONNECTED) return 0xC000023B;
         if (s->state == AFDST_CONNECTING) return 0xC000023B;
         s->connerr = 0;
+        if (s->type == SOCK_STREAM) afd_connbound(fd, 1);
         int r = connect(fd, (struct sockaddr *)&ss, sl);
         if (afd_trace()) { char hs[64] = "?"; u16 port = ss.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&ss)->sin6_port : ((struct sockaddr_in *)&ss)->sin_port;
             inet_ntop(ss.ss_family, ss.ss_family == AF_INET6 ? (void *)&((struct sockaddr_in6 *)&ss)->sin6_addr : (void *)&((struct sockaddr_in *)&ss)->sin_addr, hs, sizeof hs);
             int ce = errno; fprintf(stderr, "[afd] connect fd=%d %s:%u -> %d errno %d\n", fd, hs, ntohs(port), r, r ? ce : 0); errno = ce; }
-        if (r == 0) { s->state = AFDST_CONNECTED; return afd_done(evt, iosb, 0, 0); }
+        if (r == 0) { s->state = AFDST_CONNECTED; if (s->type == SOCK_STREAM) afd_connbound(fd, 0); return afd_done(evt, iosb, 0, 0); }
         if (errno != EINPROGRESS) { s->connerr = afd_errst(errno); return afd_done(evt, iosb, s->connerr, 0); }
         s->state = AFDST_CONNECTING; p.op = 1; NTSTATUS qr = afd_queue(&p, iosb); if (qr == 0x103) s->connevt = evt; return qr; }
     case 2: {   /* START_LISTEN: { BOOLEAN UseSAN; ULONG Backlog; ... } */
