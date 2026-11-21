@@ -31,7 +31,9 @@ GUEST_WRAP = {'vkEnumerateInstanceExtensionProperties', 'vkEnumerateDeviceExtens
               'vkDestroyInstance', 'vkDestroyDevice', 'vkFreeCommandBuffers', 'vkCreateDescriptorUpdateTemplate', 'vkDestroyDescriptorUpdateTemplate',
               # descriptor sets get guest-assigned ids (nekovk.c: pool accounting; ntgpu.c: id -> host set table, VKB_XDS)
               'vkCreateDescriptorPool', 'vkDestroyDescriptorPool', 'vkResetDescriptorPool', 'vkCreateDescriptorSetLayout',
-              'vkAllocateDescriptorSets', 'vkFreeDescriptorSets'}
+              'vkAllocateDescriptorSets', 'vkFreeDescriptorSets',
+              # also wait for the pipelined presents (nekovk.c sc_thread)
+              'vkQueueWaitIdle', 'vkDeviceWaitIdle'}
 # besides void vkCmd*: void input-only commands the guest queues instead of a round trip each (see vkb_post in nekovk.c)
 DEFERRED = {'vkUpdateDescriptorSets'}
 # VkResult commands without outputs that practically only fail on out-of-memory or device loss: queued like DEFERRED, the guest returns
