@@ -148,6 +148,10 @@ int rk_init(const char *hivedir)
     if (RegCreateKeyW(NULL, L"Registry\\Machine\\SYSTEM\\ControlSet001", &cs) == ERROR_SUCCESS) RegCloseKey(cs);
     rk_link("\\Registry\\Machine\\SYSTEM\\CurrentControlSet", "\\Registry\\Machine\\SYSTEM\\ControlSet001");
     rk_wow64_links();
+    /* There is one user. The glue's TokenUser is S-1-5-32-544, so RtlOpenCurrentUser (advapi32, CEF) opens \Registry\User\<that SID> while
+       every other HKCU path lands in .Default. Battle.net wrote its CacheDatabase EncryptionKey through one and read it through the other
+       (failed_loading_encryption_key 1921). Make the SID key a link to .Default so both name one tree. */
+    rk_link("\\Registry\\User\\S-1-5-32-544", "\\Registry\\User\\.Default");
     return n;
 }
 

@@ -1,0 +1,78 @@
+#pragma once
+#include <QObject>
+#include <QVariantList>
+#include <QVariantMap>
+#include <QProcess>
+#include <QHash>
+#include <QSet>
+
+// Everything the QML UI needs: app library, launching, installing, diagnostics.
+class Backend : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QVariantList apps READ apps NOTIFY appsChanged)
+    Q_PROPERTY(QVariantList catalog READ catalog CONSTANT)
+    Q_PROPERTY(QVariantMap settings READ settings NOTIFY settingsChanged)
+    Q_PROPERTY(QString status READ status NOTIFY statusChanged)
+    Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(bool runtimeReady READ runtimeReady NOTIFY appsChanged)
+public:
+    explicit Backend(QObject *parent = nullptr);
+    QVariantList apps() const { return m_apps; }
+    QVariantList catalog() const { return m_catalog; }
+    QVariantMap settings() const { return m_settings; }
+    QString status() const { return m_status; }
+    bool busy() const { return m_busy; }
+    bool runtimeReady() const;
+
+    // library
+    Q_INVOKABLE void addPortable(const QString &exePath, const QString &name);   // run an .exe from a host folder (mapped as D:)
+    Q_INVOKABLE void installExe(const QString &setupPath);                        // run an installer into the prefix, then offer new .exe files
+    Q_INVOKABLE void addInstalled(const QString &ntPath, const QString &name);   // register an .exe already inside C:
+    Q_INVOKABLE QStringList newExecutables() const { return m_newExes; }
+    Q_INVOKABLE void removeApp(const QString &id);
+    Q_INVOKABLE void setAppOption(const QString &id, const QString &key, const QVariant &v);
+    Q_INVOKABLE void launch(const QString &id);
+    Q_INVOKABLE void stop(const QString &id);
+    Q_INVOKABLE bool isRunning(const QString &id) const { return m_procs.contains(id); }
+    Q_INVOKABLE QString logTail(const QString &id, int lines = 200) const;
+    Q_INVOKABLE void openLogs() const;
+    Q_INVOKABLE void openDrives() const;   // the prefix's dosdevices folder (drive letter symlinks)
+    // settings / diagnostics
+    Q_INVOKABLE void setSetting(const QString &key, const QVariant &v);
+    Q_INVOKABLE QVariantList runChecks() const;
+    Q_INVOKABLE void exportReport();
+    Q_INVOKABLE void resetPrefix();
+    Q_INVOKABLE QString localPath(const QString &fileUrl) const;
+
+signals:
+    void appsChanged();
+    void settingsChanged();
+    void statusChanged();
+    void busyChanged();
+    void installFinished(const QStringList &newExes);
+    void reportReady(const QString &path);
+    void appExited(const QString &id, int code);
+
+private:
+    QString binDir() const;       // ntlayer, ntview-wl, ntgpu
+    QString runtimeDir() const;   // pristine sysroot shipped with the release
+    QString prefixDir() const;    // per-user sysroot (C: lives in prefix/c)
+    QString logDir() const;
+    bool ensurePrefix();
+    void topUpPrefix();      // copy runtime/provisioned.txt files missing from an existing prefix
+    QProcessEnvironment buildEnv(const QVariantMap &app) const;
+    void runNt(const QString &id, const QString &ntExe, const QString &args, const QVariantMap &app, bool installer);
+    QSet<QString> scanExes() const;
+    int scanShortcuts();          // add apps for new Start Menu / Desktop shortcuts in the prefix; returns how many were added
+    void load(); void save();
+    void setStatus(const QString &s);
+    QVariantMap *find(const QString &id);
+
+    QVariantList m_apps, m_catalog;
+    QVariantMap m_settings;
+    QString m_status; bool m_busy = false;
+    QHash<QString, QProcess *> m_procs;
+    QSet<QString> m_before; QStringList m_newExes;
+    QStringList m_dismissed;      // lower-cased exe paths of auto-added apps the user removed (not re-added)
+    class QTimer *m_scanTimer = nullptr;
+};

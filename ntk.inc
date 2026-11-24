@@ -1,5 +1,7 @@
-/* NT virtual screen (win32k's primary surface, desktop and the memfd scan-out). Default 3840x2160 so host windows can be maximized / resized
-   to any monitor; NT_SCREEN=WxH overrides (e.g. NT_SCREEN=1024x768 for the old size). Fixed once read (first mode query / fb init). */
+/* NT virtual screen (win32k's primary surface, desktop and the memfd scan-out). Default = the largest connected host monitor's preferred
+   mode (first line of /sys/class/drm/card*-* /modes), so a game's "native" resolution is the monitor's and not more pixels than it can show
+   (a fixed 3840x2160 made WoW render 2.25x the pixels of a 2560x1440 monitor). Falls back to 3840x2160 when sysfs has nothing.
+   NT_SCREEN=WxH overrides (e.g. NT_SCREEN=1024x768 for the old size). Fixed once read (first mode query / fb init). */
 static int ntk_fb_w = 3840, ntk_fb_h = 2160;
 #define FB_W ntk_fb_w
 #define FB_H ntk_fb_h
@@ -8,6 +10,24 @@ static void ntk_screen_cfg(void)
     static int done; if (done) return; done = 1;
     const char *s = getenv("NT_SCREEN"); int w, h;
     if (s && sscanf(s, "%dx%d", &w, &h) == 2 && w >= 640 && h >= 480 && w <= 7680 && h <= 4320) { ntk_fb_w = w & ~7; ntk_fb_h = h; }
+    else {
+        DIR *d = opendir("/sys/class/drm"); struct dirent *de; long best = 0; int bw = 0, bh = 0;
+        while (d && (de = readdir(d))) {
+            if (strncmp(de->d_name, "card", 4) || !strchr(de->d_name, '-')) continue;
+            char p[300], buf[64]; int fd, n;
+            snprintf(p, sizeof p, "/sys/class/drm/%s/status", de->d_name);
+            if ((fd = open(p, O_RDONLY)) < 0) continue;
+            n = read(fd, buf, sizeof buf - 1); close(fd);
+            if (n <= 0 || strncmp(buf, "connected", 9)) continue;
+            snprintf(p, sizeof p, "/sys/class/drm/%s/modes", de->d_name);
+            if ((fd = open(p, O_RDONLY)) < 0) continue;
+            n = read(fd, buf, sizeof buf - 1); close(fd);
+            if (n <= 0) continue; buf[n] = 0;
+            if (sscanf(buf, "%dx%d", &w, &h) == 2 && w >= 640 && h >= 480 && w <= 7680 && h <= 4320 && (long)w * h > best) { best = (long)w * h; bw = w; bh = h; }
+        }
+        if (d) closedir(d);
+        if (best) { ntk_fb_w = bw & ~7; ntk_fb_h = bh; }
+    }
     idev_w = ntk_fb_w; idev_h = ntk_fb_h;
 }
 /* Publish generation (cursor block header word [7]): bumped after anything that may have written the scan-out (every win32k service return,
@@ -70,7 +90,7 @@ static void ntk_inject(struct ntin *e)
     { u64 r = ntk_call("NtUserSendInput", 3, 1, (u64)in, 40, 0, 0, 0); if (getenv("NT_INPUTLOG")) fprintf(stderr, "[ntk] input type=%u a=%d b=%d c=%d -> %lu\n", e->type, e->a, e->b, e->c, r); }
 }
     /* NT_INJECT_SCRIPT=<file>: internal injection only (never host input). Lines "<ms> <type> <a> <b> <c>" with ms after the first poll;
-       type 9 writes the framebuffer to <NT_FBDUMP>.<a>. */
+       type 9 writes the framebuffer to <NT_FBDUMP>.<a> (.<pid> appended with NT_FBDUMP_PID). */
 static void ntk_inject_script(void (*feed)(struct ntin *))
 {
     if (getenv("NT_INJECT_SCRIPT")) { static FILE *sf; static int sdone; static long nms, na, nb, nc; static int nty = -1; static i64 s0;
@@ -78,7 +98,7 @@ static void ntk_inject_script(void (*feed)(struct ntin *))
         while (!sdone) {
             if (nty < 0 && fscanf(sf, "%ld %d %ld %ld %ld", &nms, &nty, &na, &nb, &nc) != 5) { sdone = 1; break; }
             if ((n - s0) / 10000 < nms) break;
-            if (nty == 9) { const char *p = getenv("NT_FBDUMP"); if (p) { char fn[512]; snprintf(fn, sizeof fn, "%s.%ld", p, na); ntk_fb_dump_to(fn); } }
+            if (nty == 9) { const char *p = getenv("NT_FBDUMP"); if (p) { char fn[512]; if (getenv("NT_FBDUMP_PID")) snprintf(fn, sizeof fn, "%s.%ld.%d", p, na, (int)getpid()); else snprintf(fn, sizeof fn, "%s.%ld", p, na); ntk_fb_dump_to(fn); } }
             else { struct ntin e = { nty, (int)na, (int)nb, (int)nc }; feed(&e); }
             nty = -1; } }
 }
@@ -93,7 +113,8 @@ static void ntk_input_pump(void)
         while (test_stage < 6 && dt > at[test_stage]) ntk_inject(&seq[test_stage++]); }
     ntk_inject_script(ntk_inject);
     if (ntk_input_fd < 0) return;
-    struct ntin e; while (read(ntk_input_fd, &e, sizeof e) == sizeof e) ntk_inject(&e);
+    struct ntin e; ssize_t r; while ((r = read(ntk_input_fd, &e, sizeof e)) == sizeof e) ntk_inject(&e);
+    if (!r || (r < 0 && errno != EAGAIN && errno != EINTR)) ntk_input_lost();
 }
 /* win32k's MasterTimer (a KTIMER the raw input thread waits on) drives SetTimer/WM_TIMER, menu delays etc. The RIT is parked, so when the
    KeSetTimer shim has signalled it, run the RIT's handler (ProcessTimers under the USER lock) on the app thread. */
@@ -280,7 +301,7 @@ static void *ntk_thread_tramp(void *a)
 {
     struct nthread *me = a; ntk_tls_me = me; me->tid = (u32)syscall(SYS_gettid);
     size_t asz = 8 << 20; void *as = mmap(0, asz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    stack_t ss = { as, SS_AUTODISARM, asz }; sigaltstack(&ss, NULL); alt_lo = (unsigned long)as; alt_hi = alt_lo + asz;
+    stack_t ss = { as, SS_AUTODISARM, asz }; sigaltstack(&ss, NULL); alt_lo = (unsigned long)as; alt_hi = alt_lo + asz; nt_dtop = (alt_lo + 0x10000) & ~0xfull;
     me->teb = mmap(0, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     u8 *t = me->teb;
     pthread_attr_t at; void *sb = NULL; size_t ssz = 0; pthread_getattr_np(pthread_self(), &at); pthread_attr_getstack(&at, &sb, &ssz); pthread_attr_destroy(&at);
@@ -458,11 +479,16 @@ K(KeAddSystemServiceTable)(u64 *base, u32 *cnt, u32 limit, u8 *num, u32 idx) { n
 K(PsEstablishWin32Callouts)(void *c) { static u8 copy[0x100]; memcpy(copy, c, 0x88); ntk_callouts = copy; return 0; }
 K(MmPageEntireDriver)(u64 addr) { return (u64)w32k_img; }
 K(PsGetCurrentProcessId)(void) { return NTID(getpid()); }
-K(PsGetCurrentThreadId)(void) { return NTID(syscall(SYS_gettid)); }
+/* NT thread ids are the TEB ClientId (teb+0x48), not NTID(gettid): threads made by NtCreateThreadEx get ut_next_tid ids, which are what
+   GetCurrentThreadId returns. win32k's IntTID2PTI (SetWindowsHookEx, PostThreadMessage, AttachThreadInput) checks PsGetThreadId(Lookup(id)) == id,
+   so the lookup, the id and the Win32Thread all have to name the target thread (Qt: "failed to install GetMessage hook: 87" on worker threads). */
+static u64 ntk_cur_ntid(void) { u64 id = teb ? *(u64 *)(teb + 0x48) : 0; return id ? id : NTID(syscall(SYS_gettid)); }
+static struct nthread *ut_nth_by_ntid(u32 tid); static u32 ut_ntid_by_ethread(void *et, struct nthread **nth);   /* threads.inc */
+K(PsGetCurrentThreadId)(void) { return ntk_cur_ntid(); }
 K(PsGetCurrentProcessWin32Process)(void) { return ntk_w32_process; }
 K(PsGetCurrentThreadWin32Thread)(void) { return ntk_w32_thread; }
 K(PsGetProcessWin32Process)(void *p) { return ntk_w32_process; }
-K(PsGetThreadWin32Thread)(void *t) { return ntk_w32_thread; }
+K(PsGetThreadWin32Thread)(void *t) { struct nthread *n = NULL; if (t && t != ntk_ethread && ut_ntid_by_ethread(t, &n) && n) return n->w32thread; return ntk_w32_thread; }
 K(PsSetProcessWin32Process)(void *p, u64 w, u64 prev) { ntk_w32_process = w; return 0; }
 K(PsSetThreadWin32Thread)(void *t, u64 w, u64 prev) { ntk_w32_thread = w; if (t) *(u64 *)((u8 *)t + 0x1c8) = w; return 0; }
 K(IoGetCurrentProcess)(void) { return (u64)ntk_eprocess; }
@@ -474,7 +500,7 @@ K(PsGetProcessPeb32)(void *p) { return wow64 ? (u64)peb32 : 0; }
 static int ntk_wow_pfn_init;
 K(PsGetProcessWow64Process)(void *p) { return wow64 && !ntk_wow_pfn_init ? (u64)peb32 : 0; }
 K(PsGetProcessId)(void *p) { return NTID(getpid()); }
-K(PsGetThreadId)(void *t) { return NTID(syscall(SYS_gettid)); }
+K(PsGetThreadId)(void *t) { u32 id; if (t && t != ntk_ethread && (id = ut_ntid_by_ethread(t, NULL))) return id; return ntk_cur_ntid(); }
 K(PsGetThreadProcessId)(void *t) { return NTID(getpid()); }
 K(PsGetProcessSessionId)(void *p) { return 1; }
 K(PsGetCurrentProcessSessionId)(void) { return 1; }
@@ -595,7 +621,12 @@ K(ObFindHandleForObject)(void) { return ST_NOT_FOUND; }
 K(PsSetProcessWindowStation)(u8 *proc, u64 h) { if (trace) fprintf(stderr, "[ntk] PsSetProcessWindowStation(%p, %#lx) eproc=%p\n", proc, h, ntk_eprocess); *(u64 *)(proc + 0x2C8) = h; return 0; }     /* EPROCESS.Win32WindowStation (amd64 offset 0x2C8 found by scanning win32k.sys for IoGetCurrentProcess()->field loads; the 0x2B8 asserted in ndk/pstypes.h is the ARM64 layout) */
 K(PsGetProcessWin32WindowStation)(u8 *proc) { return *(u64 *)(proc + 0x2C8); }
 K(PsLookupProcessByProcessId)(u64 pid, u64 *proc) { *proc = (u64)ntk_eprocess; return 0; }
-K(PsLookupThreadByThreadId)(u64 tid, u64 *th) { *th = (u64)ntk_ethread; return 0; }
+K(PsLookupThreadByThreadId)(u64 tid, u64 *th)
+{
+    if ((u32)tid == (u32)ntk_cur_ntid()) { *th = (u64)ntk_ethread; return 0; }
+    struct nthread *n = ut_nth_by_ntid((u32)tid); if (n && n->ethread) { *th = (u64)n->ethread; return 0; }
+    *th = 0; return 0xC000000B;   /* STATUS_INVALID_CID */
+}
 static u8 ntk_token[0x400];
 K(PsReferencePrimaryToken)(void) { return (u64)ntk_token; }
 K(PsReferenceImpersonationToken)(void) { return 0; }
@@ -671,6 +702,16 @@ static void MS ntk_shadow_hook(void *pso, const i32 *rc, const u8 *pco, u32 op)
 static u32 *ntk_fb_seq(void) { return ntk_fb ? (u32 *)(ntk_fb + NTK_CUR_OFF) + NTK_FB_SEQ : NULL; }
 static void ntk_fb_seq_begin(void) { u32 *q = ntk_fb_seq(); if (q) { __atomic_store_n(q, *q | 1u, __ATOMIC_RELAXED); __atomic_thread_fence(__ATOMIC_RELEASE); } }
 static void ntk_fb_seq_end(void) { u32 *q = ntk_fb_seq(); if (q) { __atomic_store_n(q, (*q | 1u) + 1u, __ATOMIC_RELEASE); ntk_view_wake(); } }
+/* cursor-block word [15]: the union of scan-out rows written since the viewer last took it, t | b << 16 (b exclusive), 0 = none. Set inside
+   the seqlock (after seq_begin), so a viewer that takes it and then sees the sequence unchanged has a complete copy of those rows; ntview-wl
+   snapshots and diffs only these rows instead of every window's whole rect on every publish. */
+static void ntk_fb_rows(u32 t, u32 b)
+{
+    if (!ntk_fb || b <= t) return; if (b > 0xffff) b = 0xffff;
+    u32 *q = (u32 *)(ntk_fb + NTK_CUR_OFF) + 15, o = __atomic_load_n(q, __ATOMIC_RELAXED), n;
+    do { n = o ? ((o & 0xffff) < t ? (o & 0xffff) : t) | ((o >> 16) > b ? (o >> 16) : b) << 16 : t | b << 16; }
+    while (n != o && !__atomic_compare_exchange_n(q, &o, n, 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+}
 static int ntk_pdev_ok(u8 *p)
 {
     return p && *(u8 **)(p + PD_SCREEN) == ntk_fb && *(u32 *)(p + PD_SHADOWON) && *(u8 **)(p + PD_SHADOWPTR) && p[PD_BPP] == 32 &&
@@ -699,13 +740,24 @@ static void ntk_scanout_publish(void)
     if (l >= r || t >= b) return;
     u32 bl = ((u32)l * 4) & ~63u, br = ((u32)r * 4 + 63) & ~63u; if (br > delta) br = delta;
     const u8 *src = *(u8 **)(p + PD_SHADOWPTR); u8 *dst = *(u8 **)(p + PD_SCREEN);
-    ntk_fb_seq_begin();
+    ntk_fb_seq_begin(); ntk_fb_rows((u32)((u64)t * delta / ((u64)FB_W * 4)), (u32)(((u64)b * delta + FB_W * 4 - 1) / ((u64)FB_W * 4)));   /* in full-stride rows */
     if (bl == 0 && br == delta) memcpy(dst + (size_t)t * delta, src + (size_t)t * delta, (size_t)(b - t) * delta);
     else for (i32 y = t; y < b; y++) memcpy(dst + (size_t)y * delta + bl, src + (size_t)y * delta + bl, br - bl);
     ntk_fb_seq_end();
 }
 /* Spawn the viewer lazily, once the driver has published something other than the initial fill (the Firefox launcher process never draws). */
-static int ntk_viewer_up;
+static int ntk_viewer_up; static pid_t ntk_viewer_pid;
+/* The viewer's end of the input socket closed: it died (it SIGTERMs us when the user closes it). An EOF socket stays readable, so leaving
+   it in the poller's set spins every sleeping thread through ppoll; drop it, reap the viewer, and let ntk_viewer_maybe start a new one. */
+static volatile int nt_term_req;   /* set while a SIGTERM shutdown is under way: the viewer going away then is part of it, not a crash */
+static void ntk_input_lost(void)
+{
+    static int respawns; if (ntk_input_fd < 0) return;
+    close(ntk_input_fd); ntk_input_fd = -1;
+    if (ntk_viewer_pid > 0) { waitpid(ntk_viewer_pid, NULL, WNOHANG); ntk_viewer_pid = 0; }
+    int again = !nt_term_req && respawns < 3; fprintf(stderr, "[ntk] viewer gone%s\n", again ? ", restarting it" : "");
+    if (again) { respawns++; ntk_viewer_up = 0; }
+}
 static void ntk_viewer_maybe(void)
 {
     if (ntk_viewer_up || !ntk_fb || !getenv("NT_PRESENT")) return;
@@ -725,6 +777,7 @@ static void ntk_spawn_viewer(void)
     int sp[2]; char a4[16] = "-1"; if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0) { snprintf(a4, sizeof a4, "%d", sp[1]); fcntl(sp[0], F_SETFD, FD_CLOEXEC); fcntl(sp[0], F_SETFL, O_NONBLOCK); ntk_input_fd = sp[0]; }
     pid_t p = fork();
     if (p == 0) { for (int s = 1; s < 32; s++) signal(s, SIG_DFL); execl(path, "ntview", a1, a2, a3, a4, (char *)NULL); _exit(127); }
+    if (p > 0) ntk_viewer_pid = p;
     if (ntk_input_fd >= 0) close(sp[1]);
 }
 /* Display modes (ours; the VIDEO_MODE_INFORMATION list a miniport returns, as LiberNT's framebuf DrvGetModes consumes it). Every standard
@@ -763,7 +816,7 @@ static void ntk_set_mode(u32 i)
 {
     ntk_modes_init(); i &= 0x7fffffff; if (i >= (u32)ntk_nmodes) return;
     ntk_fb_init(); u32 *o = ntk_modes[ntk_mode_cur], *n = ntk_modes[i]; u32 *cb = (u32 *)(ntk_fb + NTK_CUR_OFF);
-    if ((o[0] != n[0] || o[1] != n[1]) && cb[11]) { ntk_fb_seq_begin(); memset(ntk_fb, 0, (size_t)FB_W * FB_H * 4); ntk_fb_seq_end(); }
+    if ((o[0] != n[0] || o[1] != n[1]) && cb[11]) { ntk_fb_seq_begin(); ntk_fb_rows(0, FB_H); memset(ntk_fb, 0, (size_t)FB_W * FB_H * 4); ntk_fb_seq_end(); }
     ntk_mode_cur = (int)i; idev_w = (int)n[0]; idev_h = (int)n[1]; cb[11] = n[0]; cb[12] = n[1]; cb[13] = n[2];
     if (getenv("NT_INPUTLOG") || getenv("NT_MODELOG")) fprintf(stderr, "[ntk] display mode %u: %ux%u %u Hz\n", i, n[0], n[1], n[2]);
 }
@@ -776,10 +829,18 @@ static void ntk_display_reg(void)
     reg_set_dword(k, "DefaultSettings.YResolution", (u32)FB_H); reg_set_dword(k, "DefaultSettings.VRefresh", (u32)ntk_hz0);
     reg_set_dword(k, "DefaultSettings.Flags", 0); reg_set_dword(k, "DefaultSettings.XPanning", 0); reg_set_dword(k, "DefaultSettings.YPanning", 0);
 }
-static void ntk_fb_dump_to(const char *fn) { if (!ntk_fb) return; int fd = open(fn, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd < 0) return; write(fd, ntk_fb, (size_t)FB_W * FB_H * 4); close(fd); }
+/* NT_FBDUMP: every GUI process has its own framebuffer (memfd) but they all share the one dump name, and the last one to write wins. Most
+   processes never draw (launcher, CEF children), so a dump from one of them would overwrite the real window with black: skip undrawn ones. */
+static int ntk_fb_drawn(void)
+{
+    if (!ntk_fb) return 0; const u32 *p = (const u32 *)ntk_fb; u32 base = getenv("NT_FBINIT") ? 0x90909090 : 0;
+    for (int y = 16; y < FB_H; y += 32) for (int x = 16; x < FB_W; x += 32) if (p[(size_t)y * FB_W + x] != base) return 1;
+    return 0;
+}
+static void ntk_fb_dump_to(const char *fn) { if (!ntk_fb_drawn()) return; int fd = open(fn, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd < 0) return; write(fd, ntk_fb, (size_t)FB_W * FB_H * 4); close(fd); }
 static void ntk_fb_dump(void)
 {
-    const char *p = getenv("NT_FBDUMP"); if (!p || !ntk_fb) return;
+    const char *p = getenv("NT_FBDUMP"); if (!p || !ntk_fb_drawn()) return;
     if (ntk_present_ok) for (int i = 0; i < 8; i++) ntk_sync_driver(0x40);
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd < 0) return; write(fd, ntk_fb, FB_W * FB_H * 4); close(fd);
 }
@@ -975,6 +1036,42 @@ K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
     void *fn = (void *)tbl[api];
     if (getenv("NT_CBLOG")) { fprintf(stderr, "[ntk] KeUserModeCallback api=%u inlen=%u depth=%d", api, inlen, ntk_cbdepth); if (api == 6) fprintf(stderr, " hModule=%#lx name=%.*ls", *(u64 *)in, 12, (wchar_t *)((u8 *)in + 0x10)); if (api == 0 && inlen >= 0x30) fprintf(stderr, " WNDPROC hwnd=%#lx msg=%#x wp=%#lx lp=%#lx proc=%#lx", *(u64 *)((u8 *)in + 0x10), *(u32 *)((u8 *)in + 0x18), *(u64 *)((u8 *)in + 0x20), *(u64 *)((u8 *)in + 0x28), *(u64 *)in); fprintf(stderr, "\n"); }
     if (ntk_cbdepth >= 16) return ST_NO_MEMORY;
+    /* NT (KiUserModeCallout) runs the callback on the thread's user stack, below the rsp of the syscall being serviced, entered through
+       ntdll!KiUserCallbackDispatcher on a UCALLOUT_FRAME whose MACHINE_FRAME is that syscall's rip/rsp. Calling it on the host altstack
+       instead breaks guest code that looks at its stack: SwitchToFiber inside a wndproc saves the altstack limit into the thread's fiber,
+       switching back loads StackBase=user top with StackLimit=altstack, and an exception raised later unwinds the host frames above the
+       callback as leaf functions, off the top of the altstack (an AV loop in RtlpUnwindInternal, then Wow_loader's 0x906 Security Crash).
+       Nested syscalls and signals from the callback land on the part of the altstack below this frame (re-armed; SS_AUTODISARM). */
+    static void *kucd; if (!kucd) kucd = find_export(ntdll_img, "KiUserCallbackDispatcher");
+    u64 ursp = sc_user_rsp, urip = sc_user_rip;
+    if (kucd && ursp && alt_hi && !getenv("NT_CBDIRECT")) {
+        u64 buf = (ursp - inlen - 0x40) & ~0xfull, fr = (buf - 0x58) & ~0xfull;   /* 0x40: keep clear of the syscall stub's return address */
+        if (mem_readable((void *)(fr - 0x2000), ursp - fr + 0x2000)) {
+            int depth = ntk_cbdepth++;
+            u64 o_sb = *(u64 *)(teb + 8), o_sl = *(u64 *)(teb + 0x10), o_usb = user_sb, o_usl = user_sl;
+            if (setjmp(ntk_cbjb[depth]) == 0) {
+                if (inlen) memcpy((void *)buf, in, inlen);
+                memset((void *)fr, 0, 0x58);
+                *(u64 *)(fr + 0x20) = buf; *(u32 *)(fr + 0x28) = inlen; *(u32 *)(fr + 0x2c) = api;
+                *(u64 *)(fr + 0x30) = urip; *(u64 *)(fr + 0x38) = 0x33; *(u64 *)(fr + 0x40) = 0x202; *(u64 *)(fr + 0x48) = ursp; *(u64 *)(fr + 0x50) = 0x2b;
+                *(u64 *)(teb + 8) = o_usb; *(u64 *)(teb + 0x10) = o_usl;   /* the guest's own limits while its code runs */
+                u64 here; __asm__ volatile("mov %%rsp, %0" : "=r"(here)); here = (here - 0x400) & ~0xfull;
+                stack_t ss = { (void *)alt_lo, SS_AUTODISARM, here - alt_lo }; syscall(SYS_sigaltstack, &ss, NULL);
+                int rel = ntk_par() && ntk_held && ntk_tls_me; if (rel) ntk_baton_release(ntk_tls_me);   /* NtCallbackReturn comes back holding it */
+                sud_selector = BLOCK;
+                __asm__ volatile("mov %0, %%rsp\n\tcld\n\tjmp *%1" :: "r"(fr), "r"(kucd) : "memory");
+                __builtin_unreachable();
+            }
+            /* back from NtCallbackReturn (longjmp, on this frame): the nested signal left the altstack disarmed, as it is for this handler */
+            sud_selector = BLOCK;
+            { stack_t ss = { NULL, SS_DISABLE, 0 }; syscall(SYS_sigaltstack, &ss, NULL); }
+            *(u64 *)(teb + 8) = o_sb; *(u64 *)(teb + 0x10) = o_sl; user_sb = o_usb; user_sl = o_usl; sc_user_rsp = ursp; sc_user_rip = urip;
+            ntk_cbdepth = depth;
+            if (getenv("NT_CBLOG")) fprintf(stderr, "[ntk]   callback %u returned len=%lu status=%#x (user stack)\n", api, ntk_cb_len, (u32)ntk_cb_st);
+            if (out) *out = ntk_cb_res; if (outlen) *outlen = (u32)ntk_cb_len;
+            return ntk_cb_st;
+        }
+    }
     int depth = ntk_cbdepth++;
     if (setjmp(ntk_cbjb[depth]) == 0) {
         int rel = ntk_par() && ntk_held && ntk_tls_me; if (rel) ntk_baton_release(ntk_tls_me);   /* user code runs without the baton; NtCallbackReturn comes back holding it */
@@ -1138,7 +1235,9 @@ static int ntk_bp_trap(greg_t *r, int si_code)
     for (int i = 0; i < nbps; i++) if (bps[i].addr == pc) {
         fprintf(stderr, "[bp] %s rcx=%#llx rdx=%#llx r8=%#llx r9=%#llx\n", bps[i].name, (unsigned long long)r[REG_RCX], (unsigned long long)r[REG_RDX], (unsigned long long)r[REG_R8], (unsigned long long)r[REG_R9]);
         if (getenv("NT_BPDEREF")) { u64 av[4] = { (u64)r[REG_RCX], (u64)r[REG_RDX], (u64)r[REG_R8], (u64)r[REG_R9] };
-            for (int k = 0; k < 4; k++) if (av[k] > 0x10000 && av[k] < 0x7fffffff0000ull && ntk_readable(av[k], 192)) { u64 *q = (u64 *)av[k]; fprintf(stderr, "[bp]   arg%d->", k); for (int w = 0; w < 24; w++) fprintf(stderr, "%s%llx", w ? " " : "", (unsigned long long)q[w]); fprintf(stderr, "\n"); } }
+            for (int k = 0; k < 4; k++) if (av[k] > 0x10000 && av[k] < 0x7fffffff0000ull && ntk_readable(av[k], 192)) { if (getenv("NT_BPDEREF")[0] == 'w') { unsigned short *ws = (unsigned short *)av[k]; fprintf(stderr, "[bp]   arg%d=\"", k); for (int w = 0; w < 400 && ws[w] && ntk_readable((u64)&ws[w], 2); w++) fputc(ws[w] < 128 ? ws[w] : '?', stderr); fprintf(stderr, "\"\n"); continue; } u64 *q = (u64 *)av[k]; fprintf(stderr, "[bp]   arg%d->", k); for (int w = 0; w < 24; w++) fprintf(stderr, "%s%llx", w ? " " : "", (unsigned long long)q[w]); fprintf(stderr, "\n");
+                if (getenv("NT_BPDEREF")[0] == 'p') for (int w = 0; w < 46; w++) { u64 qv; memcpy(&qv, (u8 *)q + w * 4, 8); if (!(qv > 0x10000 && qv < 0x7fffffff0000ull && ntk_readable(qv, 4))) continue; unsigned short *ws = (unsigned short *)qv; if (ws[0] < 32 || ws[0] > 126 || ws[1] > 126) continue;
+                    fprintf(stderr, "[bp]     +%#x=\"", w * 4); for (int c = 0; c < 600 && ws[c] && ntk_readable((u64)&ws[c], 2); c++) fputc(ws[c] < 128 ? ws[c] : '?', stderr); fprintf(stderr, "\"\n"); } } }
         *(u8 *)pc = bps[i].orig; r[REG_RIP] = pc; bp_pend = pc; r[REG_EFL] |= 0x100;
         if (bp_nrs < 512) { bp_rets[bp_nrs++] = *(u64 *)r[REG_RSP]; *(u64 *)r[REG_RSP] = (u64)bp_tramp; }
         return 1;
@@ -1247,6 +1346,25 @@ static void ntk_winlist_update(void)
     __atomic_add_fetch(&hd[1], 1, __ATOMIC_ACQ_REL);
     memcpy(old, cur, sizeof cur); oldcnt = cnt;
 }
+/* SIGTERM (manager Stop, viewer quit): nt_term_handler (ntlayer.c) sets nt_term_req = 1 when this process has published top-level windows,
+   and the main thread's next message call posts WM_CLOSE to each unowned one, exactly like the user clicking X: the app exits through
+   ExitProcess and gets to flush its state (CEF cookie/LevelDB stores, account databases). A second SIGTERM, or NT_TERM_GRACE seconds
+   (default 8), exits hard. */
+static volatile int nt_term_req; static int ntk_session_done;
+static int ntk_term_windows(void)   /* async-signal-safe: reads only the published window list */
+{
+    if (!ntk_fb || !ntk_present_ok || !ntk_session_done) return 0;
+    u32 *hd = (u32 *)(ntk_fb + NTK_WL_OFF); if (hd[0] != 0x4c57544e) return 0;
+    struct ntk_wle *w = (struct ntk_wle *)(hd + 4); int n = 0;
+    for (u32 i = 0; i < hd[2] && i < NTK_WL_MAX; i++) if (!w[i].owner) n++;
+    return n;
+}
+static void ntk_term_close(void)
+{
+    nt_term_req = 2; u32 *hd = (u32 *)(ntk_fb + NTK_WL_OFF); struct ntk_wle *w = (struct ntk_wle *)(hd + 4); int n = 0;
+    for (u32 i = 0; i < hd[2] && i < NTK_WL_MAX; i++) if (!w[i].owner) { struct ntin e = { 18, (i32)w[i].hwnd }; ntk_ctl_push(&e); n++; }
+    fprintf(stderr, "[ntlayer] SIGTERM: closing %d window(s)\n", n);
+}
 static void ntk_ctl_drain(void)
 {
     while (ntk_ctl_h != ntk_ctl_t) {
@@ -1342,6 +1460,7 @@ static void ntk_session_start(void)
     }
 }
 typedef u64 MS (*kfn16)(u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64);
+#include "clipboard.inc"
 static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
 {
     if (!ntk_booted) ntk_boot();
@@ -1361,11 +1480,17 @@ static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
     if (id_2p == 1) { id_2p = 0; for (u32 i = 0x1000; i < 0x1000 + ntk_ssdt_limit && i < 8192; i++) if (sysnames[i]) {
             if (!strcmp(sysnames[i], "NtUserCallTwoParam")) id_2p = i; else if (!strcmp(sysnames[i], "NtUserCallOneParam")) id_1p = i; else if (!strcmp(sysnames[i], "NtUserClipCursor")) id_clip = i; } }
     int warp = 0, getpos = 0;
-    if (ntk_fb && id && id == id_2p && (u32)a[2] == 0x6f) { warp = 1; u32 *cb = idev_curblk(); cb[8] = idev_ms() | 1;
-        if (seen_by && seen_by == (void *)ntk_tls_me && cb[10]) { i32 cp[2] = { seen_x, seen_y };
+    /* The keep-motion adjustment is for centre-warp loops only (the previous SetCursorPos < 250 ms ago). A one-off warp is a restore:
+       WoW's mouse-look clips and hides the cursor, reads raw input, never warps, and on button release puts the cursor back with one
+       SetCursorPos(press point). Adjusted, that restore was shifted by the whole look (log: "warp 1367,859 keeps -140,-12"), leaving the
+       cursor far from the still-locked host pointer, which then snapped it back on the next host move: the release "position reset". */
+    if (ntk_fb && id && id == id_2p && (u32)a[2] == 0x6f) { warp = 1; u32 *cb = idev_curblk(); u32 now = idev_ms() | 1, prev = cb[8]; idev_warp_prev = prev; cb[8] = now;
+        int loop = prev && now - prev < 250;
+        if (loop && seen_by && seen_by == (void *)ntk_tls_me && cb[10]) { i32 cp[2] = { seen_x, seen_y };
             if (id_1p && ((kfn16)ntk_ssdt[id_1p - 0x1000])((u64)cp, 0x26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) && (cp[0] != seen_x || cp[1] != seen_y)) {
                 if (getenv("NT_INPUTLOG")) fprintf(stderr, "[idev] warp %d,%d keeps %d,%d moved since GetCursorPos\n", (i32)a[0], (i32)a[1], cp[0] - seen_x, cp[1] - seen_y);
                 a[0] = (u64)(i64)((i32)a[0] + cp[0] - seen_x); a[1] = (u64)(i64)((i32)a[1] + cp[1] - seen_y); } }
+        else if (!loop && getenv("NT_INPUTLOG")) fprintf(stderr, "[idev] warp %d,%d (one-off/restore, not adjusted)\n", (i32)a[0], (i32)a[1]);
         seen_by = NULL; }
     else if (ntk_fb && id && id == id_1p && (u32)a[1] == 0x26) getpos = 1;
     else if (ntk_fb && id && id == id_clip) idev_curblk()[9] = a[0] != 0;
@@ -1381,11 +1506,13 @@ static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
     static u8 *msgcall; if (!msgcall && ism && ntk_session_done) { msgcall = calloc(8192, 1); static const char *const mc[] = { "NtUserPeekMessage", "NtUserGetMessage", "NtUserRealInternalGetMessage",
             "NtUserMsgWaitForMultipleObjectsEx", "NtUserWaitMessage", "NtUserRealWaitMessageEx", "NtUserWaitForMsgAndEvent" };
         for (u32 i = 0x1000; i < 0x1000 + ntk_ssdt_limit && i < 8192; i++) if (sysnames[i]) for (unsigned j = 0; j < sizeof mc / sizeof *mc; j++) if (!strcmp(sysnames[i], mc[j])) msgcall[i] = 1; }
-    if (ism && !main_depth && ntk_present_ok && ntk_session_done) { main_depth++; if (msgcall && id < 8192 && msgcall[id]) ntk_ctl_drain(); if (ntk_viewer_up || getenv("NT_WINLOG")) ntk_winlist_update(); main_depth--; }
+    if (ism && !main_depth && ntk_present_ok && ntk_session_done) { main_depth++; if (msgcall && id < 8192 && msgcall[id]) { if (nt_term_req == 1) ntk_term_close(); ntk_ctl_drain(); } if (ntk_viewer_up || getenv("NT_WINLOG")) ntk_winlist_update(); main_depth--; }
     ntk_gdi_flush();
     if (ism) main_depth++;
     if (wow64 && sysnames[id] && !strcmp(sysnames[id], "NtUserInitializeClientPfnArrays")) ntk_wow_pfn_init = 1;
+    int clipop = ntk_clip_pre(id, a);   /* shared clipboard (clipboard.inc) */
     *ret = f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    if (clipop) ntk_clip_post(clipop, a, *ret);
     if (getpos && (u32)*ret && a[0]) { seen_x = ((i32 *)a[0])[0]; seen_y = ((i32 *)a[0])[1]; seen_by = ntk_tls_me; }
     if (ism) main_depth--;
     ntk_wow_pfn_init = 0;

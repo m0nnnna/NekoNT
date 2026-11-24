@@ -21,3 +21,11 @@ core.*
 *.log
 # vendored LiberNT hive engine: keep every file (headers, licences, provenance)
 !third_party/libernt-cmlib/**
+# manager (Qt app)
+!manager/**/*.cpp
+!manager/**/*.h
+!manager/**/*.qml
+!manager/**/*.json
+!manager/**/CMakeLists.txt
+manager/build/
+dist/

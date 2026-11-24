@@ -43,7 +43,38 @@ static void idev_complete(int kind, struct idev_pend *p)
     *(u32 *)(p->evt + 4) = 1; ntk_kick(p->evt + 4); p->active = 0;
 }
 static int idev_have(int kind) { return kind == IDEV_KBD ? idev_kh != idev_kt : idev_mh != idev_mt; }
-static void idev_push(int kind, const u8 *rec) { if (kind == IDEV_KBD) { memcpy(idev_kq[idev_kt], rec, 12); idev_kt = (idev_kt + 1) % IDEV_Q; } else { memcpy(idev_mq[idev_mt], rec, 24); idev_mt = (idev_mt + 1) % IDEV_Q; } }
+/* A full ring is never wrapped: tail catching up with head would make the queue look empty and silently drop all 512 records (a
+   mouse-look "position reset" when the raw input thread lags behind a 1000 Hz mouse). The record is dropped instead. */
+static int idev_drops;
+static void idev_push(int kind, const u8 *rec)
+{
+    int *t = kind == IDEV_KBD ? &idev_kt : &idev_mt, h = kind == IDEV_KBD ? idev_kh : idev_mh, n = (*t + 1) % IDEV_Q;
+    if (n == h) { if (!(idev_drops++ & 255) && getenv("NT_INPUTLOG")) fprintf(stderr, "[idev] %s queue full, record dropped (%d)\n", kind == IDEV_KBD ? "keyboard" : "pointer", idev_drops); return; }
+    if (kind == IDEV_KBD) memcpy(idev_kq[*t], rec, 12); else memcpy(idev_mq[*t], rec, 24);
+    *t = n;
+}
+/* One relative move. win32k (LiberNT mouse.c IntApplyMouseAcceleration, MouseSpeed 1 / MouseThreshold1 6 by default) doubles each
+   record whose |dx| or |dy| exceeds 6, per record and per axis. Host deltas of a 1000 Hz mouse sit right around that, and how many
+   of them land in one record depends on timing, so mouse-look speed and direction jumped from record to record (Windows' own curve is
+   smooth; Wine/Proton apply none). So moves are split into records of at most NT_RELSPLIT (default 6; 0 = off) per axis, and a new
+   move is first merged into the last still-unread pure-move record while that stays within the limit (fewer records for the RIT).
+   With the ring nearly full the chunks get larger (acceleration may apply) rather than motion being lost. */
+static void idev_rel_move(int dx, int dy)
+{
+    static int lim = -1; if (lim < 0) { const char *s = getenv("NT_RELSPLIT"); lim = s ? atoi(s) : 6; if (lim < 0) lim = 0; }
+    if (!dx && !dy) return;
+    u8 *last = idev_mh != idev_mt ? idev_mq[(idev_mt + IDEV_Q - 1) % IDEV_Q] : NULL;
+    if (last && (*(u16 *)(last + 2) || *(u16 *)(last + 4))) last = NULL;          /* absolute move or button record: leave it alone */
+    int fr = (idev_mh - idev_mt - 1 + 2 * IDEV_Q) % IDEV_Q;
+    if (last) { i32 *lx = (i32 *)(last + 12), *ly = (i32 *)(last + 16);
+        if (!lim || !fr || (abs(*lx + dx) <= lim && abs(*ly + dy) <= lim)) { *lx += dx; *ly += dy; return; } }
+    if (!fr) { idev_push(IDEV_MOU, (u8[24]){0}); return; }                       /* full, last record not mergeable: counted as a drop */
+    int n = 1; if (lim) { int m = abs(dx) > abs(dy) ? abs(dx) : abs(dy); n = (m + lim - 1) / lim; if (n < 1) n = 1; }
+    if (n > fr) n = fr;
+    for (int i = 0; i < n; i++) { u8 r[24]; memset(r, 0, sizeof r);
+        *(i32 *)(r + 12) = (int)((long)dx * (i + 1) / n - (long)dx * i / n); *(i32 *)(r + 16) = (int)((long)dy * (i + 1) / n - (long)dy * i / n);
+        idev_push(IDEV_MOU, r); }
+}
 /* Mouse-look / relative mode (ours; the policy is Wine winewayland's: while the app keeps the cursor hidden and warps or clips it, the
    host pointer is locked and only relative motion reaches the app). Without it the host pointer, which Wayland cannot warp, keeps sending
    absolute positions, so each SetCursorPos(centre) is undone by the next host move and the camera sees (host - centre) every frame: it spins.
@@ -51,17 +82,24 @@ static void idev_push(int kind, const u8 *rec) { if (kind == IDEV_KBD) { memcpy(
    active, [10] relative mode, published for ntview-wl (it then locks the host pointer and sends type 4). While relative, an absolute host
    move (type 1: an unlocked viewer, ntview X11, NT_INJECT_*) is turned into the delta from the previous host position.
    NT_RELMOUSE=0 disables. */
-static u32 *idev_curblk(void); static void ntk_view_wake(void);
+static u32 *idev_curblk(void); static void ntk_view_wake(void); static void ntk_input_lost(void);
 static int idev_btns, idev_rel, idev_ax = -1, idev_ay;
+static u32 idev_warp_prev;   /* ms|1 of the SetCursorPos before the latest one (ntk.inc): two within 250 ms = a centre-warp loop */
+static u32 idev_rel_off_ms;  /* when relative mode last went off (|1) */
 static u32 idev_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (u32)((u64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000); }
 static void idev_relmode_update(void)
 {
     static int off = -1; if (off < 0) { const char *s = getenv("NT_RELMOUSE"); off = s && *s == '0'; }
     u32 *c = idev_curblk(); if (off || !c || c[0] != 0x5543544e) { idev_rel = 0; return; }
     u32 w = c[8], age = w ? idev_ms() - w : 0xffffffffu;
-    /* enter: hidden and just warped (or clipped); stay while a button is held (mouse-look holding still warps nothing) or warps go on */
-    int rel = !c[2] && (c[9] || age < 250 || (idev_rel && (idev_btns || age < 2000)));
+    /* enter: hidden and clipped, or hidden and warping in a loop (two SetCursorPos within 250 ms); stay while a button is held
+       (mouse-look holding still warps nothing) or warps go on. A single warp is not enough: WoW ends a mouse-look by restoring the
+       cursor (one SetCursorPos while still hidden, clip already released), which used to flap relative mode back ON for a few ms
+       and move the restored cursor by the deltas that arrived meanwhile. */
+    int loop = age < 250 && idev_warp_prev && w - idev_warp_prev < 250;
+    int rel = !c[2] && (c[9] || loop || (idev_rel && (idev_btns || (age < 2000 && idev_warp_prev && w - idev_warp_prev < 2000))));
     if (rel != idev_rel && getenv("NT_INPUTLOG")) fprintf(stderr, "[idev] relative mode %s (hidden=%d warp_age=%u clip=%u btns=%#x)\n", rel ? "ON" : "off", !c[2], age, c[9], idev_btns);
+    if (idev_rel && !rel) idev_rel_off_ms = idev_ms() | 1;
     idev_rel = rel; if (c[10] != (u32)rel) { c[10] = rel; ntk_view_wake(); }
 }
 /* translate one host event into class-driver records */
@@ -71,10 +109,18 @@ static void idev_feed(struct ntin *e)
     if (e->type >= 16) { ntk_ctl_push(e); return; }
     if (e->type == 3) { *(u16 *)(r + 2) = (u16)e->a; *(u16 *)(r + 4) = (e->b & 2 ? 1 : 0) | (e->b & 1 ? 2 : 0); idev_push(IDEV_KBD, r); return; }
     idev_relmode_update();
-    if (e->type == 1) { int dx = e->a - idev_ax, dy = e->b - idev_ay, rel = idev_rel && idev_ax >= 0; idev_ax = e->a; idev_ay = e->b;
-        if (rel) { if (!dx && !dy) return; *(i32 *)(r + 12) = dx; *(i32 *)(r + 16) = dy; idev_push(IDEV_MOU, r); return; }
+    /* With a button held, host moves also go out as relative records (split <= 6 per axis, so win32k applies no acceleration and the
+       cursor still follows the host 1:1). Between a click and the app hiding/clipping the cursor (a few ms, before relative mode is
+       ON) the absolute records otherwise reached raw input as MOUSE_MOVE_ABSOLUTE, which a physical mouse never sends and a camera that
+       reads lLastX as a delta turns into a jerk on press. The release resyncs: the next host move is absolute again. NT_BTNREL=0 off. */
+    static int btnrel = -1; if (btnrel < 0) { const char *s = getenv("NT_BTNREL"); btnrel = !(s && *s == '0'); }
+    if (e->type == 1) { int dx = e->a - idev_ax, dy = e->b - idev_ay, rel = (idev_rel || (btnrel && idev_btns)) && idev_ax >= 0; idev_ax = e->a; idev_ay = e->b;
+        if (rel) { idev_rel_move(dx, dy); return; }
         *(u16 *)(r + 2) = 1 /*MOUSE_MOVE_ABSOLUTE*/; *(i32 *)(r + 12) = e->a * 65535 / (idev_w - 1); *(i32 *)(r + 16) = e->b * 65535 / (idev_h - 1); idev_push(IDEV_MOU, r); return; }
-    if (e->type == 4) { *(i32 *)(r + 12) = e->a; *(i32 *)(r + 16) = e->b; idev_push(IDEV_MOU, r); return; }
+    /* Deltas that trail the end of a look (the viewer unlocks on its next tick): the host pointer is still locked where the look began,
+       so they would only push the cursor away from the app's restore point and be snapped back by the next absolute move. Dropped
+       when no button is held and relative mode went off within the last second; while a button is held they are kept (blip). */
+    if (e->type == 4) { if (!idev_rel && !idev_btns && idev_rel_off_ms && idev_ms() - idev_rel_off_ms < 1000) return; idev_rel_move(e->a, e->b); return; }
     if (e->type == 2) {
         u32 b = (u32)e->a; idev_btns |= (b & 0x2 ? 1 : 0) | (b & 0x8 ? 2 : 0) | (b & 0x20 ? 4 : 0); idev_btns &= ~((b & 0x4 ? 1 : 0) | (b & 0x10 ? 2 : 0) | (b & 0x40 ? 4 : 0));
         static const struct { u32 ev, bf; } mp[] = { {0x2, 0x1}, {0x4, 0x2}, {0x8, 0x4}, {0x10, 0x8}, {0x20, 0x10}, {0x40, 0x20}, {0x800, 0x400}, {0x1000, 0x800} };
@@ -107,7 +153,8 @@ static void idev_poll(int input_fd)
                 if (mode != '-') { struct ntin e = { 3, sc, ext, 0 }; idev_feed(&e); } if (mode == 0 || (mode & 0x3f) == '-') { struct ntin e = { 3, sc, ext | 2, 0 }; idev_feed(&e); }
                 ki = (int)(p - kl); } } } } }
     idev_relmode_update();
-    if (input_fd >= 0) { struct ntin e; while (read(input_fd, &e, sizeof e) == sizeof e) { if (getenv("NT_INPUTLOG")) fprintf(stderr, "[idev] host event type=%u a=%d b=%d c=%d\n", e.type, e.a, e.b, e.c); idev_feed(&e); } }
+    if (input_fd >= 0) { struct ntin e; ssize_t r; while ((r = read(input_fd, &e, sizeof e)) == sizeof e) { if (getenv("NT_INPUTLOG")) fprintf(stderr, "[idev] host event type=%u a=%d b=%d c=%d\n", e.type, e.a, e.b, e.c); idev_feed(&e); }
+        if (!r || (r < 0 && errno != EAGAIN && errno != EINTR)) ntk_input_lost(); }
     for (int k = IDEV_KBD; k <= IDEV_MOU; k++) if (idev_pend[k].active && idev_have(k)) idev_complete(k, &idev_pend[k]);
 }
 /* NtReadFile on an input device: returns 0 if not ours, else the NTSTATUS in *st */

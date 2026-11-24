@@ -1,0 +1,4 @@
+[
+ {"id":"npp","name":"Notepad++","blurb":"Text and code editor","status":"works","exe":"C:\\npp\\notepad++.exe","source":"bundled"},
+ {"id":"openttd","name":"OpenTTD","blurb":"Transport tycoon game","status":"works","exe":"C:\\openttd\\openttd.exe","gpu":true,"source":"bundled"}
+]

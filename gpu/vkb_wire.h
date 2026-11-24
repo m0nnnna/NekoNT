@@ -16,10 +16,10 @@
 #define VKB_REP_SIZE  0x2000000
 #define VKB_HEAP_OFF  (VKB_REP_OFF + VKB_REP_SIZE)
 #define VKB_MAGIC     0x4b47454eu   /* 'NEGK' */
-struct vkb_ctl { uint32_t magic, req_len, rep_len, pad; uint64_t heap_off, heap_size, total; };
+struct vkb_ctl { uint32_t magic, req_len, rep_len, pad; uint64_t heap_off, heap_size, total; uint32_t req_off, pad2; };   /* req_off: VKB_CTLF_ASYNC only */
 
 /* bridge-private commands (ids above the generated range) */
-#define VKB_CMD_MAPINFO 0x7ffffff0u   /* (u64 memory) -> (u64 heap offset or ~0) */
+#define VKB_CMD_MAPINFO 0x7ffffff0u   /* (u64 memory) -> (u64 heap offset, VKB_MAPINFO_ABS | address, or ~0) */
 /* (u64 device, u32 queued, VkDescriptorSetAllocateInfo, u32 ids[descriptorSetCount]) -> (u32 VkResult). Descriptor sets are guest-assigned
    ids (1, 2, ...) that the host maps to its sets on decode; the guest queues the call (queued = 1) when the pool provably has room */
 #define VKB_CMD_ALLOCDS 0x7ffffff1u
@@ -40,6 +40,44 @@ struct vkb_ctl { uint32_t magic, req_len, rep_len, pad; uint64_t heap_off, heap_
 #define VKB_DMA_STRIDE     64
 #define VKB_DMA_IMAGES     8
 #define VKB_DMAF_MIRROR    1u   /* no viewer shows the images (it went away, or the window is covered): mirror every present into GDI */
+/* GPU waits off the replay loop: a vkWaitForFences / vkWaitSemaphores would block ntgpu's single replay loop (and the guest's global queue
+   lock) for the whole wait, so no other guest thread could record or submit meanwhile (DXVK's submit thread waits on its timeline semaphore
+   while the CS thread keeps recording: 30% of the wall time was spent so). Instead the guest flushes its queued records, then fills one of
+   VKB_WAIT_N slots of the CTL page (VKB_WAIT_OFF + k * VKB_WAIT_STRIDE) and issues 0xFEE op 3 (rdx = the slot's address): ntlayer sets
+   state = 1, FUTEX_WAKEs it and FUTEX_WAITs (baton released) until it changes; ntgpu's wait thread k (FUTEX_WAITing on the word) runs the wait
+   on the driver, stores the VkResult and sets state = 2 + FUTEX_WAKE. ntgpu sets VKB_CTLF_WAIT in ctl->pad once the threads run (else the
+   guest uses the ordinary synchronous call). Slot: struct vkb_wait, then u64 handles[n] and (semaphores) u64 values[n]. */
+#define VKB_WAIT_OFF    0x8000
+#define VKB_WAIT_N      8
+#define VKB_WAIT_STRIDE 0x1000
+#define VKB_WAIT_MAXN   ((VKB_WAIT_STRIDE - 48) / 16)
+#define VKB_CTLF_WAIT   1u
+enum { VKB_WAIT_FENCES = 1, VKB_WAIT_SEMS = 2 };
+/* asynchronous batches (Session 8r): the guest hands queued records to ntgpu without waiting (0xFEE op 4: ntlayer writes the byte 2 to the
+   socket and returns), so the app records the next commands while ntgpu replays the previous ones. A batch is ent[seq % VKB_ASYNC_N] =
+   { offset in the request area, length }, written before op 4; ntgpu takes them in socket order, replays them with replies discarded, then
+   sets done = number of batches finished and FUTEX_WAKEs it. Later batches and the next synchronous request (ctl->req_off, req_len; byte 1)
+   go after them in the request area, which restarts at 0 once nothing is in flight; a synchronous request is replayed after every batch sent
+   before it. The guest keeps at most VKB_ASYNC_N batches in flight. ntgpu sets VKB_CTLF_ASYNC in ctl->pad (else: offsets 0, no op 4). */
+#define VKB_ASYNC_OFF   0x2000
+#define VKB_ASYNC_N     64
+#define VKB_CTLF_ASYNC  2u
+struct vkb_async { uint32_t head, done, pad[2]; struct { uint32_t off, len; } ent[VKB_ASYNC_N]; };
+/* ReBAR memory (Session 8s): the driver's DEVICE_LOCAL|HOST_VISIBLE type cannot import host memory, so it used to lose HOST_VISIBLE and DXVK put
+   its dynamic/constant buffers in system memory, which the GPU reads over PCIe every frame. NVIDIA maps such memory at vkAllocateMemory with
+   mmap(/dev/nvidiaN fd); ntgpu interposes that mmap and, while it replays the synchronous call that allocates, writes struct vkb_barmsg
+   (op VKB_BAR_MAP, the device fd attached with SCM_RIGHTS) to the socket: ntlayer does the same mmap in the guest's address space and answers
+   u64 address (0: failed). Unmaps (vkFreeMemory, which may be replayed asynchronously) are sent as op VKB_BAR_UNMAP before the reply byte of
+   the next synchronous call; no answer. ntlayer sets VKB_CTLF_LBAR when it serves these (64-bit only), the guest ICD VKB_CTLF_GBAR when it
+   understands VKB_MAPINFO_ABS (MAPINFO answers bit 63 | the absolute address instead of a heap offset); ntgpu exposes the type only with both. */
+#define VKB_CTLF_LBAR   4u
+#define VKB_CTLF_GBAR   8u
+#define VKB_MAPINFO_ABS (1ull << 63)
+enum { VKB_BAR_MAP = 3, VKB_BAR_UNMAP = 4 };
+struct vkb_barmsg { uint8_t op, pad[7]; uint64_t addr, len, off; uint32_t prot, flags; };
+_Static_assert(sizeof(struct vkb_barmsg) == 40, "vkb_barmsg");
+struct vkb_wait { uint32_t state, cmd, result, n; uint64_t device, timeout; uint32_t flags, pad; uint64_t pad2; };   /* flags: waitAll / VkSemaphoreWaitFlags */
+_Static_assert(sizeof(struct vkb_wait) == 48, "vkb_wait");
 /* ntgpu <-> viewer: SOCK_SEQPACKET on the abstract socket "\0ntview-dmabuf-<pid of the ntlayer that spawned both>"; slot = index | gen << 8 */
 enum { VKB_VM_ADD = 1, VKB_VM_DEL, VKB_VM_PRESENT, VKB_VM_RELEASE, VKB_VM_MODS, VKB_VM_FLAGS, VKB_VM_FRAME };
 struct vkb_vm_mod { uint32_t fourcc, pad; uint64_t mod; };

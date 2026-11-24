@@ -33,16 +33,22 @@ GUEST_WRAP = {'vkEnumerateInstanceExtensionProperties', 'vkEnumerateDeviceExtens
               'vkCreateDescriptorPool', 'vkDestroyDescriptorPool', 'vkResetDescriptorPool', 'vkCreateDescriptorSetLayout',
               'vkAllocateDescriptorSets', 'vkFreeDescriptorSets',
               # also wait for the pipelined presents (nekovk.c sc_thread)
-              'vkQueueWaitIdle', 'vkDeviceWaitIdle'}
+              'vkQueueWaitIdle', 'vkDeviceWaitIdle',
+              # blocking GPU waits run off the host replay loop (nekovk.c W_vkWaitForFences, vkb_wire.h VKB_WAIT_OFF)
+              'vkWaitForFences', 'vkWaitSemaphores'}
 # besides void vkCmd*: void input-only commands the guest queues instead of a round trip each (see vkb_post in nekovk.c)
 DEFERRED = {'vkUpdateDescriptorSets'}
 # VkResult commands without outputs that practically only fail on out-of-memory or device loss: queued like DEFERRED, the guest returns
 # VK_SUCCESS at once; a failure is logged by the host (VKB_QRES) and device loss surfaces at the next synchronous call
 QUEUED = {'vkBeginCommandBuffer', 'vkEndCommandBuffer', 'vkResetCommandBuffer', 'vkResetCommandPool', 'vkResetFences',
-          'vkResetDescriptorPool', 'vkFreeDescriptorSets'}
+          'vkResetDescriptorPool', 'vkFreeDescriptorSets', 'vkQueueSubmit', 'vkQueueSubmit2', 'vkQueueSubmit2KHR'}
+# QUEUED commands that hand the queue to ntgpu at once (nekovk.c vkb_postk: an asynchronous batch when ntgpu offers it, else a flush), so
+# the GPU gets the work now; a failed submit is logged (VKB_QRES), device loss shows at the next wait
+KICKED = {'vkQueueSubmit', 'vkQueueSubmit2', 'vkQueueSubmit2KHR'}
 # host handler calls hk_<cmd> (in ntgpu.c) instead of the driver
-HOST_HOOK = {'vkCreateInstance', 'vkDestroyInstance', 'vkCreateDevice', 'vkAllocateMemory', 'vkFreeMemory', 'vkCreateBuffer',
-             'vkGetPhysicalDeviceMemoryProperties', 'vkGetPhysicalDeviceMemoryProperties2'}
+HOST_HOOK = {'vkCreateInstance', 'vkDestroyInstance', 'vkCreateDevice', 'vkDestroyDevice', 'vkAllocateMemory', 'vkFreeMemory', 'vkCreateBuffer',
+             'vkGetPhysicalDeviceMemoryProperties', 'vkGetPhysicalDeviceMemoryProperties2',
+             'vkGetBufferMemoryRequirements', 'vkGetBufferMemoryRequirements2', 'vkGetDeviceBufferMemoryRequirements'}
 # never advertised: window-system / host-fd / debug plumbing the bridge does not carry (yet)
 DENY = re.compile(r'surface|swapchain|display|_fd|drm|dma_buf|external_memory_host|debug_utils|debug_report|debug_marker|headless|'
                   r'external_(memory|semaphore|fence)_(win32|capabilities)|win32|full_screen|present|video|map_memory_placed', re.I)
@@ -320,7 +326,7 @@ def emit(vk):
         # void, input-only commands (command recording, descriptor writes) are queued and travel with the next synchronous call
         defer = c.returnType == 'void' and not any(is_out(p) for p in c.params) and (c.name.startswith('vkCmd') or c.name in DEFERRED)
         if c.name in QUEUED: assert c.returnType == 'VkResult' and not any(is_out(p) for p in c.params), c.name
-        P('    R *r = %s(w);' % ('vkb_post' if defer or c.name in QUEUED else 'vkb_call'))
+        P('    R *r = %s(w);' % ('vkb_postk' if c.name in KICKED else 'vkb_post' if defer or c.name in QUEUED else 'vkb_call'))
         if c.name in QUEUED: P('    VkResult ret = VK_SUCCESS;')
         elif c.returnType != 'void':
             P('    %s ret = (%s)%s;' % (c.returnType, c.returnType, rget(c)))

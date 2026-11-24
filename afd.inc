@@ -37,6 +37,7 @@ struct afdp {
     u64 rctllen, rflags;                 /* RECV_DATAGRAM via WSARecvMsg (AFD_RECV_MSG_INFO): guest PULONG ControlLength / MsgFlags */
     i64 deadline; int infinite;          /* SELECT */
     int w32;                             /* i386 structure layout (WoW64 caller) */
+    u64 acch; u32 rdl, lal, ral; int accfd;   /* SUPER_ACCEPT (AcceptEx): accept endpoint, data/local/remote lengths, accepted fd once taken (-1 before) */
 };
 #define AFD_W32 (wow64)                  /* every AFD ioctl in a WoW64 process comes from 32-bit msafd */
 #define AFD_PH(w) ((w) ? 16 : 24)        /* AFD_POLL_INFO.Handles offset */
@@ -75,7 +76,7 @@ static NTSTATUS afd_errst(int e)
     case ECONNREFUSED: return 0xC0000236;
     case ECONNRESET: return 0xC000020D;
     case ECONNABORTED: return 0xC0000241;
-    case EPIPE: return 0xC000020C;
+    case EPIPE: return 0xC000020D;   /* the peer reset/closed it: WSAECONNRESET (msafd has no mapping for CONNECTION_DISCONNECTED -> WSAENETDOWN) */
     case ENETUNREACH: return 0xC000023C;
     case EHOSTUNREACH: return 0xC000023D;
     case ETIMEDOUT: return 0xC00000B5;
@@ -107,7 +108,16 @@ static u32 afd_sa2ta(u8 *ta, const struct sockaddr_storage *ss, socklen_t sl)
 static void afd_sa2win(u8 *dst, const struct sockaddr_storage *ss, socklen_t sl) { memcpy(dst, ss, sl); *(u16 *)dst = ((struct sockaddr *)ss)->sa_family == AF_INET6 ? 23 : 2; }
 
 static void afd_sigev(u64 evt) { struct handle *e = evt ? h_get(evt) : NULL; if (e && e->type == H_EVENT) { *ev_sig(e) = 1; ntk_kick(ev_sig(e)); } }
-static NTSTATUS afd_done(u64 evt, u64 iosb, NTSTATUS st, u64 info) { put_iosb(iosb, st, info); afd_sigev(evt); return st; }
+/* A request that completes synchronously still posts its completion packet when the endpoint is bound to an IOCP and the caller passed an
+   ApcContext (overlapped WSARecv/WSASend/ConnectEx/AcceptEx ...), unless it failed (NT_ERROR: nothing completes) or the handle asked for
+   FILE_SKIP_COMPLETION_PORT_ON_SUCCESS. boost.asio counts on that packet: Battle.net's zero-byte "wait readable" WSARecv that found data
+   already queued returned 0 and the async_wait never fired, stalling the GeoIp TLS handshake after the server Finished. */
+static NTSTATUS afd_done(struct handle *h, u64 evt, u64 ctx, u64 iosb, NTSTATUS st, u64 info)
+{
+    put_iosb(iosb, st, info); afd_sigev(evt);
+    if (ctx && st != 0x103 && ((u32)st >> 30) != 3 && !h->skipcp && !(evt & 1)) pio_complete(h, 0, ctx, st, info);
+    return st;
+}
 
 /* make the host socket match the address family a bind/connect asks for (the endpoint is created before its family is known) */
 static int afd_setaf(struct handle *h, struct afds *s, int af)
@@ -173,6 +183,11 @@ static int afd_try(struct afdp *p, NTSTATUS *st, u64 *info)
     switch (p->op) {
     case 5: case 6: {
         if (s->shut_r) { *st = 0; *info = 0; return 1; }
+        /* zero-byte receive (a readability wait): completes, with 0 bytes, once data, EOF or an error is there; Linux recvmsg would say EAGAIN or 0 */
+        { u32 tot = 0; for (int i = 0; i < p->nb; i++) tot += p->b[i].n;
+          if (!tot && p->op == 5) { struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 }; if (poll(&pf, 1, 0) <= 0) return 0;
+            if (pf.revents & POLLERR) { int er = 0; socklen_t el = sizeof er; getsockopt(fd, SOL_SOCKET, SO_ERROR, &er, &el); if (er) { *st = afd_errst(er); *info = 0; return 1; } }
+            *st = 0; *info = 0; return 1; } }
         struct iovec iov[32]; struct msghdr m = {0}; struct sockaddr_storage from; m.msg_iov = iov; m.msg_iovlen = afd_iov(p, iov);
         if (p->op == 6 && p->raddr) { m.msg_name = &from; m.msg_namelen = sizeof from; }
         int fl = MSG_DONTWAIT | ((p->tdi & 0x80) ? MSG_PEEK : 0) | ((p->tdi & 0x40) ? MSG_OOB : 0);
@@ -205,6 +220,30 @@ static int afd_try(struct afdp *p, NTSTATUS *st, u64 *info)
         if (c < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK) return 0; *st = afd_errst(errno); *info = 0; return 1; }
         a->fd = c; a->seq = ++s->seq; s->nacc++;
         u8 *o = (u8 *)p->out; *(u32 *)o = a->seq; afd_sa2ta(o + 4, &a->ss, a->sl); *st = 0; *info = 4 + 8 + 14; return 1; }
+    case 32: {   /* SUPER_ACCEPT: take a connection, hand its fd to the accept endpoint, write [INT len, sockaddr] local then remote after the
+                    ReceiveDataLength bytes of the output buffer, then (if ReceiveDataLength) complete with the first data received, as afd.sys does */
+        if (p->accfd < 0) {
+            struct sockaddr_storage rs, ls; socklen_t rl = sizeof rs, ll = sizeof ls; int c;
+            if (s->nacc) { c = s->acc[0].fd; rs = s->acc[0].ss; rl = s->acc[0].sl; s->acc[0] = s->acc[--s->nacc]; }
+            else { c = accept4(fd, (struct sockaddr *)&rs, &rl, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                   if (c < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK) return 0; *st = afd_errst(errno); *info = 0; return 1; } }
+            s->reported &= ~AFDE_ACCEPT;
+            struct handle *nh = h_get(p->acch); struct afds *ns = afd_of(nh);
+            if (!ns) { close(c); *st = 0xC0000008; *info = 0; return 1; }
+            if (getsockname(c, (struct sockaddr *)&ls, &ll) < 0) ll = 0;
+            if (p->lal < 4 + ll || p->ral < 4 + rl) { close(c); *st = 0xC0000023; *info = 0; return 1; }
+            if (nh->fd >= 0) close(nh->fd);
+            nh->fd = c; ns->af = rs.ss_family; ns->type = SOCK_STREAM; ns->state = AFDST_CONNECTED; ns->shut_r = ns->shut_w = ns->eof = 0; ns->connerr = 0;
+            afd_track((int)(nh - htab)); afd_dirty = 1;
+            u8 *a = p->b[0].p + p->rdl; *(i32 *)a = (i32)ll; afd_sa2win(a + 4, &ls, ll);
+            a += p->lal; *(i32 *)a = (i32)rl; afd_sa2win(a + 4, &rs, rl);
+            p->accfd = c;
+            if (afd_trace()) fprintf(stderr, "[afd] super-accept fd=%d -> handle %#llx fd %d\n", fd, (unsigned long long)p->acch, c);
+            if (!p->rdl) { *st = 0; *info = 0; return 1; }
+        }
+        ssize_t n = recv(p->accfd, p->b[0].p, p->rdl, MSG_DONTWAIT);
+        if (n < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK) return 0; *st = afd_errst(errno); *info = 0; return 1; }
+        *st = 0; *info = n; return 1; }
     case 9: {
         int w = p->w32, hs = AFD_HS(w), ho = w ? 4 : 8; u8 *pi = (u8 *)p->out; u32 hc = *(u32 *)(pi + 8); u32 ready = 0; u8 *H = pi + AFD_PH(w);
         struct { u64 h; u32 ev; i32 st; } tmp[64]; if (hc > 64) hc = 64;
@@ -272,6 +311,7 @@ static int afd_pollfds(struct pollfd *pf, void **own, int max)
         switch (p->op) {
         case 5: case 6: p->s->pwant |= AFDE_RECV; break;
         case 3: p->s->pwant |= AFDE_ACCEPT; break;
+        case 32: if (p->accfd < 0) p->s->pwant |= AFDE_ACCEPT; else if (max > n) { pf[n] = (struct pollfd){ p->accfd, POLLIN, 0 }; own[n++] = p->s; } break;
         case 7: case 1: if (max > n) { pf[n] = (struct pollfd){ p->fd, POLLOUT, 0 }; own[n++] = p->s; } break;
         case 9: { int w = p->w32; u8 *pi = (u8 *)p->out, *H = pi + AFD_PH(w); u32 hc = *(u32 *)(pi + 8); if (hc > 64) hc = 64;
             for (u32 j = 0; j < hc; j++) { struct handle *sh = h_get(afd_ptr(H + j * AFD_HS(w), w)); struct afds *ss = afd_of(sh);
@@ -373,13 +413,17 @@ static NTSTATUS afd_ioctl2(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb
     switch (op) {
     case 0: {   /* BIND: AFD_BIND_DATA { ULONG ShareType; TRANSPORT_ADDRESS } */
         struct sockaddr_storage ss; socklen_t sl; if (il < 12 || afd_ta2sa(in + 4, &ss, &sl)) return 0xC000000D;
-        if (afd_setaf(h, s, ss.ss_family)) return 0xC0000141; fd = h->fd;
+        if (afd_setaf(h, s, ss.ss_family)) { if (afd_trace()) fprintf(stderr, "[afd] bind: family %d -> %d refused in state %d\n", s->af, ss.ss_family, s->state); return 0xC0000141; } fd = h->fd;
         if (*(u32 *)in == 1 && s->type == SOCK_DGRAM) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); }
-        if (bind(fd, (struct sockaddr *)&ss, sl) < 0) return afd_errst(errno);
+        { int br = bind(fd, (struct sockaddr *)&ss, sl), be = errno;
+          if (afd_trace()) { char hs[64] = "?"; u16 port = ss.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&ss)->sin6_port : ((struct sockaddr_in *)&ss)->sin_port;
+              inet_ntop(ss.ss_family, ss.ss_family == AF_INET6 ? (void *)&((struct sockaddr_in6 *)&ss)->sin6_addr : (void *)&((struct sockaddr_in *)&ss)->sin_addr, hs, sizeof hs);
+              fprintf(stderr, "[afd] bind fd=%d %s:%u share=%u -> %d errno %d\n", fd, hs, ntohs(port), *(u32 *)in, br, br ? be : 0); }
+          if (br < 0) return afd_errst(be); }
         s->state = s->state == AFDST_OPEN ? AFDST_BOUND : s->state;
         if (out && ol >= 12 + 14) { sl = sizeof ss; getsockname(fd, (struct sockaddr *)&ss, &sl); *(u32 *)out = *(u32 *)in; afd_sa2ta(out + 4, &ss, sl); }
         /* msafd stores IOSB.Information as Socket->TdiAddressHandle and NtClose()s it in closesocket: report no handle (0), never a byte count */
-        return afd_done(evt, iosb, 0, 0); }
+        return afd_done(h, evt, ctx, iosb, 0, 0); }
     case 1: case 49: {   /* CONNECT / SUPER_CONNECT: [BOOLEAN, (ULONG Root, ULONG Unknown)] TRANSPORT_ADDRESS */
         struct sockaddr_storage ss; socklen_t sl; u8 *ta = in + (op == 1 ? 12 : 4);
         if (afd_ta2sa(ta, &ss, &sl)) return 0xC000000D;
@@ -392,22 +436,30 @@ static NTSTATUS afd_ioctl2(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb
         if (afd_trace()) { char hs[64] = "?"; u16 port = ss.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&ss)->sin6_port : ((struct sockaddr_in *)&ss)->sin_port;
             inet_ntop(ss.ss_family, ss.ss_family == AF_INET6 ? (void *)&((struct sockaddr_in6 *)&ss)->sin6_addr : (void *)&((struct sockaddr_in *)&ss)->sin_addr, hs, sizeof hs);
             int ce = errno; fprintf(stderr, "[afd] connect fd=%d %s:%u -> %d errno %d\n", fd, hs, ntohs(port), r, r ? ce : 0); errno = ce; }
-        if (r == 0) { s->state = AFDST_CONNECTED; if (s->type == SOCK_STREAM) afd_connbound(fd, 0); return afd_done(evt, iosb, 0, 0); }
-        if (errno != EINPROGRESS) { s->connerr = afd_errst(errno); return afd_done(evt, iosb, s->connerr, 0); }
+        if (r == 0) { s->state = AFDST_CONNECTED; if (s->type == SOCK_STREAM) afd_connbound(fd, 0); return afd_done(h, evt, ctx, iosb, 0, 0); }
+        if (errno != EINPROGRESS) { s->connerr = afd_errst(errno); return afd_done(h, evt, ctx, iosb, s->connerr, 0); }
         s->state = AFDST_CONNECTING; p.op = 1; NTSTATUS qr = afd_queue(&p, iosb); if (qr == 0x103) s->connevt = evt; return qr; }
     case 2: {   /* START_LISTEN: { BOOLEAN UseSAN; ULONG Backlog; ... } */
         if (listen(fd, il >= 8 ? *(i32 *)(in + 4) : 16) < 0) return afd_errst(errno);
-        s->state = AFDST_LISTEN; return afd_done(evt, iosb, 0, 0); }
+        s->state = AFDST_LISTEN; return afd_done(h, evt, ctx, iosb, 0, 0); }
     case 3: {   /* WAIT_FOR_LISTEN: out AFD_RECEIVED_ACCEPT_DATA { ULONG Seq; TRANSPORT_ADDRESS } */
-        NTSTATUS st; u64 info; if (afd_try(&p, &st, &info)) return afd_done(evt, iosb, st, info);
+        NTSTATUS st; u64 info; if (afd_try(&p, &st, &info)) return afd_done(h, evt, ctx, iosb, st, info);
         return afd_queue(&p, iosb); }
     case 4: {   /* ACCEPT, issued on the LISTENING endpoint: AFD_ACCEPT_DATA { ULONG UseSAN; ULONG Seq; HANDLE ListenHandle = the new accept endpoint } */
         if (il < (w ? 12u : 16u)) return 0xC000000D;
         struct handle *nh = h_get(afd_ptr(in + 8, w)); struct afds *ns = afd_of(nh), *ls = s; u32 seq = *(u32 *)(in + 4); if (!ns) return 0xC0000008;
         for (int i = 0; i < ls->nacc; i++) if (ls->acc[i].seq == seq) {
             if (nh->fd >= 0) close(nh->fd); nh->fd = ls->acc[i].fd; ns->af = ls->acc[i].ss.ss_family; ns->type = SOCK_STREAM; ns->state = AFDST_CONNECTED;
-            ls->acc[i] = ls->acc[--ls->nacc]; ls->reported &= ~AFDE_ACCEPT; return afd_done(evt, iosb, 0, 0); }
+            ls->acc[i] = ls->acc[--ls->nacc]; ls->reported &= ~AFDE_ACCEPT; return afd_done(h, evt, ctx, iosb, 0, 0); }
         return 0xC000000D; }
+    case 32: {  /* SUPER_ACCEPT (AcceptEx): in = the caller's output buffer (ReceiveDataLength + LocalAddressLength + RemoteAddressLength),
+                   out = AFD_SUPER_ACCEPT_INFO { HANDLE AcceptHandle; ULONG ReceiveDataLength, LocalAddressLength, RemoteAddressLength } */
+        if (ol < (w ? 16u : 24u) || s->state != AFDST_LISTEN) return 0xC000000D;
+        u32 po = w ? 4 : 8; p.acch = afd_ptr(out, w); p.rdl = *(u32 *)(out + po); p.lal = *(u32 *)(out + po + 4); p.ral = *(u32 *)(out + po + 8); p.accfd = -1;
+        if ((u64)p.rdl + p.lal + p.ral > il || !afd_of(h_get(p.acch)) || h_get(p.acch) == h) return 0xC000000D;
+        p.b[0].p = in; p.b[0].n = il; p.nb = 1;
+        NTSTATUS st; u64 info; if (afd_try(&p, &st, &info)) return afd_done(h, evt, ctx, iosb, st, info);
+        return afd_queue(&p, iosb); }
     case 5: case 6: case 7: case 8: {   /* RECV / RECV_DATAGRAM / SEND / SEND_DATAGRAM: AFD_*_INFO { PAFD_WSABUF; ULONG count, AfdFlags, TdiFlags; ... } */
         if (il < (w ? 16u : 24u)) return 0xC000000D;
         afd_wsabufs(&p, in, w); p.afdflags = *(u32 *)(in + (w ? 8 : 12)); p.tdi = *(u32 *)(in + (w ? 12 : 16));
@@ -418,22 +470,26 @@ static NTSTATUS afd_ioctl2(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb
             p.sdata = malloc(p.slen + 1); u32 o = 0; for (int i = 0; i < p.nb; i++) { memcpy(p.sdata + o, p.b[i].p, p.b[i].n); o += p.b[i].n; }
             p.op = 7;
             if (op == 8) { u8 *ra = w ? (u8 *)(u64)*(u32 *)(in + 12 + 20 + 20) : *(u8 **)(in + 16 + 40 + 40);   /* TdiConnection.RemoteAddress */ if (ra && !afd_ta2sa(ra, &p.to, &p.tolen)) { p.hasto = 1; if (afd_setaf(h, s, p.to.ss_family) == 0) { fd = h->fd; p.fd = fd; } } }
-            if (s->shut_w) { free(p.sdata); return afd_done(evt, iosb, 0xC000020C, 0); }
+            if (s->shut_w) { free(p.sdata); return afd_done(h, evt, ctx, iosb, 0xC0000011, 0); }   /* END_OF_FILE: msafd -> WSAESHUTDOWN */
         }
-        NTSTATUS st; u64 info; if (afd_try(&p, &st, &info)) { free(p.sdata); return afd_done(evt, iosb, st, info); }
-        if (p.afdflags & 4) { free(p.sdata); return 0xC00000D8; }          /* AFD_IMMEDIATE: nonblocking socket */
+        NTSTATUS st; u64 info; if (afd_try(&p, &st, &info)) { free(p.sdata); return afd_done(h, evt, ctx, iosb, st, info); }
+        /* AFD_IMMEDIATE (nonblocking socket) fails a request that cannot finish now, unless it is also AFD_OVERLAPPED: afd.sys (read.c, write.c)
+           pends an overlapped request even on a nonblocking socket, as Windows does. Failing it made boost.asio's zero-byte WSARecv (async_wait
+           for readability, Battle.net's curl driver) complete at once with WSAEWOULDBLOCK, so the TLS handshake to account.battle.net/geoip
+           stalled after the client Finished until curl timed out ("Failed GeoIp: select/poll returned error"). */
+        if ((p.afdflags & 4) && !(p.afdflags & 2)) { free(p.sdata); return 0xC00000D8; }
         return afd_queue(&p, iosb); }
     case 9: {   /* SELECT: AFD_POLL_INFO { LARGE_INTEGER Timeout; ULONG HandleCount; ULONG_PTR Exclusive; AFD_HANDLE Handles[] } */
         i64 t = *(i64 *)in; p.out = (u64)in; if (in != out && out) { memcpy(out, in, il < ol ? il : ol); p.out = (u64)out; }
         if (t < 0) p.deadline = ntk_now100() + (-t); else if (t == 0) p.deadline = 0; else p.infinite = 1;
         p.infinite = t > 0; p.op = 9; NTSTATUS st; u64 info;
-        if (afd_try(&p, &st, &info)) return afd_done(evt, iosb, st, info);
+        if (afd_try(&p, &st, &info)) return afd_done(h, evt, ctx, iosb, st, info);
         return afd_queue(&p, iosb); }
     case 10: {  /* DISCONNECT: AFD_DISCONNECT_INFO { ULONG Type; LARGE_INTEGER Timeout } */
         u32 ty = il >= 4 ? *(u32 *)in : 1; int how = (ty & 3) == 3 ? SHUT_RDWR : (ty & 2) ? SHUT_RD : SHUT_WR; if (ty & 4) how = SHUT_RDWR;
         if (how != SHUT_RD) s->shut_w = 1; if (how != SHUT_WR) s->shut_r = 1;
         if (shutdown(fd, how) < 0 && errno != ENOTCONN) return afd_errst(errno);
-        return afd_done(evt, iosb, 0, 0); }
+        return afd_done(h, evt, ctx, iosb, 0, 0); }
     case 11: case 12: {  /* GET_SOCK_NAME / GET_PEER_NAME -> TRANSPORT_ADDRESS */
         struct sockaddr_storage ss; socklen_t sl = sizeof ss; int r = op == 11 ? getsockname(fd, (struct sockaddr *)&ss, &sl) : getpeername(fd, (struct sockaddr *)&ss, &sl);
         if (r < 0) return afd_errst(errno);
@@ -441,24 +497,27 @@ static NTSTATUS afd_ioctl2(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb
         u32 pre = op == 11 ? 4 : 0;
         if (ol < pre + 8 + (ss.ss_family == AF_INET6 ? 26 : 14)) return 0xC0000023;
         if (pre) *(u32 *)out = 0;
-        return afd_done(evt, iosb, 0, pre + afd_sa2ta(out + pre, &ss, sl)); }
+        return afd_done(h, evt, ctx, iosb, 0, pre + afd_sa2ta(out + pre, &ss, sl)); }
     case 13: {  /* GET_TDI_HANDLES: the endpoint stands in for both TDI objects (the TDI ioctls on it below are no-ops) */
         u64 me = I2H(h - htab); if (w && ol >= 8) { ((u32 *)out)[0] = (u32)me; ((u32 *)out)[1] = (u32)me; } else if (ol >= 16) { ((u64 *)out)[0] = me; ((u64 *)out)[1] = me; }
-        return afd_done(evt, iosb, 0, ol); }
+        return afd_done(h, evt, ctx, iosb, 0, ol); }
     case 14: case 30: {  /* SET_INFO / GET_INFO: AFD_INFO { ULONG Class; union (8 bytes at +8); ULONG Padding } */
         u32 cls = *(u32 *)in;
-        if (op == 14) return afd_done(evt, iosb, 0, 0);
+        if (op == 14) return afd_done(h, evt, ctx, iosb, 0, 0);
         if (ol < 24) return 0xC0000023;
         memcpy(out, in, il < ol ? il : ol); u8 *o = out + 8; memset(o, 0, 8);
         switch (cls) { case 0x06: *(u32 *)o = 65536; break; case 0x07: *(u32 *)o = 65536; break;
             case 0x11: { int n = 0; ioctl(fd, FIONREAD, &n); *(u32 *)o = n; } break; default: break; }
-        return afd_done(evt, iosb, 0, 24); }
-    case 15: if (ol >= 4) *(u32 *)out = s->ctxlen; return afd_done(evt, iosb, 0, 4);   /* GET_CONTEXT_SIZE */
-    case 16: { u32 n = s->ctxlen < ol ? s->ctxlen : ol; if (n) memcpy(out, s->ctx, n); return afd_done(evt, iosb, s->ctxlen > ol ? 0x80000005 : 0, n); }   /* GET_CONTEXT */
-    case 17: free(s->ctx); s->ctx = malloc(il + 1); memcpy(s->ctx, in, il); s->ctxlen = il; return afd_done(evt, iosb, 0, 0);   /* SET_CONTEXT */
+        return afd_done(h, evt, ctx, iosb, 0, 24); }
+    case 15: if (ol >= 4) *(u32 *)out = s->ctxlen; return afd_done(h, evt, ctx, iosb, 0, 4);   /* GET_CONTEXT_SIZE */
+    case 16: { u32 n = s->ctxlen < ol ? s->ctxlen : ol; if (n) memcpy(out, s->ctx, n);
+        /* the context starts with SOCK_SHARED_INFO, whose State afd.sys keeps current: msafd's SO_UPDATE_ACCEPT_CONTEXT / ConnectEx path reads it back */
+        if (n >= 4 && s->state == AFDST_CONNECTED && *(u32 *)out < 3) *(u32 *)out = 3;   /* SocketConnected */
+        return afd_done(h, evt, ctx, iosb, s->ctxlen > ol ? 0x80000005 : 0, n); }   /* GET_CONTEXT */
+    case 17: free(s->ctx); s->ctx = malloc(il + 1); memcpy(s->ctx, in, il); s->ctxlen = il; return afd_done(h, evt, ctx, iosb, 0, 0);   /* SET_CONTEXT */
     case 33: {  /* EVENT_SELECT: { HANDLE Event; ULONG Events } */
         s->evt = afd_ptr(in, w); s->evmask = *(u32 *)(in + (w ? 4 : 8)); s->latched = 0; s->reported = 0; if (s->evmask) { afd_event_update(h, s); afd_nev = 1; }
-        return afd_done(evt, iosb, 0, 0); }
+        return afd_done(h, evt, ctx, iosb, 0, 0); }
     case 34: {  /* ENUM_NETWORK_EVENTS: { HANDLE Event; ULONG PollEvents; NTSTATUS EventStatus[10] }. METHOD_NEITHER: msafd passes only the input
                    buffer (output NULL/0) and afd.sys AfdEnumEvents writes PollEvents/EventStatus back into it; EventStatus is indexed by FD_*_BIT. */
         u32 sz = w ? 48 : 52, po = w ? 4 : 8; u8 *o = il >= sz ? in : ol >= sz ? out : NULL; if (!o) return 0xC0000023;
@@ -466,11 +525,11 @@ static NTSTATUS afd_ioctl2(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb
         memset(o + po, 0, sz - po); *(u32 *)(o + po) = got;
         if (got & AFDE_CONNFAIL) *(i32 *)(o + po + 4 + 4 * 4) = (i32)s->connerr;   /* EventStatus[FD_CONNECT_BIT] */
         struct handle *e = ev ? h_get(ev) : NULL; if (e && e->type == H_EVENT) *ev_sig(e) = 0;
-        return afd_done(evt, iosb, 0, 0); }
+        return afd_done(h, evt, ctx, iosb, 0, 0); }
     case 45: put_iosb(iosb, 0x103, 0); return 0x103;   /* ADDRESS_LIST_CHANGE: never fires */
     case 18: case 19: case 20: case 21: case 26: case 27: case 28: case 29: case 35: case 42:   /* connect/disconnect data & options, defer accept, validate group */
-        return afd_done(evt, iosb, 0, 0);
-    case 22: case 23: case 24: case 25: case 41: return afd_done(evt, iosb, 0, 0);
+        return afd_done(h, evt, ctx, iosb, 0, 0);
+    case 22: case 23: case 24: case 25: case 41: return afd_done(h, evt, ctx, iosb, 0, 0);
     }
     if (afd_trace() || getenv("NT_UNIMPL")) fprintf(stderr, "[unimpl] afd ioctl op %u code %#x\n", op, code);
     return 0xC0000010;

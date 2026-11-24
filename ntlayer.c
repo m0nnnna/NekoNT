@@ -19,10 +19,13 @@ static __thread unsigned long alt_lo, alt_hi;   /* this thread's sigaltstack (SS
 #include <poll.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/uio.h>
 #include <sys/statvfs.h>
+#include <sys/file.h>
 #include <strings.h>
 #include <time.h>
 #include <ucontext.h>
@@ -172,6 +175,29 @@ static u64 zero_bits_limit(u64 zb)
 /* ---------------- PE mapping ---------------- */
 struct pe { u8 *base; u64 pref; u32 size; u32 entry; u16 subsys; u16 machine; u16 chars; u32 filesize; u16 dllchars; u64 stack_res, stack_com; u16 submaj, submin; };
 
+static u64 map_image_lim;   /* NtMapViewOfSection ZeroBits limit for the image being mapped (0 = none) */
+static void ntk_bp_install(const char *modname, u8 *base, u64 size);
+/* Apply base relocations to an image mapped at m (headers already copied) and set OptionalHeader.ImageBase to m, as the NT memory manager does
+   for a relocated SEC_IMAGE view. Returns 0 if the image has no relocation directory (cannot move). */
+static int img_reloc(void *m, u64 pref)
+{
+    u8 *nt = (u8 *)m + *(u32 *)((u8 *)m + 0x3c), *opt = nt + 24; int pe32 = *(u16 *)opt == 0x10b; u32 dd = pe32 ? 96 : 112;
+    u32 rrva = *(u32 *)(opt + dd + 5 * 8), rsz = *(u32 *)(opt + dd + 5 * 8 + 4);
+    if (!rrva || !rsz || (*(u16 *)(nt + 22) & 1)) return 0;   /* IMAGE_FILE_RELOCS_STRIPPED */
+    u64 delta = (u64)m - pref;
+    u8 *p = (u8 *)m + rrva, *end = p + rsz;
+    while (p + 8 <= end) {
+        u32 page = *(u32 *)p, blk = *(u32 *)(p + 4);
+        if (blk < 8) break;
+        for (u16 *e = (u16 *)(p + 8); (u8 *)(e + 1) <= p + blk; e++)
+            if ((*e >> 12) == 10) *(u64 *)((u8 *)m + page + (*e & 0xfff)) += delta;
+            else if ((*e >> 12) == 3) *(u32 *)((u8 *)m + page + (*e & 0xfff)) += (u32)delta;
+        p += blk;
+    }
+    if (pe32) *(u32 *)(opt + 28) = (u32)(u64)m; else *(u64 *)(opt + 24) = (u64)m;
+    return 1;
+}
+
 static u8 *map_image(int fd, struct pe *out, u64 force_base)
 {
     struct stat st; fstat(fd, &st);
@@ -185,35 +211,36 @@ static u8 *map_image(int fd, struct pe *out, u64 force_base)
     u32 dd = pe32 ? 96 : 112;   /* data directories */
     u64 pref = pe32 ? *(u32 *)(opt + 28) : *(u64 *)(opt + 24);
     u32 imgsz = *(u32 *)(opt + 56), hdrsz = *(u32 *)(opt + 60);
-    void *m = mmap((void *)(force_base ? force_base : pref), imgsz, PROT_READ | PROT_WRITE | PROT_EXEC,
+    /* a WoW64 caller (the wow64 thunk passes ZeroBits 0x7fffffff) cannot hold a view above 2GB: a PE32+ mapped as an image from a 32-bit
+       process (Battle.net reading BlizzardError.exe's resources) went to its 0x140000000 preference and the thunk truncated the base to
+       0x40000000 -> AV in ntdll32 on the first header read */
+    int lim = !force_base && map_image_lim && pref + imgsz > map_image_lim;
+    void *m = lim ? MAP_FAILED : mmap((void *)(force_base ? force_base : pref), imgsz, PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (m != (void *)(force_base ? force_base : pref)) {
         if (m != MAP_FAILED) munmap(m, imgsz);
-        m = pe32 ? low_mmap(imgsz, 0x80000000ull, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)   /* 32-bit images live below 2GB */
-                 : mmap(0, imgsz, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        m = pe32 || lim ? low_mmap(imgsz, lim ? map_image_lim : 0x80000000ull, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)   /* 32-bit images live below 2GB */
+                 : mmap(0, imgsz + 0x10000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED) { munmap(file, st.st_size); return NULL; }
+        /* relocated 64-bit images start on a 64K boundary like on Windows (mmap(0) gave 4K-aligned bases): Wow_loader.dll remaps itself as
+           64K-aligned pagefile views at base+RVA, and a view base is rounded down to 64K, so a 4K-aligned image base put every view of its
+           own code 0x6000 too low (SEGV at a garbage rip right after the remap) */
+        if (!(pe32 || lim)) { u64 a = (u64)m, al = (a + 0xffff) & ~0xffffull, isz = ((u64)imgsz + 0xfff) & ~0xfffull;
+            if (al > a) munmap(m, al - a); if (a + isz + 0x10000 > al + isz) munmap((void *)(al + isz), a + isz + 0x10000 - (al + isz)); m = (void *)al; }
     }
     memcpy(m, file, hdrsz);
     u8 *sec = opt + optsz;
     for (int i = 0; i < nsec; i++, sec += 40) {
         u32 vsz = *(u32 *)(sec + 8), va = *(u32 *)(sec + 12), rsz = *(u32 *)(sec + 16), ro = *(u32 *)(sec + 20);
-        if (ro && rsz) memcpy((u8 *)m + va, file + ro, rsz < vsz || !vsz ? rsz : vsz);
+        /* raw data is clipped to the PAGE-ROUNDED VirtualSize like Windows/Wine, not to VirtualSize itself: the file bytes between VirtualSize and the
+           end of the last page are visible. Wow.exe's .text ends at 0x3c70e5c with raw data to 0x3c71000; its encrypted last page carries keystream
+           there that Wow_loader's lazy decrypt turns into zeros, and the page hash then matches. Zero-filled instead, the decrypt left keystream in the
+           tail, the hash of exe page 0x3c71000 mismatched (WL+0x70007c) and the protection raised c00000e5 INTERNAL_ERROR 0x302 30 s later */
+        u32 vr = (vsz + 0xfff) & ~0xfffu, n = rsz < vr || !vsz ? rsz : vr;
+        if (ro < st.st_size && n > st.st_size - ro) n = st.st_size - ro;
+        if (ro && rsz && ro < st.st_size) memcpy((u8 *)m + va, file + ro, n);
     }
-    if (force_base) {
-        u64 delta = (u64)m - pref;
-        u32 rrva = *(u32 *)(opt + dd + 5 * 8), rsz = *(u32 *)(opt + dd + 5 * 8 + 4);
-        u8 *p = (u8 *)m + rrva, *end = p + rsz;
-        while (p < end) {
-            u32 page = *(u32 *)p, blk = *(u32 *)(p + 4);
-            if (!blk) break;
-            for (u16 *e = (u16 *)(p + 8); (u8 *)e < p + blk; e++)
-                if ((*e >> 12) == 10) *(u64 *)((u8 *)m + page + (*e & 0xfff)) += delta;
-                else if ((*e >> 12) == 3) *(u32 *)((u8 *)m + page + (*e & 0xfff)) += (u32)delta;
-            p += blk;
-        }
-        if (pe32) *(u32 *)((u8 *)m + (nt - file) + 24 + 28) = (u32)(u64)m;
-        else *(u64 *)((u8 *)m + (nt - file) + 24 + 24) = (u64)m;
-    }
+    if (force_base) img_reloc(m, pref);
     resv_add((u64)m, (imgsz + 0xfff) & ~0xfffull);
     out->base = m; out->pref = pref; out->size = imgsz;
     out->entry = *(u32 *)(opt + 16);
@@ -226,17 +253,97 @@ static u8 *map_image(int fd, struct pe *out, u64 force_base)
     munmap(file, st.st_size);
     return m;
 }
+
+/* Fake SCM: no services.exe/RPC here, so patch sechost.dll's service API (advapi32 forwards to it) to answer "every service exists and is RUNNING".
+   Battle.net's installer refuses to run unless Secondary Logon (seclogon) is up. The patch is applied to the mapped image before ntdll relocates it. */
+static void patch_sechost(u8 *m, int is64)
+{
+#define B(...) (const u8[]){ __VA_ARGS__ }
+    struct stub { const char *name; const u8 *c64; int n64; const u8 *c32; int n32; };
+    static const u8 z_64[] = { 0x31,0xC0, 0xC3 }, z12_32[] = { 0x31,0xC0, 0xC2,0x0C,0 };   /* WinVerifyTrust(Ex): ERROR_SUCCESS */
+    static const u8 h1_64[] = { 0xB8,1,0,0,0x5C, 0xC3 }, h2_64[] = { 0xB8,2,0,0,0x5C, 0xC3 }, one_64[] = { 0xB8,1,0,0,0, 0xC3 };
+    static const u8 h1_32[] = { 0xB8,1,0,0,0x5C, 0xC2,0x0C,0 }, h2_32[] = { 0xB8,2,0,0,0x5C, 0xC2,0x0C,0 }, close_32[] = { 0xB8,1,0,0,0, 0xC2,4,0 }, start_32[] = { 0xB8,1,0,0,0, 0xC2,0x0C,0 };
+    static const u8 qss_64[] = { 0x31,0xC0, 0x48,0x89,0x42,0x08, 0x48,0x89,0x42,0x10, 0x89,0x42,0x18, 0xC7,0x02,0x20,0,0,0, 0xC7,0x42,0x04,4,0,0,0, 0xC7,0x42,0x08,1,0,0,0, 0xB8,1,0,0,0, 0xC3 };
+    static const u8 qsx_64[] = { 0x31,0xC0, 0x49,0x89,0x40,0x08, 0x49,0x89,0x40,0x10, 0x49,0x89,0x40,0x18, 0x41,0x89,0x40,0x20, 0x41,0xC7,0x00,0x20,0,0,0, 0x41,0xC7,0x40,0x04,4,0,0,0, 0x41,0xC7,0x40,0x08,1,0,0,0,
+                                  0x48,0x8B,0x4C,0x24,0x28, 0x48,0x85,0xC9, 0x74,0x06, 0xC7,0x01,0x24,0,0,0, 0xB8,1,0,0,0, 0xC3 };
+    /* QUERY_SERVICE_CONFIG: type WIN32_SHARE, start DEMAND, every string (BinaryPathName, LoadOrderGroup, Dependencies, ServiceStartName,
+       DisplayName) -> an empty string right after the struct, like the real SCM (never NULL: Battle.net Agent.exe builds std::wstrings from
+       lpBinaryPathName/lpServiceStartName/lpDisplayName and crashed on NULL at exe+0xd5f7). Needs 0x48 (x64) / 0x28 (x86) bytes; smaller ->
+       ERROR_INSUFFICIENT_BUFFER (gs:[0x68] / fs:[0x34]) with *pcbBytesNeeded set */
+    static const u8 qsc_64[] = { 0x4D,0x85,0xC9,0x74,0x07,0x41,0xC7,0x01,0x48,0x00,0x00,0x00,0x41,0x83,0xF8,0x48,0x72,0x38,0x31,0xC0,0x48,0x89,0x42,0x08,0x48,0x8D,0x4A,0x40,0x48,0x89,0x01,
+                                  0x48,0x89,0x4A,0x10,0x48,0x89,0x4A,0x18,0x48,0x89,0x42,0x20,0x48,0x89,0x4A,0x28,0x48,0x89,0x4A,0x30,0x48,0x89,0x4A,0x38,0xC7,0x02,0x20,0x00,0x00,0x00,
+                                  0xC7,0x42,0x04,0x03,0x00,0x00,0x00,0xB8,0x01,0x00,0x00,0x00,0xC3,0x65,0xC7,0x04,0x25,0x68,0x00,0x00,0x00,0x7A,0x00,0x00,0x00,0x31,0xC0,0xC3 };
+    static const u8 qsc_32[] = { 0x8B,0x4C,0x24,0x10,0x85,0xC9,0x74,0x06,0xC7,0x01,0x28,0x00,0x00,0x00,0x83,0x7C,0x24,0x0C,0x28,0x72,0x35,0x8B,0x54,0x24,0x08,0x31,0xC0,0x89,0x42,0x08,
+                                  0x8D,0x4A,0x24,0x89,0x01,0x89,0x4A,0x0C,0x89,0x4A,0x10,0x89,0x42,0x14,0x89,0x4A,0x18,0x89,0x4A,0x1C,0x89,0x4A,0x20,0xC7,0x02,0x20,0x00,0x00,0x00,
+                                  0xC7,0x42,0x04,0x03,0x00,0x00,0x00,0xB8,0x01,0x00,0x00,0x00,0xC2,0x10,0x00,0x64,0xC7,0x05,0x34,0x00,0x00,0x00,0x7A,0x00,0x00,0x00,0x31,0xC0,0xC2,0x10,0x00 };
+    static const u8 qss_32[] = { 0x8B,0x54,0x24,0x08, 0x31,0xC0, 0x89,0x42,0x08, 0x89,0x42,0x0C, 0x89,0x42,0x10, 0x89,0x42,0x14, 0x89,0x42,0x18, 0xC7,0x02,0x20,0,0,0, 0xC7,0x42,0x04,4,0,0,0, 0xC7,0x42,0x08,1,0,0,0, 0xB8,1,0,0,0, 0xC2,8,0 };
+    static const u8 qsx_32[] = { 0x8B,0x54,0x24,0x0C, 0x31,0xC0, 0x89,0x42,0x08, 0x89,0x42,0x0C, 0x89,0x42,0x10, 0x89,0x42,0x14, 0x89,0x42,0x18, 0x89,0x42,0x1C, 0x89,0x42,0x20, 0xC7,0x02,0x20,0,0,0, 0xC7,0x42,0x04,4,0,0,0, 0xC7,0x42,0x08,1,0,0,0,
+                                  0x8B,0x4C,0x24,0x14, 0x85,0xC9, 0x74,0x06, 0xC7,0x01,0x24,0,0,0, 0xB8,1,0,0,0, 0xC2,0x14,0 };
+    /* OpenServiceW("RpcSs") -> NULL, ERROR_SERVICE_DOES_NOT_EXIST; every other name -> handle 0x5C000002. Nothing serves combase's
+       ncalrpc "irpcss" endpoint, and its RPCSS_CALL loop (combase/rpc.c) retries forever while start_rpcss() sees RpcSs RUNNING: Battle.net's
+       CoCreateInstance of an unregistered CLSID spun 32k times on \pipe\lrpc\irpcss until the 32-bit stack overflowed (SEGV, exit). */
+    static const u8 osw_64[] = { 0x48,0x85,0xD2, 0x74,0x29, 0x81,0x3A,0x52,0,0x70,0, 0x75,0x21, 0x81,0x7A,4,0x63,0,0x53,0, 0x75,0x18, 0x81,0x7A,8,0x73,0,0,0, 0x75,0x0F,
+                                  0x65,0xC7,4,0x25,0x68,0,0,0,0x24,4,0,0, 0x31,0xC0, 0xC3, 0xB8,2,0,0,0x5C, 0xC3 };
+    static const u8 osw_32[] = { 0x8B,0x4C,0x24,8, 0x85,0xC9, 0x74,0x2A, 0x81,0x39,0x52,0,0x70,0, 0x75,0x22, 0x81,0x79,4,0x63,0,0x53,0, 0x75,0x19, 0x81,0x79,8,0x73,0,0,0, 0x75,0x10,
+                                  0x64,0xC7,5,0x34,0,0,0,0x24,4,0,0, 0x31,0xC0, 0xC2,0x0C,0, 0xB8,2,0,0,0x5C, 0xC2,0x0C,0 };
+    /* GetUserNameA/W -> "Default" (matches USERNAME/USERPROFILE). advapi32's real one goes TokenUser -> LookupAccountSid -> \pipe\lsarpc,
+       which has no server here (RPC_S_SERVER_UNAVAILABLE). rsaenh's CPAcquireContext calls GetUserNameA even for CRYPT_VERIFYCONTEXT, so every
+       CryptAcquireContext -> crypt32 CryptMsg decode -> CryptQueryObject(PKCS7_SIGNED_EMBED) failed (CRYPT_E_NO_MATCH): Battle.net setup's
+       signer-name check on Agent.exe ("Code sign verification failed for Agent, err=5"). Too small -> *pcch=8, ERROR_INSUFFICIENT_BUFFER. */
+    static const u8 gua_64[] = { 0x83,0x3A,8, 0xC7,2,8,0,0,0, 0x72,0x13, 0x48,0xB8,'D','e','f','a','u','l','t',0, 0x48,0x89,1, 0xB8,1,0,0,0, 0xC3, 0x65,0xC7,4,0x25,0x68,0,0,0,0x7A,0,0,0, 0x31,0xC0, 0xC3 };
+    static const u8 guw_64[] = { 0x83,0x3A,8, 0xC7,2,8,0,0,0, 0x72,0x21, 0x48,0xB8,'D',0,'e',0,'f',0,'a',0, 0x48,0x89,1, 0x48,0xB8,'u',0,'l',0,'t',0,0,0, 0x48,0x89,0x41,8, 0xB8,1,0,0,0, 0xC3,
+                                  0x65,0xC7,4,0x25,0x68,0,0,0,0x7A,0,0,0, 0x31,0xC0, 0xC3 };
+    static const u8 gua_32[] = { 0x8B,0x4C,0x24,4, 0x8B,0x54,0x24,8, 0x83,0x3A,8, 0xC7,2,8,0,0,0, 0x72,0x15, 0xC7,1,'D','e','f','a', 0xC7,0x41,4,'u','l','t',0, 0xB8,1,0,0,0, 0xC2,8,0,
+                                  0x64,0xC7,5,0x34,0,0,0,0x7A,0,0,0, 0x31,0xC0, 0xC2,8,0 };
+    static const u8 guw_32[] = { 0x8B,0x4C,0x24,4, 0x8B,0x54,0x24,8, 0x83,0x3A,8, 0xC7,2,8,0,0,0, 0x72,0x23, 0xC7,1,'D',0,'e',0, 0xC7,0x41,4,'f',0,'a',0, 0xC7,0x41,8,'u',0,'l',0, 0xC7,0x41,0xC,'t',0,0,0,
+                                  0xB8,1,0,0,0, 0xC2,8,0, 0x64,0xC7,5,0x34,0,0,0,0x7A,0,0,0, 0x31,0xC0, 0xC2,8,0 };
+#define S(a) a, sizeof a
+    static const struct stub st[] = {
+        { "WinVerifyTrust", S(z_64), S(z12_32) }, { "WinVerifyTrustEx", S(z_64), S(z12_32) },
+        { "GetUserNameA", S(gua_64), S(gua_32) }, { "GetUserNameW", S(guw_64), S(guw_32) },
+        { "OpenSCManagerW", S(h1_64), S(h1_32) }, { "OpenSCManagerA", S(h1_64), S(h1_32) },
+        { "OpenServiceW", S(osw_64), S(osw_32) }, { "OpenServiceA", S(h2_64), S(h2_32) },
+        { "CloseServiceHandle", S(one_64), S(close_32) },
+        { "StartServiceW", S(one_64), S(start_32) }, { "StartServiceA", S(one_64), S(start_32) },
+        { "QueryServiceConfigW", S(qsc_64), S(qsc_32) }, { "QueryServiceConfigA", S(qsc_64), S(qsc_32) },
+        { "QueryServiceStatus", S(qss_64), S(qss_32) }, { "QueryServiceStatusEx", S(qsx_64), S(qsx_32) },
+    };
+#undef S
+#undef B
+    u8 *nt = m + *(u32 *)(m + 0x3c), *opt = nt + 24; u32 dd = is64 ? 112 : 96;
+    u32 erva = *(u32 *)(opt + dd), esz = *(u32 *)(opt + dd + 4), rrva = *(u32 *)(opt + dd + 40), rsz = *(u32 *)(opt + dd + 44); if (!erva) return;
+    u8 *ex = m + erva; u32 nf = *(u32 *)(ex + 20), nn = *(u32 *)(ex + 24); u32 *fn = (u32 *)(m + *(u32 *)(ex + 28)), *nm = (u32 *)(m + *(u32 *)(ex + 32)); u16 *od = (u16 *)(m + *(u32 *)(ex + 36));
+    for (u32 i = 0; i < nn; i++) {
+        const char *en = (const char *)m + nm[i];
+        for (size_t k = 0; k < sizeof st / sizeof st[0]; k++) if (!strcmp(en, st[k].name)) {
+            u32 rva = fn[od[i]]; if (rva >= erva && rva < erva + esz) continue;   /* forwarder */
+            u32 next = ~0u; for (u32 j = 0; j < nf; j++) if (fn[j] > rva && fn[j] < next) next = fn[j];
+            const u8 *c = is64 ? st[k].c64 : st[k].c32; int n = is64 ? st[k].n64 : st[k].n32;
+            if ((u64)next - rva < (u64)n) { fprintf(stderr, "[scm] %s too small to patch\n", en); continue; }
+            memcpy(m + rva, c, n);
+            for (u8 *p = m + rrva, *end = p + rsz; p + 8 <= end && *(u32 *)(p + 4); p += *(u32 *)(p + 4))   /* drop relocs inside the stub */
+                for (u16 *e = (u16 *)(p + 8); (u8 *)e < p + *(u32 *)(p + 4); e++) { u32 r = *(u32 *)p + (*e & 0xfff); if (r + 8 > rva && r < rva + n) *e = 0; }
+        }
+    }
+}
+
 /* Apply per-section page protections like the NT memory manager does for SEC_IMAGE views. map_image leaves everything RWX;
    mozglue's patched BaseThreadInitThunk replaces any thread start routine whose page isn't exactly PAGE_EXECUTE_READ with a
    no-op, which silently killed every ntdll thread-pool worker (RtlpWorkerThreadProc) and hung msafd's nonblocking connect. */
-static void img_secprot(u8 *m)
+static void img_secprot_w(u8 *m, int wonly);
+static void img_secprot(u8 *m) { img_secprot_w(m, 0); }
+/* wonly: a relocated image -- ntdll's LdrpSetProtection makes the non-writable sections RW for the fixups and restores them afterwards, but never touches
+   writable ones, which stayed RWX. V8's OS::SetDataReadOnly (VirtualProtect(PAGE_READONLY) of its page-aligned flag block in .data) CHECKs the old
+   protection is PAGE_READWRITE: every relocated libcef.dll process (CEF renderer/GPU/utility) died in a ud2. */
+static void img_secprot_w(u8 *m, int wonly)
 {
     u8 *nt = m + *(u32 *)(m + 0x3c), *opt = nt + 24, *sec = opt + *(u16 *)(nt + 20);
     u16 nsec = *(u16 *)(nt + 6); u32 hdrsz = *(u32 *)(opt + 60);
-    mprotect(m, (hdrsz + 0xfff) & ~0xfffu, PROT_READ);
+    if (!wonly) mprotect(m, (hdrsz + 0xfff) & ~0xfffu, PROT_READ);
     for (int i = 0; i < nsec; i++, sec += 40) {
         u32 vsz = *(u32 *)(sec + 8), va = *(u32 *)(sec + 12), rsz = *(u32 *)(sec + 16), ch = *(u32 *)(sec + 36);
         u32 sz = vsz ? vsz : rsz; if (!sz || (va & 0xfff)) continue;
+        if (wonly && !(ch & 0x80000000)) continue;
         int p = ((ch & 0x40000000) ? PROT_READ : 0) | ((ch & 0x80000000) ? PROT_READ | PROT_WRITE : 0) | ((ch & 0x20000000) ? PROT_READ | PROT_EXEC : 0);
         mprotect(m + va, (sz + 0xfff) & ~0xfffu, p ? p : PROT_READ);
     }
@@ -283,7 +390,7 @@ enum { H_NONE, H_FILE, H_DIR, H_SECTION, H_EVENT, H_KEY, H_PROCESS, H_THREAD, H_
    whose process is gone is treated as abandoned: the next wait takes ownership and returns STATUS_ABANDONED_WAIT_0 + index. */
 struct mstate { u64 owner; int count; int pad; };
 static u64 mut_me(void) { u64 t; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(t)); return (u64)getpid() << 32 | (u32)t; }
-struct handle { int type; int fd; char path[512]; u32 attrs; u8 *base; struct pe pe; int signaled; char **dnames; int dn, dpos; char dpat[260]; int dstarted; int pid, ctl, exited; u32 exit_status; u64 child_peb; int inherit; int delete_on_close; u64 secsize; int secanon; int *sigp; int async; u64 iocp, iocp_key; int imptoken; int fdsock; struct mstate *ms; void *rk_hive; u32 rk_cell, rk_gen; };
+struct handle { int type; int fd; char path[512]; u32 attrs; u8 *base; struct pe pe; int signaled; char **dnames; int dn, dpos; char dpat[260]; int dstarted; int pid, ctl, exited; u32 exit_status; u64 child_peb; int inherit; int delete_on_close; u64 secsize; int secanon; int *sigp; int async; u64 iocp, iocp_key; int imptoken; int fdsock; struct mstate *ms; void *rk_hive; u32 rk_cell, rk_gen; u32 gacc; int gaccv, nodacl; int skipcp; int xpl, pnowait; };
 #define MAXH 32768
 #define INJ_BASE 24576  /* handle indices >= INJ_BASE are chosen by a parent that duplicates an object into this process (see inject_handle) */
 #define H_RESV 15       /* injected slot reserved by the parent (written into this process's htab with process_vm_writev) until its inj_msg is drained */
@@ -352,12 +459,21 @@ static int h_alloc(int type)
 }
 #define H2I(h) ((int)((h) >> 2))
 #define I2H(i) ((u64)(i) << 2)
+/* A real handle to this process (NtOpenProcess on our own pid, NtDuplicateObject of NtCurrentProcess()) is an H_PROCESS entry whose pid is
+   our own; h_get maps it to the pseudo-handle slot so every "is it us?" check (htab[MAXH-1]) treats it as self, as Windows does. NtClose
+   frees the entry by index. */
+static pid_t h_mypid_v;
+static inline pid_t h_mypid(void) { if (!h_mypid_v) h_mypid_v = getpid(); return h_mypid_v; }
+static inline int h_is_selfproc(int i) { return i > 0 && i < MAXH - 2 && htab[i].type == H_PROCESS && htab[i].pid > 0 && htab[i].pid == h_mypid(); }
 static struct handle *h_get(u64 h)
 {
     if (h == (u64)-1) { return &htab[MAXH - 1]; }
     if (h == (u64)-2) { return &htab[MAXH - 2]; }
-    int i = H2I(h); if (i >= INJ_BASE && i < MAXH - 2 && (htab[i].type == H_NONE || htab[i].type == H_RESV) && fdsock_in >= 0) drain_injected();
-    if (i <= 0 || i >= MAXH - 2 || htab[i].type == H_NONE || htab[i].type == H_RESV) return NULL; return &htab[i];
+    int i = H2I(h); if (i >= INJ_BASE && i < MAXH - 2 && fdsock_in >= 0) { int t = __atomic_load_n(&htab[i].type, __ATOMIC_ACQUIRE);
+        if (t == H_NONE || t == H_RESV) drain_injected();
+        /* H_RESV: the parent has sent (or is sending) this one and inj_drainer may be mid-install: wait for it (bounded: a dead parent) */
+        for (int w = 0; w < 2000 && __atomic_load_n(&htab[i].type, __ATOMIC_ACQUIRE) == H_RESV; w++) { struct timespec ts = { 0, 100000 }; nanosleep(&ts, NULL); drain_injected(); } }
+    if (i <= 0 || i >= MAXH - 2 || htab[i].type == H_NONE || htab[i].type == H_RESV) return NULL; if (h_is_selfproc(i)) return &htab[MAXH - 1]; return &htab[i];
 }
 
 /* ---------------- NT struct helpers ---------------- */
@@ -376,12 +492,13 @@ static int resolve_ci(const char *root, const char *ntpath, char *out, size_t ou
     char tmp[1024]; snprintf(tmp, sizeof tmp, "%s", ntpath);
     for (char *tok = strtok(tmp, "\\/"); tok; tok = strtok(NULL, "\\/")) {
         if (!*tok || !strcmp(tok, ".")) continue;
-        char probe[1400]; snprintf(probe, sizeof probe, "%s/%s", cur, tok);
+        const char *sep = cur[0] && cur[strlen(cur) - 1] == '/' ? "" : "/";   /* a drive rooted at host '/' (Z:) */
+        char probe[1400]; snprintf(probe, sizeof probe, "%s%s%s", cur, sep, tok);
         struct stat st;
         if (stat(probe, &st) == 0) { snprintf(cur, sizeof cur, "%s", probe); continue; }
         DIR *d = opendir(cur); int found = 0;
-        if (d) { struct dirent *e; while ((e = readdir(d))) if (!strcasecmp(e->d_name, tok)) { char t2[1024]; snprintf(t2, sizeof t2, "%s/%s", cur, e->d_name); snprintf(cur, sizeof cur, "%s", t2); found = 1; break; } closedir(d); }
-        if (!found) { snprintf(out, outsz, "%s/%s", cur, tok); return -1; }
+        if (d) { struct dirent *e; while ((e = readdir(d))) if (!strcasecmp(e->d_name, tok)) { char t2[1024]; snprintf(t2, sizeof t2, "%s%s%s", cur, sep, e->d_name); snprintf(cur, sizeof cur, "%s", t2); found = 1; break; } closedir(d); }
+        if (!found) { snprintf(out, outsz, "%s%s%s", cur, sep, tok); return -1; }
     }
     snprintf(out, outsz, "%s", cur);
     return 0;
@@ -389,16 +506,71 @@ static int resolve_ci(const char *root, const char *ntpath, char *out, size_t ou
 
 /* NT_DXVK=1 (opt-in, ours): C:\Windows\system32\<x>.dll and SysWOW64\<x>.dll resolve to <sysroot>/dxvk/{x64,i386}/<x>.dll when that file exists
    (mksysroot.py links Proton-GE's DXVK d3d9/dxgi/d3d11/d3d10core/d3d8 there). Unset: the wined3d DLLs in the image stay the default. */
+static int dxvk_on = -1;   /* cached NT_DXVK; reset by the child auto-DXVK decision in main */
 static int dxvk_redirect(const char *rel, char *out, size_t outsz)
 {
-    static int on = -1; if (on < 0) { const char *e = getenv("NT_DXVK"); on = e && *e && strcmp(e, "0"); }
-    if (!on) return 0;
+    if (dxvk_on < 0) { const char *e = getenv("NT_DXVK"); dxvk_on = e && *e && strcmp(e, "0"); }
+    if (!dxvk_on) return 0;
     while (*rel == '\\' || *rel == '/') rel++;
     const char *arch = !strncasecmp(rel, "windows\\system32\\", 17) ? "x64" : !strncasecmp(rel, "windows\\syswow64\\", 17) ? "i386" : NULL;
     if (!arch || strpbrk(rel + 17, "\\/") || strlen(rel + 17) > 64) return 0;
     char f[80]; int i; for (i = 0; rel[17 + i]; i++) f[i] = tolower((unsigned char)rel[17 + i]); f[i] = 0;
     snprintf(out, outsz, "%s/dxvk/%s/%s", sysroot, arch, f);
     return access(out, F_OK) == 0;
+}
+/* Drive letters, Wine-style. C: is always <sysroot>/c. Any other letter maps onto a host directory through NT_DRIVE_<L>=/host/dir (env wins,
+   e.g. the manager's portable-app D:) or the symlink <sysroot>/dosdevices/<l>: -> /host/dir. A letter exists only while its target is a
+   directory, and an unmapped letter resolves to nothing (it used to fall through to C:). drv_seed() runs once per process: a new dosdevices/
+   gets z: -> / (the host root), and every block-device mount under /media, /run/media or /mnt gets the next free letter from E: (D: is left to
+   NT_DRIVE_D) the first time it is seen (dosdevices/.seen, so a link the user deletes stays deleted; dosdevices/.noauto turns this off).
+   NT_HOSTDRIVES=0 ignores dosdevices entirely (only C: and NT_DRIVE_* letters exist). */
+static char drv_root[26][512]; static u32 drv_mask; static dev_t drv_dev[26]; static time_t drv_loaded;
+static int hostdrv_off(void) { const char *e = getenv("NT_HOSTDRIVES"); return e && *e == '0'; }
+static void drv_load(void)
+{
+    u32 m = 0;
+    for (int i = 0; i < 26; i++) {
+        char r[512] = ""; const char *e;
+        if (i == 2) snprintf(r, sizeof r, "%s/c", sysroot);
+        else { char ev[16]; snprintf(ev, sizeof ev, "NT_DRIVE_%c", 'A' + i); e = getenv(ev);
+            if (e && *e) snprintf(r, sizeof r, "%s", e);
+            else if (!hostdrv_off()) { char ln[1100], t[500]; snprintf(ln, sizeof ln, "%s/dosdevices/%c:", sysroot, 'a' + i); ssize_t k = readlink(ln, t, sizeof t - 1);
+                if (k > 0) { t[k] = 0; if (t[0] == '/') snprintf(r, sizeof r, "%s", t); else snprintf(r, sizeof r, "%s/dosdevices/%s", sysroot, t); } } }
+        struct stat st; if (r[0] && stat(r, &st) == 0 && S_ISDIR(st.st_mode)) { m |= 1u << i; drv_dev[i] = st.st_dev; } else r[0] = 0;
+        memcpy(drv_root[i], r, sizeof r);
+    }
+    drv_mask = m; drv_loaded = time(NULL);
+}
+static int drv_letter(const char *p) { int c = toupper((unsigned char)p[0]); return c >= 'A' && c <= 'Z' && p[1] == ':' ? c - 'A' : -1; }
+/* the drive letter of an NT path (\??\X:..., X:...), -1 if none */
+static int nt_drive_of(const char *nt) { if (!strncmp(nt, "\\??\\", 4)) nt += 4; else if (!strncasecmp(nt, "\\DosDevices\\", 12)) nt += 12; return drv_letter(nt); }
+static void drv_seed(void)
+{
+    char dd[1100], f[1200]; snprintf(dd, sizeof dd, "%s/dosdevices", sysroot);
+    if (hostdrv_off()) return;
+    if (mkdir(dd, 0755) == 0) { snprintf(f, sizeof f, "%s/z:", dd); if (symlink("/", f)) {} }
+    snprintf(f, sizeof f, "%s/.noauto", dd); if (access(f, F_OK) == 0) return;
+    FILE *mi = fopen("/proc/self/mountinfo", "r"); if (!mi) return;
+    snprintf(f, sizeof f, "%s/.lock", dd); int lk = open(f, O_RDWR | O_CREAT | O_CLOEXEC, 0644); if (lk >= 0) flock(lk, LOCK_EX);
+    char seen[16384] = ""; snprintf(f, sizeof f, "%s/.seen", dd); { FILE *sf = fopen(f, "r"); if (sf) { size_t k = fread(seen, 1, sizeof seen - 1, sf); seen[k] = 0; fclose(sf); } }
+    char line[2048];
+    while (fgets(line, sizeof line, mi)) {
+        char mp[1024], fs[64], src[512]; char *dash = strstr(line, " - "); if (!dash) continue;
+        if (sscanf(line, "%*s %*s %*s %*s %1023s", mp) != 1 || sscanf(dash + 3, "%63s %511s", fs, src) != 2) continue;
+        if (strncmp(src, "/dev/", 5) || !strcmp(fs, "squashfs") || !strncmp(src, "/dev/loop", 9)) continue;
+        if (strncmp(mp, "/media/", 7) && strncmp(mp, "/run/media/", 11) && strncmp(mp, "/mnt/", 5) && strcmp(mp, "/mnt")) continue;
+        char host[1024]; int o = 0; for (char *s = mp; *s && o < (int)sizeof host - 1; s++) {   /* mountinfo octal escapes (\040 = space) */
+            if (s[0] == '\\' && s[1] >= '0' && s[1] <= '3' && s[2] >= '0' && s[2] <= '7' && s[3] >= '0' && s[3] <= '7') { host[o++] = (char)((s[1] - '0') * 64 + (s[2] - '0') * 8 + (s[3] - '0')); s += 3; }
+            else host[o++] = *s; } host[o] = 0;
+        char key[1100]; snprintf(key, sizeof key, "\n%s\n", host); char ws[16400]; snprintf(ws, sizeof ws, "\n%s", seen); if (strstr(ws, key)) continue;
+        drv_load(); int have = 0, free_l = -1;
+        for (int i = 0; i < 26; i++) { char ln[1200], t[600]; snprintf(ln, sizeof ln, "%s/%c:", dd, 'a' + i); ssize_t k = readlink(ln, t, sizeof t - 1);
+            if (k > 0) { t[k] = 0; if (!strcmp(t, host)) have = 1; }
+            else if (free_l < 0 && i >= 4 && i < 25 && !(drv_mask & 1u << i) && access(ln, F_OK) != 0) free_l = i; }
+        if (!have && free_l >= 0) { char ln[1200]; snprintf(ln, sizeof ln, "%s/%c:", dd, 'a' + free_l); if (symlink(host, ln)) {} }
+        size_t sl = strlen(seen); if (sl + strlen(host) + 2 < sizeof seen) { snprintf(seen + sl, sizeof seen - sl, "%s\n", host); FILE *sf = fopen(f, "w"); if (sf) { fputs(seen, sf); fclose(sf); } }
+    }
+    fclose(mi); if (lk >= 0) close(lk);
 }
 static int nt_to_host(const char *nt, char *out, size_t outsz)
 {
@@ -407,18 +579,30 @@ static int nt_to_host(const char *nt, char *out, size_t outsz)
     if (!strncmp(p, "\\??\\", 4)) p += 4;
     else if (!strncmp(p, "\\SystemRoot\\", 12)) { char t[1024]; snprintf(t, sizeof t, "windows\\%s", p + 12); if (dxvk_redirect(t, out, outsz)) return 0; return resolve_ci(root, t, out, outsz); }
     else if (!strncasecmp(p, "\\DosDevices\\", 12)) p += 12;
-    if (p[0] && p[1] == ':') {   /* NT_DRIVE_<letter>=/host/dir maps another drive letter onto a host directory (C: stays the sysroot) */
-        char ev[16]; snprintf(ev, sizeof ev, "NT_DRIVE_%c", p[0] >= 'a' && p[0] <= 'z' ? p[0] - 32 : p[0]);
-        const char *hd = getenv(ev); if (hd && *hd && ev[9] != 'C') snprintf(root, sizeof root, "%s", hd);
+    int L = drv_letter(p);
+    if (L >= 0) {
+        if (!drv_loaded || (!(drv_mask & 1u << L) && time(NULL) - drv_loaded >= 2)) drv_load();   /* a disk mounted / a link made after start */
+        if (!(drv_mask & 1u << L)) { if (outsz) out[0] = 0; return -1; }
         p += 2;
-        if (!hd || !*hd || ev[9] == 'C') { if (dxvk_redirect(p, out, outsz)) return 0; }
+        if (L == 2) { if (dxvk_redirect(p, out, outsz)) return 0; }
+        else snprintf(root, sizeof root, "%s", drv_root[L]);
     }
     return resolve_ci(root, p, out, outsz);
+}
+/* volume device of a drive: \Device\HarddiskVolume<N>, C:=1 D:=2 .. Z:=24 (A:=25, B:=26) */
+static int drv_volno(int L) { return L >= 2 ? L - 1 : 25 + L; }
+static int drv_of_volno(int n) { return n >= 1 && n <= 24 ? n + 1 : n == 25 || n == 26 ? n - 25 : -1; }
+/* "\Device\HarddiskVolume<N>" + the path after the drive letter of an NT/DOS path (no letter: C:) */
+static void nt_device_path(const char *nt, char *out, size_t outsz)
+{
+    const char *p = nt; if (!strncmp(p, "\\??\\", 4)) p += 4; int L = drv_letter(p); if (L >= 0) p += 2; else L = 2;
+    snprintf(out, outsz, "\\Device\\HarddiskVolume%d%s", drv_volno(L), p);
 }
 
 /* STATUS for a path that does not resolve: the leaf missing in an existing directory is OBJECT_NAME_NOT_FOUND, a missing directory on the way is OBJECT_PATH_NOT_FOUND */
 static NTSTATUS nt_missing_status(const char *nt)
 {
+    { int L = nt_drive_of(nt); if (L >= 0) { char rt[8] = { '\\', '?', '?', '\\', (char)('A' + L), ':', 0 }, hr[1100]; if (nt_to_host(rt, hr, sizeof hr)) return ST_PATH_NOT_FOUND; } }   /* no such drive */
     char par[1100]; snprintf(par, sizeof par, "%s", nt); char *sl = strrchr(par, '\\'); if (!sl || sl <= par + 2) return ST_NOT_FOUND;
     if (sl > par + 3 && par[0] == '\\' && par[1] == '?' && sl == par + 6 && par[5] == ':') return ST_NOT_FOUND;   /* \??\C:\leaf */
     *sl = 0; char hp[1100]; if (nt_to_host(par, hp, sizeof hp) == 0) return ST_NOT_FOUND; return ST_PATH_NOT_FOUND;
@@ -450,16 +634,90 @@ static void net_init(void)
     if (e && inet_pton(AF_INET, e, &ia) == 1) net_dns = ia.s_addr;
     else { FILE *f = fopen("/etc/resolv.conf", "r"); if (f) { char l[256], ip[64]; while (fgets(l, sizeof l, f)) if (sscanf(l, " nameserver %63s", ip) == 1 && inet_pton(AF_INET, ip, &ia) == 1) { net_dns = ia.s_addr; break; } fclose(f); } }
 }
+/* Peer NT processes: other ntlayer instances on the same sysroot (comm "ntlayer", argv[1] == sysroot). argv[2] is the image
+   (root: Win32 path as typed, children: \??\C:\... from spawn_child). The Battle.net agent resolves each local HTTP client's
+   pid to an image path (toolhelp snapshot / OpenProcess + ProcessImageFileNameWin32) and answers 401 when that fails. */
+static int peer_proc_image(int pid, char *img, size_t isz, int *ppid)
+{
+    /* same executable as ours (comm is useless: every instance is exec'd as /proc/self/exe, so comm reads "exe") */
+    char p[64], b[2048]; FILE *f; static char me[PATH_MAX]; static ssize_t ml = -1;
+    if (ml < 0) { ml = readlink("/proc/self/exe", me, sizeof me - 1); if (ml < 0) ml = 0; me[ml] = 0; }
+    { char ex[PATH_MAX]; snprintf(p, sizeof p, "/proc/%d/exe", pid); ssize_t l = readlink(p, ex, sizeof ex - 1); if (l <= 0 || !ml) return 0; ex[l] = 0;
+      const char *d = " (deleted)"; size_t dl = strlen(d); if ((size_t)l > dl && !strcmp(ex + l - dl, d)) ex[l - dl] = 0;   /* binary replaced while running */
+      char mm[PATH_MAX]; snprintf(mm, sizeof mm, "%s", me); size_t m2 = strlen(mm); if (m2 > dl && !strcmp(mm + m2 - dl, d)) mm[m2 - dl] = 0;
+      if (strcmp(ex, mm)) return 0; }
+    snprintf(p, sizeof p, "/proc/%d/cmdline", pid); int fd = open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
+    ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return 0; b[n] = 0;
+    char *a1 = b + strlen(b) + 1; if (a1 >= b + n) return 0; char *a2 = a1 + strlen(a1) + 1; if (a2 >= b + n) return 0;
+    char r1[PATH_MAX], r2[PATH_MAX]; if (!realpath(a1, r1) || !realpath(sysroot, r2) || strcmp(r1, r2)) return 0;
+    if (!strncmp(a2, "\\??\\", 4)) a2 += 4;
+    if (img) snprintf(img, isz, "%s", a2);
+    if (ppid) { *ppid = 0; snprintf(p, sizeof p, "/proc/%d/stat", pid); f = fopen(p, "re"); if (f) { if (fgets(b, sizeof b, f)) { char *q = strrchr(b, ')'); if (q) sscanf(q + 2, "%*c %d", ppid); } fclose(f); } }
+    return 1;
+}
+/* Fill pids[] with peer ntlayer processes other than self. */
+static int peer_procs(int *pids, int max)
+{
+    int n = 0; DIR *d = opendir("/proc"); if (!d) return 0; struct dirent *de;
+    while ((de = readdir(d)) && n < max) { int pid = atoi(de->d_name); if (pid <= 0 || pid == getpid()) continue; if (peer_proc_image(pid, NULL, 0, NULL)) pids[n++] = pid; }
+    closedir(d); return n;
+}
+/* Host IPv4 TCP connection table (/proc/net/tcp) as TDI rows: MIB_TCPROW (20 bytes), + dwOwningPid (24, MIB_TCPROW_OWNER_PID) or
+   + pid, create time, module info (160, MIB_TCPROW_OWNER_MODULE). The owner pid is NTID(tgid) of the Linux process holding the socket inode,
+   found by scanning /proc/<pid>/fd; ntlayer processes report the same NT pid GetCurrentProcessId returns there (the Battle.net agent
+   matches the "pid" header of each local HTTP client against GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL) and answers 401 on mismatch). */
+static u8 *tdi_tcp_rows(u32 rsz, u32 *nrows)
+{
+    *nrows = 0; FILE *f = fopen("/proc/net/tcp", "re"); if (!f) return NULL;
+    u32 cap = 0, n = 0; u8 *rows = NULL; unsigned long *ino = NULL; char l[512];
+    static const u8 stmap[12] = { 0, 5, 3, 4, 6, 7, 11, 1, 8, 10, 2, 9 };   /* Linux TCP_* -> MIB_TCP_STATE_* */
+    if (!fgets(l, sizeof l, f)) { fclose(f); return NULL; }
+    while (fgets(l, sizeof l, f)) {
+        unsigned la, lp, ra, rp, st; unsigned long in = 0;
+        if (sscanf(l, " %*u: %x:%x %x:%x %x %*x:%*x %*x:%*x %*x %*u %*u %lu", &la, &lp, &ra, &rp, &st, &in) != 6) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 64; rows = realloc(rows, (size_t)cap * rsz); ino = realloc(ino, cap * sizeof *ino); }
+        u32 *w = (u32 *)(rows + (size_t)n * rsz); memset(w, 0, rsz);
+        w[0] = st < 12 ? stmap[st] : 1; w[1] = la; w[2] = htons((u16)lp); w[3] = ra; w[4] = htons((u16)rp);
+        ino[n++] = in;
+    }
+    fclose(f);
+    if (rsz >= 24 && n) {
+        DIR *pd = opendir("/proc"); struct dirent *de;
+        while (pd && (de = readdir(pd))) {
+            if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+            char p[300], t[64]; snprintf(p, sizeof p, "/proc/%s/fd", de->d_name); DIR *fd = opendir(p); if (!fd) continue;
+            struct dirent *fe; unsigned long si;
+            while ((fe = readdir(fd))) {
+                snprintf(p, sizeof p, "/proc/%s/fd/%s", de->d_name, fe->d_name); ssize_t k = readlink(p, t, sizeof t - 1); if (k <= 0) continue; t[k] = 0;
+                if (sscanf(t, "socket:[%lu]", &si) != 1 || !si) continue;
+                for (u32 i = 0; i < n; i++) if (ino[i] == si) ((u32 *)(rows + (size_t)i * rsz))[5] = (u32)NTID(atoi(de->d_name));
+            }
+            closedir(fd);
+        }
+        if (pd) closedir(pd);
+    }
+    free(ino); *nrows = n; return rows;
+}
 /* IOCTL_TCP_QUERY_INFORMATION_EX: in = TDIObjectID { TDIEntityID {entity, instance}; class; type; id } + context; returns bytes written or -1 */
 static int tdi_query(const u8 *in, u32 il, u8 *out, u32 ol, u32 *need)
 {
     if (!in || il < 20) return -1;
     u32 ent = *(u32 *)in, inst = *(u32 *)(in + 4), cls = *(u32 *)(in + 8), id = *(u32 *)(in + 16);
+    if (cls == 0x200 && ent == 0x400 && inst == 0 && (id == 0x101 || id == 0x102 || id == 0x110)) {   /* CO_TL_ENTITY connection table: MIB_TCPROW / _OWNER_PID / _OWNER_MODULE */
+        /* One snapshot (full 160-byte rows) serves all queries for 300 ms: iphlpapi counts the rows with one query, allocates, then fetches with
+           another (and tdilib re-probes on BUFFER_OVERFLOW); a live /proc/net/tcp that grows in between used to overrun its buffer. */
+        static u8 *snap; static u32 snr; static u64 sms; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        u64 now = (u64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        if (!snap || now - sms > 300) { free(snap); snap = tdi_tcp_rows(160, &snr); sms = now; }
+        u32 rsz = id == 0x101 ? 20 : id == 0x102 ? 24 : 160, tot = snr * rsz, c = 0;
+        for (u32 i = 0; i < snr && out && c + rsz <= ol; i++, c += rsz) memcpy(out + c, snap + (size_t)i * 160, rsz);
+        *need = tot; return (int)c;
+    }
     u8 b[256]; u32 n = 0; memset(b, 0, sizeof b); net_init();
-    if (cls == 0x100 && id == 0 && ent == 0) {   /* GENERIC ENTITY_LIST_ID: IF_ENTITY 0,1 + CL_NL_ENTITY 0,1 (iphlpapi pairs the Nth interface with the Nth IP entity) */
-        u32 l[] = { 0x200, 0, 0x200, 1, 0x301, 0, 0x301, 1 }; memcpy(b, l, n = sizeof l);
-    } else if (cls == 0x100 && id == 1) {        /* ENTITY_TYPE_ID: IF_MIB / CL_NL_IP; no AT (ARP) entities */
-        if (ent == 0x200 && inst < 2) *(u32 *)b = 0x202; else if (ent == 0x301 && inst < 2) *(u32 *)b = 0x303; else return -1; n = 4;
+    if (cls == 0x100 && id == 0 && ent == 0) {   /* GENERIC ENTITY_LIST_ID: IF_ENTITY 0,1 + CL_NL_ENTITY 0,1 (iphlpapi pairs the Nth interface with the Nth IP entity) + CO_TL_ENTITY 0 */
+        u32 l[] = { 0x200, 0, 0x200, 1, 0x301, 0, 0x301, 1, 0x400, 0 }; memcpy(b, l, n = sizeof l);
+    } else if (cls == 0x100 && id == 1) {        /* ENTITY_TYPE_ID: IF_MIB / CL_NL_IP / CO_TL_TCP; no AT (ARP) entities */
+        if (ent == 0x200 && inst < 2) *(u32 *)b = 0x202; else if (ent == 0x301 && inst < 2) *(u32 *)b = 0x303; else if (ent == 0x400 && inst == 0) *(u32 *)b = 0x401; else return -1; n = 4;
     } else if (cls == 0x200 && ent == 0x200 && id == 1 && inst < 2) {   /* IF_MIB_STATS_ID -> IFEntry */
         u32 *w = (u32 *)b; const char *d = inst ? "ntlayer host network " NETIF_GUID : "MS TCP Loopback interface";
         w[0] = inst + 1; w[1] = inst ? 6 : 24; w[2] = inst ? 1500 : 65520; w[3] = inst ? 1000000000 : 10000000;
@@ -490,9 +748,12 @@ static const struct regent regtab[] = {
 };
 static NTSTATUS ntk_load_gdi(u8 *info);
 
-struct modrec { u64 base, size; char name[64]; };
+struct modrec { u64 base, size; char name[64]; int app; };
 static struct modrec mods[128]; static int nmods;
-static void mod_note(u64 base, u64 size, const char *path) { if (nmods < 128) { mods[nmods].base = base; mods[nmods].size = size; snprintf(mods[nmods].name, 64, "%s", basename_of(path)); nmods++; } }
+/* app: an image from outside the Windows directory (the game's own code), as opposed to the LiberNT system DLLs and drivers */
+static void mod_note(u64 base, u64 size, const char *path) { if (nmods < 128) { mods[nmods].base = base; mods[nmods].size = size; snprintf(mods[nmods].name, 64, "%s", basename_of(path));
+    mods[nmods].app = !strcasestr(path, "\\windows\\") && !strcasestr(path, "/windows/") && strcasecmp(mods[nmods].name, "ntdll.dll") && strcasecmp(mods[nmods].name, "ntdll32.dll") && !strcasestr(path, ".sys"); nmods++; } }
+static int mod_is_app(u64 a) { for (int i = 0; i < nmods; i++) if (a >= mods[i].base && a < mods[i].base + mods[i].size) return mods[i].app; return 0; }
 static const char *mod_for(u64 a, u64 *off) { for (int i = 0; i < nmods; i++) if (a >= mods[i].base && a < mods[i].base + mods[i].size) { *off = a - mods[i].base; return mods[i].name; } *off = a; return "?"; }
 /* Job objects: only member tracking + JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE are modelled. The job's handles all close when the creating process exits,
    so that is when kill-on-close members are killed (never on NtClose: a same-process duplicate may still be open). Members are only killed while they
@@ -522,6 +783,10 @@ static void sigalrm_handler(int sig, siginfo_t *si, void *ctx)
 static __thread u8 *teb;   /* the current thread's TEB64 */
 static u8 *peb, *kusd;
 static u8 *peb32; static int wow64;   /* WoW64: 32-bit PEB (below 2GB) when the exe is PE32 i386 */
+/* The Windows build we report (KUSD NtBuildNumber, PEB/PEB32 OSBuildNumber, HKLM ...\Windows NT\CurrentVersion): Windows 10 22H2.
+   It was 0x4000 (16384), which current software rejects: Wow.exe's loader shows "requires the Windows 10 May 2019 Update (build 18362)".
+   NT_OSBUILD=<n> overrides it (e.g. 22631 or 26100 to look like Windows 11). */
+static u32 os_build(void) { static u32 b; if (!b) { const char *e = getenv("NT_OSBUILD"); b = e && atoi(e) > 0 ? (u32)atoi(e) : 19045; } return b; }
 static u8 *wow_cpu_of(u8 *tb) { return wow64 && tb ? *(u8 **)(tb + 0x1488) : NULL; }   /* TlsSlots[WOW64_TLS_CPURESERVED]: u16 Flags, u16 Machine, WOW64_CONTEXT */
 static struct pe ntdll_pe, exe_pe;
 static u8 *ntdll32_img;   /* SysWOW64\ntdll.dll, premapped below 2GB and handed to the 64-bit ntdll via LdrSystemDllInitBlock.ntdll_handle */
@@ -606,7 +871,25 @@ static void mut_share(struct handle *h)
 }
 static const char *self_exe = "/proc/self/exe";
 
-struct inj_msg { int idx, type; u64 secsize; int secanon; u32 attrs; int inherit; int async; char path[256]; };
+struct inj_msg { int idx, type; u64 secsize; int secanon; u32 attrs; int inherit; int async; u32 gacc; int gaccv, nodacl; char path[256]; };
+/* Section handles track their granted access and whether the section was created with an empty DACL. Windows checks a duplicate that asks for more
+   than the source handle holds against the object's DACL; with an empty DACL (Chromium's base::WritableSharedMemoryRegion/ReadOnlySharedMemoryRegion)
+   only the owner's implicit READ_CONTROL|WRITE_DAC survive, so DuplicateHandle(ro, FILE_MAP_WRITE) fails with ACCESS_DENIED -- Chromium's
+   CheckPlatformHandlePermissionsCorrespondToMode() IMMEDIATE_CRASHes every CEF subprocess when that dup succeeds. */
+static u32 sec_map_generic(u32 a)
+{
+    if (a & 0x10000000) a |= 0xF001F;                  /* GENERIC_ALL -> SECTION_ALL_ACCESS */
+    if (a & 0x80000000) a |= 0x20000 | 1 | 4;          /* GENERIC_READ -> READ_CONTROL|SECTION_QUERY|SECTION_MAP_READ */
+    if (a & 0x40000000) a |= 0x20000 | 2;              /* GENERIC_WRITE -> SECTION_MAP_WRITE */
+    if (a & 0x20000000) a |= 0x20000 | 8;              /* GENERIC_EXECUTE -> SECTION_MAP_EXECUTE */
+    return a & 0x01FFFFFF;
+}
+static int sd_empty_dacl(const u8 *sd)   /* SE_DACL_PRESENT with a non-NULL DACL of zero ACEs (WoW64 hands us the 64-bit absolute form) */
+{
+    if (!sd) return 0; u16 ctl = *(const u16 *)(sd + 2); if (!(ctl & 4)) return 0;
+    const u8 *acl = (ctl & 0x8000) ? (*(const u32 *)(sd + 16) ? sd + *(const u32 *)(sd + 16) : NULL) : *(const u8 * const *)(sd + 0x20);
+    return acl && *(const u16 *)(acl + 4) == 0;
+}
 static void drain_injected(void)
 {
     for (;;) {
@@ -615,14 +898,37 @@ static void drain_injected(void)
         ssize_t n = recvmsg(fdsock_in, &mh, MSG_DONTWAIT); if (n != (ssize_t)sizeof m) return;
         struct cmsghdr *c = CMSG_FIRSTHDR(&mh); int fd = -1; if (c && c->cmsg_type == SCM_RIGHTS) memcpy(&fd, CMSG_DATA(c), sizeof fd);
         if (m.idx < INJ_BASE || m.idx >= MAXH - 2) { if (fd >= 0) close(fd); continue; }
-        if (m.idx >= inj_top) inj_top = m.idx + 1;
-        memset(&htab[m.idx], 0, sizeof htab[m.idx]); htab[m.idx].type = m.type; htab[m.idx].fd = fd; htab[m.idx].secsize = m.secsize; htab[m.idx].secanon = m.secanon;
-        htab[m.idx].attrs = m.attrs; htab[m.idx].inherit = m.inherit; htab[m.idx].async = m.async; snprintf(htab[m.idx].path, sizeof htab[m.idx].path, "%s", m.path);
+        /* built off to the side and published with the type stored last: inj_drainer installs concurrently with guest threads' h_get */
+        struct handle e; memset(&e, 0, sizeof e); e.type = H_RESV; e.fd = fd; e.secsize = m.secsize; e.secanon = m.secanon;
+        e.attrs = m.attrs; e.inherit = m.inherit; e.async = m.async; e.gacc = m.gacc; e.gaccv = m.gaccv; e.nodacl = m.nodacl; snprintf(e.path, sizeof e.path, "%s", m.path);
         /* events: signal state lives in a shared memfd page (ev_sig reads base+4); semaphores/mutants: fresh local object carrying the count */
-        if (m.type == H_EVENT && fd >= 0) { void *b = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); if (b != MAP_FAILED) htab[m.idx].base = b; }
-        if (m.type == H_SEMA || m.type == H_MUTANT) htab[m.idx].signaled = (int)m.secsize;
-        if (m.type == H_MUTANT) { void *b = fd >= 0 ? mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED; htab[m.idx].ms = b != MAP_FAILED ? b : calloc(1, sizeof(struct mstate)); }
+        if (m.type == H_EVENT && fd >= 0) { void *b = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); if (b != MAP_FAILED) e.base = b; }
+        if (m.type == H_SEMA || m.type == H_MUTANT) e.signaled = (int)m.secsize;
+        if (m.type == H_MUTANT) { void *b = fd >= 0 ? mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED; e.ms = b != MAP_FAILED ? b : calloc(1, sizeof(struct mstate)); }
+        for (int t = __atomic_load_n(&inj_top, __ATOMIC_RELAXED); t <= (int)m.idx && !__atomic_compare_exchange_n(&inj_top, &t, (int)m.idx + 1, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED); ) ;
+        htab[m.idx] = e; __atomic_store_n(&htab[m.idx].type, m.type, __ATOMIC_RELEASE);
     }
+}
+/* Child side: drain the parent's injections as they arrive. h_get only drained when the guest looked up an injected index, so a child that
+   was not looking (a CEF renderer busy elsewhere) let ~300 datagrams (212 KB sndbuf) pile up, and the parent's blocking sendmsg in
+   inject_handle then wedged its NtDuplicateObject caller for good: Battle.net's browser IO thread, i.e. the whole client froze on the
+   loading spinner after Play. A host thread (all signals blocked) polls the socket and installs entries as soon as they land. */
+static void *inj_drainer(void *a)
+{
+    (void)a; sigset_t all; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, NULL);
+    for (;;) { struct pollfd pf = { fdsock_in, POLLIN, 0 }; int r = poll(&pf, 1, -1);
+        if (r < 0) { if (errno == EINTR) continue; return NULL; }
+        if (pf.revents & POLLIN) { drain_injected(); continue; }
+        if (pf.revents & (POLLHUP | POLLERR | POLLNVAL)) return NULL; }
+}
+static void inj_drainer_start(void)
+{
+    if (fdsock_in < 0 || getenv("NT_NO_INJDRAIN")) return;
+    /* the stack must also hold the static TLS block (~72 KB here): 64 KB made pthread_create fail with EINVAL */
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 256 << 10);
+    int pr = pthread_create(&th, &at, inj_drainer, NULL); if (!pr) pthread_detach(th);
+    else fprintf(stderr, "[inj] drainer thread: pthread_create %d; injected handles drain lazily\n", pr);
+    pthread_attr_destroy(&at);
 }
 static int inj_next = INJ_BASE, inj_wrapped;
 /* duplicate a section/file handle into a running child: pick the index here, ship the fd + metadata over the side socket; the child installs it on first lookup */
@@ -644,18 +950,33 @@ static int inject_handle(struct handle *proc, struct handle *src)
         idx = k; break; }
     __atomic_store_n(&inj_lock, 0, __ATOMIC_RELEASE);
     if (!idx) return 0;
-    struct inj_msg m = { 0 }; m.idx = idx; m.type = src->type; m.secsize = src->secsize; m.secanon = src->secanon; m.attrs = src->attrs; m.inherit = 0; m.async = src->async;
+    struct inj_msg m = { 0 }; m.idx = idx; m.type = src->type; m.secsize = src->secsize; m.secanon = src->secanon; m.attrs = src->attrs; m.inherit = 0; m.async = src->async; m.gacc = src->gacc; m.gaccv = src->gaccv; m.nodacl = src->nodacl;
     snprintf(m.path, sizeof m.path, "%s", src->path);
     if (src->type == H_SEMA || src->type == H_MUTANT) { struct handle *o = src->base ? &htab[(long)src->base - 1] : src; m.secsize = (u64)(u32)o->signaled; m.path[0] = 0; }
     char cb[CMSG_SPACE(sizeof(int))] = { 0 }; struct iovec iv = { &m, sizeof m };
     struct msghdr mh = { 0 }; mh.msg_iov = &iv; mh.msg_iovlen = 1;
     if (src->fd >= 0) { mh.msg_control = cb; mh.msg_controllen = sizeof cb;
         struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int)); memcpy(CMSG_DATA(c), &src->fd, sizeof(int)); }
-    if (sendmsg(proc->fdsock, &mh, 0) < 0) { int none = H_NONE; struct iovec l2 = { &none, sizeof none }, r2 = { &htab[idx].type, sizeof none }; process_vm_writev(proc->pid, &l2, 1, &r2, 1, 0); return 0; }
+    /* never block for good: a child that cannot drain (stopped, wedged) must not take the duplicating thread down with it */
+    ssize_t sr; for (int w = 0; (sr = sendmsg(proc->fdsock, &mh, MSG_DONTWAIT)) < 0 && (errno == EAGAIN || errno == EINTR) && w < 50; w++) { struct pollfd pf = { proc->fdsock, POLLOUT, 0 }; poll(&pf, 1, 100); }
+    if (sr < 0) { if (errno == EAGAIN) fprintf(stderr, "[inj] pid %d not draining its injected handles: NtDuplicateObject into it fails\n", proc->pid); int none = H_NONE; struct iovec l2 = { &none, sizeof none }, r2 = { &htab[idx].type, sizeof none }; process_vm_writev(proc->pid, &l2, 1, &r2, 1, 0); return 0; }
     return m.idx;
 }
 static int last_fdsock = -1;
-struct hello_msg { u64 peb, teb, params; u32 pid, tid; };
+struct hello_msg { u64 peb, teb, params; u32 pid, tid; u64 peb32; };
+/* libcef.dll (any case) in host directory d, or in an immediate subdirectory named after the exe (stem = exe name without .exe):
+   Battle.net\Battle.net.exe loads Battle.net\Battle.net.<build>\libcef.dll. Any other subdirectory does not count: WoW ships
+   _forever_\Utils\LIBCEF.DLL, and Wow.exe rejects the appended switches ("CommandLine Parse Error: -in-process-gpu"). */
+static int cef_dir_has_libcef(const char *d, const char *stem)
+{
+    DIR *D = opendir(d); if (!D) return 0; struct dirent *e; int found = 0; char sub[1400]; size_t sl = strlen(stem);
+    while (!found && (e = readdir(D))) { if (e->d_name[0] == '.') continue;
+        if (!strcasecmp(e->d_name, "libcef.dll")) found = 1;
+        else if ((e->d_type == DT_DIR || e->d_type == DT_UNKNOWN) && sl && !strncasecmp(e->d_name, stem, sl)) { snprintf(sub, sizeof sub, "%s/%s", d, e->d_name); DIR *S = opendir(sub); struct dirent *f;
+            if (S) { while ((f = readdir(S))) if (!strcasecmp(f->d_name, "libcef.dll")) { found = 1; break; } closedir(S); } } }
+    closedir(D); return found;
+}
+
 static int spawn_child(const char *img, const u8 *params_in, u32 plen, const u8 *envp, u32 envsz, struct hello_msg *hello, int *ctl_out, pid_t *pid_out, const int *stdfd)
 {
     /* Inherited stdio: the parent's StandardInput/Output/Error handles (files, ttys, anonymous pipes) become the child's fds 0/1/2 and the
@@ -679,7 +1000,7 @@ static int spawn_child(const char *img, const u8 *params_in, u32 plen, const u8 
           for (int i = 0; i < 3; i++) if (tmp[i] >= 0) dup2(tmp[i], i); dup2(cs, 100); dup2(cf, 101);
           for (int i = 0; i < 3; i++) if (tmp[i] >= 0) close(tmp[i]); close(cs); close(cf); }
         { char lst[4096]; int ln = 0; lst[0] = 0; int kf[600]; int nk = 0; kf[nk++] = 100; kf[nk++] = 101;
-          H_EACH(i, 4) if ((htab[i].type == H_FILE || htab[i].type == H_SECTION) && htab[i].inherit && htab[i].fd > 2 && htab[i].fd != 100 && htab[i].fd != 101 && ln < (int)sizeof lst - 96 && nk < 600) { ln += snprintf(lst + ln, sizeof lst - ln, "%d:%d:%d:%lu:%d:%u:%d,", i, htab[i].fd, htab[i].type, (unsigned long)htab[i].secsize, htab[i].secanon, htab[i].attrs, (htab[i].async ? 1 : 0) | (!strncasecmp(htab[i].path, "\\Device\\NamedPipe", 16) ? 2 : 0)); kf[nk++] = htab[i].fd; }
+          H_EACH(i, 4) if ((htab[i].type == H_FILE || htab[i].type == H_SECTION) && htab[i].inherit && htab[i].fd > 2 && htab[i].fd != 100 && htab[i].fd != 101 && ln < (int)sizeof lst - 96 && nk < 600) { ln += snprintf(lst + ln, sizeof lst - ln, "%d:%d:%d:%lu:%d:%u:%d:%u,", i, htab[i].fd, htab[i].type, (unsigned long)htab[i].secsize, htab[i].secanon, htab[i].attrs, (htab[i].async ? 1 : 0) | (!strncasecmp(htab[i].path, "\\Device\\NamedPipe", 16) ? 2 : 0) | (htab[i].gaccv ? 4 : 0) | (htab[i].nodacl ? 8 : 0), htab[i].gacc); kf[nk++] = htab[i].fd; }
           /* Close every other fd (NT handles are not inherited unless marked so). Only fds < 100 used to be closed, so each child kept copies of the
              parent's fds >= 102 -- including the server end of its own IPC pipe (a socketpair created before the fork). The child's read of its pipe
              then never saw EOF when the parent exited, and the child was left orphaned (it also kept other children's pipes alive). */
@@ -744,6 +1065,38 @@ static u32 host_page_prot(u64 page)
         if (page >= st && page < en) { r = pm[0] != 'r' ? 1 : pm[2] == 'x' ? (pm[1] == 'w' ? 0x40 : 0x20) : (pm[1] == 'w' ? 4 : 2); break; } }
     fclose(f); return r;
 }
+/* Stack overflow. A Windows stack is a reservation whose guard page walks down as the stack grows; when it reaches the bottom pages
+   MM raises STATUS_STACK_OVERFLOW (0xC00000FD) and the last page stays uncommitted. Here stacks are mapped readable/writable up front
+   and nothing ever stopped a runaway recursion: it ran off DeallocationStack into whatever mapping lies below (a Wow_loader worker
+   recursed 17 MB through neighbouring heap and died with an AV far from home). Emulate the end state per thread stack: the bottom
+   page is PROT_NONE for good (AV, as on Windows), the STKZ_SOFT bytes above it are a one-shot zone whose first touch raises
+   STATUS_STACK_OVERFLOW with that room left for the handlers. NT_NOSTKGUARD=1 turns it off. */
+#define STKZ_HARD 0x1000ull
+#define STKZ_SOFT 0x4000ull
+struct stkz { u64 ds; int armed; };
+static struct stkz stkzs[2048]; static int nstkz;
+static void stkz_arm(u64 ds, u64 sb)
+{
+    static int off = -1; if (off < 0) off = getenv("NT_NOSTKGUARD") != NULL;
+    if (off || !ds || (ds & 0xfff) || sb <= ds || sb - ds < 0x40000) return;
+    int i; for (i = 0; i < nstkz && stkzs[i].ds != ds; i++);
+    if (i == nstkz) { if (nstkz >= 2048) return; nstkz++; }
+    stkzs[i].ds = ds; stkzs[i].armed = 1;
+    mprotect((void *)ds, STKZ_HARD + STKZ_SOFT, PROT_NONE);
+    if (getenv("NT_STKLOG")) fprintf(stderr, "[stk] armed overflow zone ds=%#llx sb=%#llx\n", (unsigned long long)ds, (unsigned long long)sb);
+}
+/* an explicit MEM_COMMIT over a zone means the reservation is not a stack after all (a stack's bottom pages are only ever committed by
+   the kernel as it grows): give the zone back */
+static void stkz_commit(u64 b, u64 e) { for (int i = 0; i < nstkz; ) { u64 ds = stkzs[i].ds; if (b < ds + STKZ_HARD + STKZ_SOFT && e > ds) { mprotect((void *)ds, STKZ_HARD + STKZ_SOFT, PROT_READ | PROT_WRITE); stkzs[i] = stkzs[--nstkz]; } else i++; } }
+static void stkz_drop(u64 b, u64 e) { for (int i = 0; i < nstkz; ) if (stkzs[i].ds >= b && stkzs[i].ds < e) stkzs[i] = stkzs[--nstkz]; else i++; }
+/* 1: a in an armed overflow zone (now disarmed and accessible again); 2: a in a stack's inaccessible bottom page; 0: neither */
+static int stkz_hit(u64 a)
+{
+    for (int i = 0; i < nstkz; i++) { u64 ds = stkzs[i].ds;
+        if (a >= ds && a < ds + STKZ_HARD) return 2;
+        if (a >= ds + STKZ_HARD && a < ds + STKZ_HARD + STKZ_SOFT && stkzs[i].armed) { stkzs[i].armed = 0; mprotect((void *)(ds + STKZ_HARD), STKZ_SOFT, PROT_READ | PROT_WRITE); return 1; } }
+    return 0;
+}
 static NTSTATUS vm_op_inner(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 *old);
 static NTSTATUS vm_op(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 *old)
 {
@@ -757,11 +1110,19 @@ static NTSTATUS vm_op_inner(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 
     if (op == 'A') {
         u32 type = a1, prot = a2; u64 size = (*psize + 0xfff) & ~0xfffull; u64 want = *pbase;
         int lp = (prot & 0xf0) ? (PROT_READ | PROT_WRITE | PROT_EXEC) : (prot & 0x0f) == 1 ? PROT_NONE : (PROT_READ | PROT_WRITE);
+        if (type & (0x80000 | 0x1000000)) {   /* MEM_RESET / MEM_RESET_UNDO: committed pages stay committed with their protection, the contents may be dropped
+                                                 (PartitionAlloc's DiscardSystemPages falls back to VirtualAlloc(MEM_RESET) and PCHECKs it; it used to fail with
+                                                 CONFLICTING_ADDRESSES and every CEF process died in a ud2). Undo: MADV_FREE pages that were not reclaimed keep their data. */
+            if (!want || (type & ~(0x80000u | 0x1000000u))) return ST_INVALID_PARAM;
+            u64 al = want & ~0xfffull, end = (want + *psize + 0xfff) & ~0xfffull;
+            if (type & 0x80000) madvise((void *)al, end - al, MADV_FREE);
+            *pbase = al; *psize = end - al; return ST_OK;
+        }
         if (want) {
             u64 al = want & ~0xfffull; u64 end = (want + *psize + 0xfff) & ~0xfffull;
             int stt = range_state(al, end);
             if ((type & 0x2000 /*MEM_RESERVE*/) && stt != 0) return (NTSTATUS)0xC0000018;   /* reserving (also reserve+commit) over memory that is already reserved: STATUS_CONFLICTING_ADDRESSES (allocators such as LLVM's retry elsewhere) */
-            if ((type & 0x1000) && stt == 1) { mprotect((void *)al, end - al, lp); *pbase = al; *psize = end - al; return ST_OK; }   /* commit of memory that is already mapped (reserve and commit are one mmap here) */
+            if ((type & 0x1000) && stt == 1) { if (nstkz) stkz_commit(al, end); mprotect((void *)al, end - al, lp); *pbase = al; *psize = end - al; return ST_OK; }   /* commit of memory that is already mapped (reserve and commit are one mmap here) */
             if (resv_contains(al, end)) { if (type & 0x1000) { mprotect((void *)al, end - al, lp); *pbase = al; *psize = end - al; return ST_OK; } return (NTSTATUS)0xC0000018; }
             if (stt != 0) return (NTSTATUS)0xC0000018;
             void *m = mmap((void *)al, end - al, lp, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0); if (m == MAP_FAILED) return (NTSTATUS)0xC0000018;
@@ -787,7 +1148,7 @@ static NTSTATUS vm_op_inner(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 
                 if (ri < 0) { if (range_state(b, b + 0x1000) == 0) return (NTSTATUS)0xC00000A0; e = b; }   /* STATUS_MEMORY_NOT_ALLOCATED; untracked mappings (views, images) are left alone */
                 else e = b + resvs[ri].size;
             }
-            if (e > b) { munmap((void *)b, e - b); if (b < 0x100000000ull) low_freed(b); }
+            if (e > b) { munmap((void *)b, e - b); if (b < 0x100000000ull) low_freed(b); if (nstkz) stkz_drop(b, e); }
             if (ri >= 0) {   /* keep the reservation table exact: whole, prefix, suffix or middle release */
                 u64 rb = resvs[ri].base, re = rb + resvs[ri].size;
                 if (e > re) e = re;
@@ -812,6 +1173,10 @@ static NTSTATUS vm_op_inner(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 
     int lp = (prot & 0x01) ? PROT_NONE : (prot & 0x02) ? PROT_READ : (prot & 0x04 || prot & 0x08) ? (PROT_READ | PROT_WRITE) : (prot & 0x10) ? (PROT_READ | PROT_EXEC) : (prot & 0x20) ? (PROT_READ | PROT_EXEC) : (prot & 0xc0) ? (PROT_READ | PROT_WRITE | PROT_EXEC) : (PROT_READ | PROT_WRITE);
     u64 a = *pbase & ~0xfffull, e = (*pbase + *psize + 0xfff) & ~0xfffull;
     mprotect((void *)a, e - a, lp);
+    /* PAGE_GUARD just below the committed top of a big reservation: a stack from RtlCreateUserStack / kernel32 BaseCreateStack
+       (CreateFiber stacks never pass through ut_create). Give it the overflow zone too. */
+    if ((prot & 0x100) && !wow64) for (int i = 0; i < nresv; i++) { u64 rb = resvs[i].base, re = rb + resvs[i].size;
+        if (a >= rb && e <= re) { if (!resvs[i].view && re - rb >= 0x40000 && a >= rb + 0x10000 && re - e <= 0x400000) stkz_arm(rb, re); break; } }
     return ST_OK;
 }
 
@@ -838,6 +1203,17 @@ static void put_iosb(u64 iosb, NTSTATUS st, u64 info)
     if (iosb) { *(u64 *)iosb = (u32)st; *(u64 *)(iosb + 8) = info; }
 }
 
+/* An overlapped I/O that completes inline still signals its event and posts its IOCP packet before the syscall returns. Under WoW64 the
+   thunk copies the 64-bit IOSB back into the caller's OVERLAPPED only after that, so a second thread woken by the packet/event could run
+   GetOverlappedResult while OVERLAPPED.Internal still holds STATUS_PENDING -> ERROR_IO_INCOMPLETE (996): Battle.net's tact [aio] then
+   failed every large loose-file write ("Failed to write data for loose file ... libcef.dll") and the install died with 5007. Fill the
+   32-bit block first, then the 64-bit one (the thunk's copy-back is then a no-op rewrite of the same values). */
+static void put_iosb_inline(struct handle *h, u64 iosb, NTSTATUS st, u64 info)
+{
+    if (h && h->async) { u64 a = iosb_async(iosb); if (a != iosb) put_iosb(a, st, info); }
+    put_iosb(iosb, st, info);
+}
+
 static void ntk_kick(const void *a);   /* ntk.inc: wake the sleeping waiters watching a signal word */
 static void ntk_kick_poller(void);
 #include "console.inc"
@@ -845,7 +1221,7 @@ static void ntk_kick_poller(void);
 #include "regcm.inc"      /* registry: LiberNT's cmlib hive engine (third_party/libernt-cmlib) + NekoNT handle/syscall glue */
 #include "audiodev.inc"
 /* Anonymous/named pipes (CreatePipe uses \Device\NamedPipe\Win32Pipes.*): host pipe()/socketpair() pairs keyed by name */
-struct npipe { char name[256]; int cfd; unsigned seq; };
+struct npipe { char name[256]; int cfd; unsigned seq; int hidx; };
 #define NPIPE_MAX 512
 static unsigned npipe_seq;
 static int pipetrace = -1;
@@ -864,12 +1240,111 @@ static NTSTATUS npipe_create(u64 *ph, u32 access, const char *name, int inh)
     if (old >= 0 && (same >= 8 || slot < 0)) { close(npipes[old].cfd); npipes[old].name[0] = 0; slot = old; }
     if (slot < 0) { close(s); close(cl); return ST_NO_MEMORY; }
     snprintf(npipes[slot].name, sizeof npipes[slot].name, "%s", name); npipes[slot].cfd = cl; npipes[slot].seq = ++npipe_seq;
-    int i = h_alloc(H_FILE); htab[i].fd = s; htab[i].inherit = inh; snprintf(htab[i].path, sizeof htab[i].path, "%s", name); *ph = I2H(i); return 0;
+    int i = h_alloc(H_FILE); npipes[slot].hidx = i; htab[i].fd = s; htab[i].inherit = inh; snprintf(htab[i].path, sizeof htab[i].path, "%s", name); *ph = I2H(i); return 0;
+}
+/* Cross-process named pipes. A real named pipe (not CreatePipe's Win32Pipes.*, not OLE's \lrpc\) also gets an abstract AF_UNIX listener
+   named after the prefix root + the lowercased pipe name, shared by every instance of that name in the creating process. A client in
+   another process that finds no local instance connects to it; FSCTL_PIPE_LISTEN accepts and dup2()s the connection over the instance's
+   fd (whose in-process socketpair client end is then dropped). WiX Burn (vc_redist, .NET installers) talks to its elevated/clean-room
+   children this way: CreateNamedPipe + PIPE_NOWAIT ConnectNamedPipe loop expecting ERROR_PIPE_LISTENING until the child connects. */
+struct xpl { int used, lfd; char name[256]; };
+static struct xpl xpls[64];
+static int xpl_named(const char *n) { return !strncasecmp(n, "\\Device\\NamedPipe\\", 18) && strncasecmp(n + 18, "Win32Pipes.", 11) && !strcasestr(n, "\\lrpc\\") && n[18]; }
+static socklen_t xpl_addr(const char *name, struct sockaddr_un *sa)
+{
+    static char root[PATH_MAX]; if (!root[0] && (!sysroot || !realpath(sysroot, root))) snprintf(root, sizeof root, "%s", sysroot ? sysroot : "/");
+    u64 h = 1469598103934665603ull; for (const char *p = root; *p; p++) h = (h ^ (u8)*p) * 1099511628211ull;
+    h = (h ^ 0xff) * 1099511628211ull; for (const char *p = name; *p; p++) h = (h ^ (u8)tolower((u8)*p)) * 1099511628211ull;
+    memset(sa, 0, sizeof *sa); sa->sun_family = AF_UNIX; int n = snprintf(sa->sun_path + 1, sizeof sa->sun_path - 1, "nekont/pipe/%016llx", (unsigned long long)h);
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+}
+/* listener for name: the one this process already has, else bind a new one. 0 = none (another process owns the name, or failure); -1 = in use elsewhere */
+static int xpl_get(const char *name)
+{
+    int fr = -1; for (int i = 0; i < 64; i++) { if (xpls[i].used && !strcasecmp(xpls[i].name, name)) return i + 1; if (!xpls[i].used && fr < 0) fr = i; }
+    if (fr < 0) return 0;
+    struct sockaddr_un sa; socklen_t sl = xpl_addr(name, &sa);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0); if (fd < 0) return 0;
+    if (bind(fd, (struct sockaddr *)&sa, sl) || listen(fd, 16)) { int e = errno; close(fd); PTR("xpl bind %s: %s\n", name, strerror(e)); return e == EADDRINUSE ? -1 : 0; }
+    xpls[fr].used = 1; xpls[fr].lfd = fd; snprintf(xpls[fr].name, sizeof xpls[fr].name, "%s", name); PTR("xpl listen %s fd=%d\n", name, fd); return fr + 1;
+}
+/* NtClose of an instance: drop the listener once no instance of this process uses it */
+static void xpl_release(struct handle *h)
+{
+    int x = h->xpl; h->xpl = 0; if (x <= 0 || x > 64 || !xpls[x - 1].used) return;
+    H_EACH(i, 1) if (&htab[i] != h && htab[i].type == H_FILE && htab[i].xpl == x) return;
+    PTR("xpl close %s\n", xpls[x - 1].name); close(xpls[x - 1].lfd); xpls[x - 1].used = 0;
+}
+static int xpl_slot(int hidx) { for (int i = 0; i < NPIPE_MAX; i++) if (npipes[i].name[0] && npipes[i].hidx == hidx) return i; return -1; }
+static void pio_listen_done(struct handle *h);
+/* accept a waiting cross-process client onto instance h: 1 if connected */
+static int xpl_take(struct handle *h)
+{
+    if (h->xpl <= 0 || h->xpl > 64 || !xpls[h->xpl - 1].used) return 0;
+    int a = accept4(xpls[h->xpl - 1].lfd, NULL, NULL, SOCK_CLOEXEC); if (a < 0) return 0;
+    dup2(a, h->fd); close(a); int k = xpl_slot((int)(h - htab)); if (k >= 0) { close(npipes[k].cfd); npipes[k].name[0] = 0; }
+    PTR("xpl accept %s on fd %d\n", h->path, h->fd); return 1;
 }
 static int npipe_open(const char *name, u64 *ph, int inh)
 {
-    for (int i = 0; i < NPIPE_MAX; i++) if (npipes[i].name[0] && !strcasecmp(npipes[i].name, name)) { int h = h_alloc(H_FILE); htab[h].inherit = inh; htab[h].fd = npipes[i].cfd; snprintf(htab[h].path, sizeof htab[h].path, "%s", name); npipes[i].name[0] = 0; *ph = I2H(h); return 1; }
-    return 0;
+    for (int i = 0; i < NPIPE_MAX; i++) if (npipes[i].name[0] && !strcasecmp(npipes[i].name, name)) { int h = h_alloc(H_FILE); htab[h].inherit = inh; htab[h].fd = npipes[i].cfd; snprintf(htab[h].path, sizeof htab[h].path, "%s", name); npipes[i].name[0] = 0; *ph = I2H(h);
+        int sh = npipes[i].hidx; if (sh > 0 && sh < MAXH && htab[sh].type == H_FILE && htab[sh].xpl) pio_listen_done(&htab[sh]); return 1; }
+    if (!xpl_named(name)) return 0;
+    struct sockaddr_un sa; socklen_t sl = xpl_addr(name, &sa);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0); if (fd < 0) return 0;
+    if (connect(fd, (struct sockaddr *)&sa, sl)) { PTR("xpl connect %s: %s\n", name, strerror(errno)); close(fd); return 0; }
+    int h = h_alloc(H_FILE); htab[h].inherit = inh; htab[h].fd = fd; snprintf(htab[h].path, sizeof htab[h].path, "%s", name); *ph = I2H(h);
+    PTR("xpl connected %s fd=%d\n", name, fd); return 1;
+}
+static int ut_multi(void); static void ntk_watch_reset(void); static void ut_sleep_bo(i64 *bo, int timed, i64 deadline, i64 cap); static void pio_poll(void); static i64 ntk_now100(void);
+/* another process listens on name: its abstract socket shows in /proc/net/unix as "@nekont/pipe/<hash>" */
+static int xpl_remote(const char *name)
+{
+    for (int i = 0; i < 64; i++) if (xpls[i].used && !strcasecmp(xpls[i].name, name)) return 0;
+    struct sockaddr_un sa; socklen_t sl = xpl_addr(name, &sa); char want[120]; int wl = snprintf(want, sizeof want, "@%.*s", (int)(sl - offsetof(struct sockaddr_un, sun_path) - 1), sa.sun_path + 1);
+    FILE *f = fopen("/proc/net/unix", "r"); if (!f) return 0; char ln[512]; int found = 0;
+    while (!found && fgets(ln, sizeof ln, f)) { char *p = strstr(ln, want); if (p && (p[wl] == '\n' || !p[wl])) found = 1; }
+    fclose(f); return found;
+}
+/* FSCTL_PIPE_WAIT on the \Device\NamedPipe\ root (WaitNamedPipe): FILE_PIPE_WAIT_FOR_BUFFER { i64 Timeout; u32 NameLength; u8 TimeoutSpecified; WCHAR Name[] @14 }.
+   OK once an instance can be opened (an unopened local instance, or another process's listener: its backlog holds the connect);
+   OBJECT_NAME_NOT_FOUND when no process serves the name (kernelbase -> ERROR_FILE_NOT_FOUND); IO_TIMEOUT when every instance stays busy. */
+static NTSTATUS npipe_wait(const u8 *b, u32 len)
+{
+    if (!b || len < 14) return ST_INVALID_PARAM;
+    u32 nl = *(const u32 *)(b + 8); if (14 + nl > len) return ST_INVALID_PARAM;
+    char name[300]; int k = snprintf(name, sizeof name, "\\Device\\NamedPipe\\"); for (u32 i = 0; i < nl / 2 && k < (int)sizeof name - 1; i++) name[k++] = (char)((const u16 *)(b + 14))[i]; name[k] = 0;
+    i64 to = b[12] ? *(const i64 *)b : -500000; i64 deadline = ntk_now100() + (to < 0 ? -to : 50000000);   /* NMPWAIT_USE_DEFAULT_WAIT: 50 ms; an absolute time (never sent by kernelbase): 5 s */
+    for (i64 bo = 0;;) {
+        int busy = 0; for (int i = 0; i < NPIPE_MAX; i++) if (npipes[i].name[0] && !strcasecmp(npipes[i].name, name)) return ST_OK;
+        if (xpl_named(name) && xpl_remote(name)) return ST_OK;
+        H_EACH(i, 1) if (htab[i].type == H_FILE && !strcasecmp(htab[i].path, name)) { busy = 1; break; }
+        if (!busy) return (NTSTATUS)0xC0000034;
+        if (ntk_now100() >= deadline) return (NTSTATUS)0xC00000B5;
+        if (ut_multi()) { ntk_watch_reset(); ut_sleep_bo(&bo, 0, 0, 20000); } else usleep(5000); pio_poll(); }
+}
+/* FSCTL_PIPE_LISTEN on a cross-process instance */
+static int ut_multi(void); static void ntk_watch_reset(void); static void ntk_watch_fd(int fd); static void ut_sleep_bo(i64 *bo, int timed, i64 deadline, i64 cap); static void pio_poll(void); static int pio_cancel(struct handle *h, u64 iosb);
+static int pio_queue_accept(struct handle *h, u64 evt, u64 ctx, u64 iosb);
+static NTSTATUS xpl_listen(struct handle *h, u64 evt, u64 ctx, u64 iosb)
+{
+    int hidx = (int)(h - htab);
+    if (xpl_slot(hidx) < 0 || xpl_take(h)) return (NTSTATUS)0xC00000B2;      /* a client (local or remote) is already connected */
+    if (h->pnowait) return (NTSTATUS)0xC00000B3;                               /* PIPE_NOWAIT: STATUS_PIPE_LISTENING */
+    if (h->async) return pio_queue_accept(h, evt, ctx, iosb);
+    for (i64 bo = 0;;) { if (xpl_slot(hidx) < 0 || xpl_take(h)) return ST_OK;
+        if (ut_multi()) { ntk_watch_reset(); ntk_watch_fd(xpls[h->xpl - 1].lfd); ut_sleep_bo(&bo, 0, 0, 20000); } else usleep(1000); pio_poll(); }
+}
+/* FSCTL_PIPE_DISCONNECT: drop the client, give the instance a fresh in-process pair so it can listen again */
+static void xpl_disconnect(struct handle *h)
+{
+    int hidx = (int)(h - htab); if (xpl_slot(hidx) >= 0) return;
+    int fds[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) return;
+    pio_cancel(h, 0); dup2(fds[0], h->fd); close(fds[0]);
+    int slot = -1; for (int i = 0; i < NPIPE_MAX; i++) if (!npipes[i].name[0]) { slot = i; break; }
+    if (slot < 0) { close(fds[1]); return; }
+    snprintf(npipes[slot].name, sizeof npipes[slot].name, "%s", h->path); npipes[slot].cfd = fds[1]; npipes[slot].seq = ++npipe_seq; npipes[slot].hidx = hidx;
+    PTR("xpl disconnect %s\n", h->path);
 }
 static void pipe_norm(char *n)
 {
@@ -882,7 +1357,7 @@ static int ut_multi(void);
 static void ut_yield(void);
 static void ntk_watch_reset(void);
 static void ntk_watch_fd(int fd);
-static void ut_sleep_bo(i64 *bo, int timed, i64 deadline, i64 cap);
+static i64 ntk_now100(void); static void ut_sleep_bo(i64 *bo, int timed, i64 deadline, i64 cap);
 static void pio_complete(struct handle *h, u64 evt, u64 ctx, NTSTATUS st, u64 info);
 static NTSTATUS afd_create(u64 *ph, const u8 *ea, u32 ealen, u64 iosb);
 static NTSTATUS afd_ioctl(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb, u32 code, u8 *in, u32 il, u8 *out, u32 ol);
@@ -892,16 +1367,196 @@ static void afd_poll(void);
 static int pio_queue(struct handle *h, u64 evt, u64 ctx, u64 iosb, u8 *buf, u32 len);
 static int pio_cancel(struct handle *h, u64 iosb);
 static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled);
+static u32 ut_tid_of_handle(u64 hv);
 static int mut_owner_dead(u64 o); static NTSTATUS mut_release(struct handle *h, u32 *prev);
 static void ut_preempt(void);
 static int ut_alive;
 static __thread u64 user_sb, user_sl;   /* the NT thread's own TEB StackBase/StackLimit (the handler swaps in the altstack) */
+static __thread u64 sc_user_rsp, sc_user_rip;   /* guest rsp/rip of the syscall being serviced (KeUserModeCallback runs the callback below it, as NT does) */
+/* debug (NT_NANOSTEP=<exe offset of an int3>): single-step the exception dispatch of that int3 with TF, from NT_NANOSTEP_T s after the
+   first NtSetEvent(0xb4); one binary record per instruction (rip, 16 GPRs, rflags, tag) to /tmp/wowp/ns.<tid>.<pass>.bin. Nested
+   exceptions count depth up, NtContinue counts down; TF is hidden from CONTEXTs and pushf. */
+static __thread int ns_depth, ns_fd = -1, ns_len, ns_pend; static __thread u64 ns_steps, ns_rdtsc; static __thread u8 *ns_buf;
+static double ns_t0; static int ns_pass; static __thread int ns_sticky, ns_sb4;   /* NT_NANOSTEP_AV: keep tracing across NtContinue until the one after setb4 */
+static double ns_now(void) { struct timespec m; clock_gettime(CLOCK_MONOTONIC, &m); return m.tv_sec + m.tv_nsec * 1e-9; }
+static void ns_flush(void) { if (ns_fd >= 0 && ns_len) write(ns_fd, ns_buf, ns_len); ns_len = 0; }
+static void ns_rec(greg_t *r, u64 tag) {
+    if (ns_fd < 0) return; if (ns_len + 152 > (1 << 20)) ns_flush(); u64 *q = (u64 *)(ns_buf + ns_len);
+    static const int ix[18] = { REG_RIP, REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15, REG_EFL };
+    for (int k = 0; k < 18; k++) q[k] = (u64)r[ix[k]]; q[18] = tag; ns_len += 152; }
+static void ns_stop(const char *why) { ns_flush(); if (ns_fd >= 0) close(ns_fd); ns_fd = -1;
+    fprintf(stderr, "[nanostep] stop tid=%ld %s steps=%llu rdtsc=%llu depth=%d mono=%.6f\n", (long)syscall(SYS_gettid), why, (unsigned long long)ns_steps, (unsigned long long)ns_rdtsc, ns_depth, ns_now()); ns_depth = 0; }
+static void ns_start(greg_t *r, u32 code) {
+    if (!ns_buf) { ns_buf = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (ns_buf == MAP_FAILED) { ns_buf = NULL; return; } }
+    char fn[96]; int p = __sync_add_and_fetch(&ns_pass, 1); snprintf(fn, sizeof fn, "/tmp/wowp/ns.%ld.%d.bin", (long)syscall(SYS_gettid), p);
+    ns_fd = open(fn, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (ns_fd < 0) return; ns_len = 0; ns_steps = ns_rdtsc = 0; ns_pend = 0; ns_depth = 1 + ns_sticky; ns_sb4 = 0;
+    fprintf(stderr, "[nanostep] start %s code=%#x mono=%.6f t0+%.3f\n", fn, code, ns_now(), ns_now() - ns_t0); ns_rec(r, 1 | (u64)code << 32); }
+static void ns_step(greg_t *r) {
+    static u64 mx; if (!mx) mx = getenv("NT_NANOSTEP_MAX") ? strtoull(getenv("NT_NANOSTEP_MAX"), 0, 0) : 3000000;
+    if (ns_pend && mem_readable((void *)r[REG_RSP], 8)) *(u64 *)r[REG_RSP] &= ~0x100ull;   /* the pushf that just ran: hide TF */
+    ns_pend = 0; ns_rec(r, 0);
+    if (++ns_steps >= mx) { r[REG_EFL] &= ~0x100; ns_stop("cap"); return; }
+    u8 *ip = (u8 *)r[REG_RIP]; if (!mem_readable(ip, 4)) return; int o = 0; while (o < 3 && (ip[o] == 0x66 || (ip[o] & 0xf0) == 0x40)) o++;
+    if (ip[o] == 0x9c) ns_pend = 1;
+    else if (ip[o] == 0x9d || ip[o] == 0xcf) { u64 *sp = (u64 *)r[REG_RSP] + (ip[o] == 0xcf ? 2 : 0);
+        if (*sp & 0x100) { fprintf(stderr, "[nanostep] guest sets TF (%s) at %#llx\n", ip[o] == 0x9d ? "popf" : "iret", (unsigned long long)r[REG_RIP]); r[REG_EFL] &= ~0x100; ns_stop("guest-tf"); }
+        else *sp |= 0x100; }
+    else if (ip[o] == 0x0f && (ip[o + 1] == 0x31 || (ip[o + 1] == 0x01 && ip[o + 2] == 0xf9))) ns_rdtsc++; }
+/* debug (NT_HWBP=<Wow_loader offsets, comma separated>): perf hardware execute breakpoints with sigtrap, armed lazily per NT thread at its
+   next syscall once Wow_loader.dll is mapped; each hit logs tid, mono time, rcx/rdx/r8/r9/rax and the return address at [rsp]. A hit on the
+   first offset that is a store (NT_HWBP_WATCH=1) arms a write watchpoint on rcx in every thread (re-armed lazily). */
+#include <linux/perf_event.h>
+#include <linux/hw_breakpoint.h>
+static u64 hw_off[3]; static int hw_n = -1; static volatile u64 hw_watch; static volatile int hw_watch_gen;
+static __thread int hw_armed, hw_wgen, hw_wfd = -1;
+static int hw_open(u64 addr, int type, int len, u64 tag) {
+    struct perf_event_attr a; memset(&a, 0, sizeof a); a.type = PERF_TYPE_BREAKPOINT; a.size = sizeof a; a.bp_type = type; a.bp_addr = addr; a.bp_len = len;
+    a.sample_period = 1; a.exclude_kernel = 1; a.exclude_hv = 1; a.sigtrap = 1; a.remove_on_exec = 1; a.sig_data = tag;
+    return (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, PERF_FLAG_FD_CLOEXEC); }
+static u64 hw_wlbase(void) { for (int i = 0; i < nmods; i++) if (!strcasecmp(mods[i].name, "Wow_loader.dll")) return mods[i].base; return 0; }
+static void hw_arm(void) {
+    if (hw_n < 0) { hw_n = 0; const char *e = getenv("NT_HWBP"); while (e && *e && hw_n < 3) { hw_off[hw_n++] = strtoull(e, (char **)&e, 16); if (*e == ',') e++; } }
+    if (!hw_n) return; u64 b = hw_wlbase(); if (!b) return;
+    if (!hw_armed) { hw_armed = 1; for (int k = 0; k < hw_n; k++) { int fd = hw_open(b + hw_off[k], HW_BREAKPOINT_X, sizeof(long), k);
+        if (fd < 0) fprintf(stderr, "[hwbp] tid=%ld arm WL+%#llx failed errno=%d\n", (long)syscall(SYS_gettid), (unsigned long long)hw_off[k], errno); } }
+    if (hw_watch && hw_wgen != hw_watch_gen) { hw_wgen = hw_watch_gen; if (hw_wfd >= 0) close(hw_wfd); hw_wfd = hw_open(hw_watch, HW_BREAKPOINT_W, 4, 9); } }
+static int hw_hit(greg_t *r, siginfo_t *si) {
+    if (si->si_code != TRAP_PERF) return 0; int k = (int)*(unsigned long *)((char *)si + 24);   /* si_perf_data */ u64 o, o2; const char *m = mod_for((u64)r[REG_RIP], &o);
+    u64 ret = mem_readable((void *)r[REG_RSP], 8) ? *(u64 *)r[REG_RSP] : 0; const char *m2 = mod_for(ret, &o2);
+    fprintf(stderr, "[hwbp] tid=%ld mono=%.6f k=%d %s+%#llx rcx=%#llx rdx=%#llx r8=%#llx r9=%#llx rax=%#llx ret=%s+%#llx\n", (long)syscall(SYS_gettid), ns_now(), k, m,
+            (unsigned long long)o, (unsigned long long)r[REG_RCX], (unsigned long long)r[REG_RDX], (unsigned long long)r[REG_R8], (unsigned long long)r[REG_R9], (unsigned long long)r[REG_RAX], m2, (unsigned long long)o2);
+    if (k == 9) { u64 *sp = (u64 *)r[REG_RSP]; for (int j = 0; j < 400 && mem_readable(sp + j, 8); j++) { m2 = mod_for(sp[j], &o2); if (strcmp(m2, "?")) fprintf(stderr, "[hwbp]   [%3d] %s+%#llx\n", j, m2, (unsigned long long)o2); } }
+    if (k == 0 && getenv("NT_HWBP_WATCH") && !hw_watch) { hw_watch = (u64)r[REG_RCX]; hw_watch_gen++; hw_wgen = 0; hw_arm(); }
+    return 1; }
 static u64 nt_time(struct timespec ts) { return ((u64)ts.tv_sec + 11644473600ull) * 10000000ull + ts.tv_nsec / 100; }
 static u32 nt_file_attrs(const struct stat *st) { u32 a = S_ISDIR(st->st_mode) ? 0x10 : 0x80; if (!(st->st_mode & 0200)) a = (a & ~0x80u) | 1; if (a & 0x1 && !(a & 0x10)) a |= 0; return a; }
+/* user-mode APCs (NtQueueApcThread): a FIFO per target NT thread id, delivered like the kernel's KiInitializeUserApc when the target makes an
+   alertable wait (NtDelayExecution / NtWaitFor* with Alertable), NtTestAlert, or NtContinue(ctx, TestAlert=TRUE) - which is how
+   KiUserApcDispatcher returns, so a queue drains one APC after another. Only the syscall entry/exit points deliver: an APC queued from another
+   thread does not interrupt a wait already blocked (it runs at that thread's next alertable point). All access is under the baton. */
+struct uapc { u32 tid; u64 routine, a1, a2, a3; };
+static struct uapc *uapcs; static int nuapc, capuapc;
+static u32 apc_cur_tid(void) { u64 t; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(t)); return (u32)t; }
+static __thread int apc_alertable;   /* the current syscall is an alertable wait: threads.inc's blocking loops return STATUS_USER_APC once an APC is queued */
+static int apc_kick_word;             /* ntk_kick target: a queued APC wakes alertable waiters so they re-check */
+static int apc_pending(u32 tid) { for (int i = 0; i < nuapc; i++) if (uapcs[i].tid == tid) return 1; return 0; }
+#define IS_ALERTABLE(n, a) ((!strcmp(n, "NtDelayExecution") && (u8)(a)[0]) || (!strcmp(n, "NtWaitForSingleObject") && (u8)(a)[1]) \
+    || (!strcmp(n, "NtWaitForMultipleObjects") && (u8)(a)[3]) || (!strcmp(n, "NtSignalAndWaitForSingleObject") && (u8)(a)[2]) || !strcmp(n, "NtTestAlert"))
+static void ntk_kick(const void *a);
+static void apc_queue(u32 tid, u64 routine, u64 a1, u64 a2, u64 a3)
+{
+    if (nuapc == capuapc) { capuapc = capuapc ? capuapc * 2 : 16; uapcs = realloc(uapcs, capuapc * sizeof *uapcs); }
+    uapcs[nuapc++] = (struct uapc){ tid, routine, a1, a2, a3 };
+    ntk_kick(&apc_kick_word);
+}
+/* r = the register state to resume at after the APC (the syscall return point, or the context NtContinue just loaded), rax already the
+   status the interrupted call returns. Builds CONTEXT + MACHINE_FRAME below rsp and enters KiUserApcDispatcher. 1 = delivered. */
+static int apc_deliver(greg_t *r, ucontext_t *uc)
+{
+    u32 tid = apc_cur_tid(); int k = 0; while (k < nuapc && uapcs[k].tid != tid) k++; if (k == nuapc) return 0;
+    static u64 disp; if (!disp) disp = (u64)find_export(ntdll_img, "KiUserApcDispatcher"); if (!disp) return 0;
+    struct uapc a = uapcs[k]; memmove(&uapcs[k], &uapcs[k + 1], (nuapc - k - 1) * sizeof *uapcs); nuapc--;
+    u64 rsp0 = r[REG_RSP], fr = (rsp0 - 0x80 - 0x4d0 - 0x30) & ~0xfull; u8 *cx = (u8 *)fr, *mf = cx + 0x4d0;
+    memset(cx, 0, 0x4d0 + 0x30);
+    *(u64 *)cx = a.a1; *(u64 *)(cx + 8) = a.a2; *(u64 *)(cx + 0x10) = a.a3; *(u64 *)(cx + 0x18) = a.routine;
+    *(u32 *)(cx + 0x30) = 0x10000f; *(u32 *)(cx + 0x34) = 0x1f80;
+    *(u16 *)(cx + 0x38) = 0x33; *(u16 *)(cx + 0x3a) = 0x2b; *(u16 *)(cx + 0x3c) = 0x2b; *(u16 *)(cx + 0x3e) = 0x53; *(u16 *)(cx + 0x40) = 0x2b; *(u16 *)(cx + 0x42) = 0x2b;
+    *(u32 *)(cx + 0x44) = (u32)r[REG_EFL] ? (u32)r[REG_EFL] : 0x246;
+    static const int gmap[16] = { REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15 };
+    for (int i = 0; i < 16; i++) *(u64 *)(cx + 0x78 + 8 * i) = (u64)r[gmap[i]];
+    *(u64 *)(cx + 0xf8) = (u64)r[REG_RIP];
+    if (uc && uc->uc_mcontext.fpregs) { memcpy(cx + 0x100, uc->uc_mcontext.fpregs, 512); *(u32 *)(cx + 0x34) = *(u32 *)(cx + 0x100 + 0x18); }
+    else { *(u16 *)(cx + 0x100) = 0x27f; *(u32 *)(cx + 0x118) = 0x1f80; }
+    *(u64 *)mf = (u64)r[REG_RIP]; *(u64 *)(mf + 8) = 0x33; *(u64 *)(mf + 0x10) = *(u32 *)(cx + 0x44); *(u64 *)(mf + 0x18) = rsp0; *(u64 *)(mf + 0x20) = 0x2b;
+    if (trace) fprintf(stderr, "[apc] tid %u -> %#llx(%#llx,%#llx,%#llx) resume rip=%#llx rax=%#llx\n", tid, (unsigned long long)a.routine, (unsigned long long)a.a1,
+                       (unsigned long long)a.a2, (unsigned long long)a.a3, (unsigned long long)r[REG_RIP], (unsigned long long)r[REG_RAX]);
+    r[REG_RIP] = (greg_t)disp; r[REG_RSP] = (greg_t)fr;
+    return 1;
+}
+/* CPU topology for SystemLogicalProcessorInformation (0x49) and SystemLogicalProcessorAndGroupInformation (0x6b, via NtQuerySystemInformationEx):
+   GetLogicalProcessorInformation[Ex] and GetActiveProcessorCount sit on these. Built once from /sys/devices/system/cpu; online Linux CPUs are
+   numbered 0..n-1 in one processor group (capped at 64). Without 0x6b MsQuic's CxPlatProcessorInfoInit failed and Wow.exe called through a NULL
+   MsQuic API table. Entries are stored in the x64 SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX layout; 0x49 is derived from them. */
+static u8 topo_ex[16384]; static u32 topo_ex_len; static int topo_np; static pthread_once_t topo_once = PTHREAD_ONCE_INIT;
+static int sys_read(const char *path, char *b, int n) { int fd = open(path, O_RDONLY); if (fd < 0) return -1; int k = read(fd, b, n - 1); close(fd); if (k < 0) k = 0; b[k] = 0; while (k && (b[k - 1] == '\n' || b[k - 1] == ' ')) b[--k] = 0; return k; }
+static long sys_num(const char *fmt, int a, int b, long dflt) { char p[160], v[64]; snprintf(p, sizeof p, fmt, a, b); if (sys_read(p, v, sizeof v) <= 0) return dflt; char *e; long r = strtol(v, &e, 10); if (*e == 'K') r <<= 10; else if (*e == 'M') r <<= 20; return r; }
+static u64 topo_list(const char *s, const int *lin2win) /* "0-3,8,10-11" (Linux CPU numbers) -> Windows affinity mask */
+{
+    u64 m = 0; while (s && *s) { char *e; long a = strtol(s, &e, 10), b = a; if (e == s) break; if (*e == '-') b = strtol(e + 1, &e, 10);
+        for (long i = a; i <= b && i < 1024; i++) if (i >= 0 && lin2win[i] >= 0) m |= 1ull << lin2win[i]; s = *e == ',' ? e + 1 : e; if (!*e) break; }
+    return m;
+}
+static u8 *topo_add(u32 rel, u32 size) { if (topo_ex_len + size > sizeof topo_ex) return NULL; u8 *e = topo_ex + topo_ex_len; memset(e, 0, size); *(u32 *)e = rel; *(u32 *)(e + 4) = size; topo_ex_len += size; return e; }
+static void topo_build(void)
+{
+    static int lin2win[1024]; int win2lin[64], np = 0; char b[4096], p[160];
+    for (int i = 0; i < 1024; i++) lin2win[i] = -1;
+    if (sys_read("/sys/devices/system/cpu/online", b, sizeof b) > 0) {
+        for (char *s = b; *s; ) { char *e; long a = strtol(s, &e, 10), z = a; if (e == s) break; if (*e == '-') z = strtol(e + 1, &e, 10);
+            for (long i = a; i <= z && i < 1024; i++) if (np < 64) { lin2win[i] = np; win2lin[np++] = (int)i; } s = *e == ',' ? e + 1 : e; if (!*e) break; } }
+    if (!np) { long n = sysconf(_SC_NPROCESSORS_ONLN); if (n < 1) n = 1; if (n > 64) n = 64; for (int i = 0; i < n; i++) { lin2win[i] = i; win2lin[i] = i; } np = (int)n; }
+    topo_np = np; u64 all = np >= 64 ? ~0ull : (1ull << np) - 1;
+    /* cores: group by thread_siblings_list */
+    u64 done = 0; for (int w = 0; w < np; w++) { if (done >> w & 1) continue; u64 m = 0;
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", win2lin[w]); if (sys_read(p, b, sizeof b) > 0) m = topo_list(b, lin2win) & all; if (!(m >> w & 1)) m = 1ull << w;
+        done |= m; u8 *e = topo_add(0, 0x30); if (!e) break; e[8] = __builtin_popcountll(m) > 1; *(u16 *)(e + 0x1e) = 1; *(u64 *)(e + 0x20) = m; }
+    /* caches: dedup by (level, type, shared mask) */
+    struct { u8 lvl; u32 type; u64 m; } seen[256]; int ns = 0;
+    for (int w = 0; w < np; w++) for (int ix = 0; ix < 16; ix++) {
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cache/index%d/type", win2lin[w], ix); if (sys_read(p, b, sizeof b) <= 0) break;
+        u32 type = !strcmp(b, "Data") ? 2 : !strcmp(b, "Instruction") ? 1 : 0; long lvl = sys_num("/sys/devices/system/cpu/cpu%d/cache/index%d/level", win2lin[w], ix, 1);
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", win2lin[w], ix); u64 m = sys_read(p, b, sizeof b) > 0 ? topo_list(b, lin2win) & all : 0; if (!(m >> w & 1)) m |= 1ull << w;
+        int dup = 0; for (int k = 0; k < ns; k++) if (seen[k].lvl == lvl && seen[k].type == type && seen[k].m == m) dup = 1; if (dup || ns >= 256) continue;
+        seen[ns].lvl = (u8)lvl; seen[ns].type = type; seen[ns++].m = m;
+        u8 *e = topo_add(2, 0x38); if (!e) break; long ways = sys_num("/sys/devices/system/cpu/cpu%d/cache/index%d/ways_of_associativity", win2lin[w], ix, 8);
+        e[8] = (u8)lvl; e[9] = ways <= 0 || ways > 255 ? 0xff : (u8)ways; *(u16 *)(e + 0xa) = (u16)sys_num("/sys/devices/system/cpu/cpu%d/cache/index%d/coherency_line_size", win2lin[w], ix, 64);
+        *(u32 *)(e + 0xc) = (u32)sys_num("/sys/devices/system/cpu/cpu%d/cache/index%d/size", win2lin[w], ix, 32768); *(u32 *)(e + 0x10) = type; *(u16 *)(e + 0x26) = 1; *(u64 *)(e + 0x28) = m; }
+    /* packages */
+    done = 0; for (int w = 0; w < np; w++) { if (done >> w & 1) continue; u64 m = 0;
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/package_cpus_list", win2lin[w]); if (sys_read(p, b, sizeof b) > 0) m = topo_list(b, lin2win) & all;
+        else { snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/core_siblings_list", win2lin[w]); if (sys_read(p, b, sizeof b) > 0) m = topo_list(b, lin2win) & all; }
+        if (!(m >> w & 1)) m = all & ~done; done |= m;
+        u8 *e = topo_add(3, 0x30); if (!e) break; int smt = 0; for (u8 *c = topo_ex; c < e; c += *(u32 *)(c + 4)) if (*(u32 *)c == 0 && (*(u64 *)(c + 0x20) & m) && c[8]) smt = 1;
+        e[8] = smt; *(u16 *)(e + 0x1e) = 1; *(u64 *)(e + 0x20) = m; }
+    /* NUMA nodes */
+    u64 nm = 0; for (int n = 0; n < 64; n++) { snprintf(p, sizeof p, "/sys/devices/system/node/node%d/cpulist", n); if (sys_read(p, b, sizeof b) < 0) continue; u64 m = topo_list(b, lin2win) & all; if (!m) continue;
+        u8 *e = topo_add(1, 0x30); if (!e) break; *(u32 *)(e + 8) = n; *(u16 *)(e + 0x1e) = 1; *(u64 *)(e + 0x20) = m; nm |= m; }
+    if (!nm) { u8 *e = topo_add(1, 0x30); if (e) { *(u16 *)(e + 0x1e) = 1; *(u64 *)(e + 0x20) = all; } }
+    /* the one processor group */
+    u8 *e = topo_add(4, 0x50); if (e) { *(u16 *)(e + 8) = 1; *(u16 *)(e + 0xa) = 1; e[0x20] = (u8)np; e[0x21] = (u8)np; *(u64 *)(e + 0x48) = all; }
+}
+/* SystemLogicalProcessorAndGroupInformation: entries of relationship rel (0xffff = all) into buf; STATUS_INFO_LENGTH_MISMATCH + required size if short */
+static NTSTATUS topo_query_ex(u32 rel, u8 *buf, u32 len, u32 *ret)
+{
+    pthread_once(&topo_once, topo_build); u32 need = 0;
+    for (u8 *e = topo_ex; e < topo_ex + topo_ex_len; e += *(u32 *)(e + 4)) if (rel == 0xffff || *(u32 *)e == rel) need += *(u32 *)(e + 4);
+    if (ret) *ret = need; if (len < need) return ST_INFO_LEN; u32 o = 0;
+    for (u8 *e = topo_ex; e < topo_ex + topo_ex_len; e += *(u32 *)(e + 4)) if (rel == 0xffff || *(u32 *)e == rel) { memcpy(buf + o, e, *(u32 *)(e + 4)); o += *(u32 *)(e + 4); }
+    return ST_OK;
+}
+/* SystemLogicalProcessorInformation (x64): 32-byte {ULONG_PTR ProcessorMask; u32 Relationship; union @0x10}; no group records */
+static NTSTATUS topo_query_legacy(u8 *buf, u32 len, u32 *ret)
+{
+    pthread_once(&topo_once, topo_build); u32 need = 0;
+    for (u8 *e = topo_ex; e < topo_ex + topo_ex_len; e += *(u32 *)(e + 4)) if (*(u32 *)e != 4) need += 32;
+    if (ret) *ret = need; if (len < need) return ST_INFO_LEN; u8 *o = buf;
+    for (u8 *e = topo_ex; e < topo_ex + topo_ex_len; e += *(u32 *)(e + 4)) { u32 r = *(u32 *)e; if (r == 4) continue; memset(o, 0, 32); *(u32 *)(o + 8) = r;
+        if (r == 2) { *(u64 *)o = *(u64 *)(e + 0x28); memcpy(o + 0x10, e + 8, 12); }
+        else { *(u64 *)o = *(u64 *)(e + 0x20); if (r == 1) *(u32 *)(o + 0x10) = *(u32 *)(e + 8); else o[0x10] = e[8]; }
+        o += 32; }
+    return ST_OK;
+}
+static int topo_count(void) { pthread_once(&topo_once, topo_build); return topo_np; }
 static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
 {
     greg_t *r = uc->uc_mcontext.gregs;
 #define IS(n) (!strcmp(name, n))
+    /* file-object calls on the -1/-2 process/thread pseudo handles: NT fails them with STATUS_OBJECT_TYPE_MISMATCH. ucrt keeps
+       -2 as the osfhandle of stdio without a console, and LLVM's static init in mesa_llvmpipe's DllMain probes it with GetFileType
+       / GetFinalPathNameByHandleW; "succeeding" there gave an empty object name and a wcschr(NULL+8) AV that failed the DLL load. */
+    if (c->a[0] >= (u64)-2) { size_t nl = strlen(name);
+        if (nl > 6 && !strcmp(name + nl - 4, "File") && !IS("NtCreateFile") && !IS("NtOpenFile") && !IS("NtDeleteFile") && !IS("NtQueryAttributesFile")
+            && !IS("NtQueryFullAttributesFile") && !IS("NtCreateNamedPipeFile") && !IS("NtCreateMailslotFile") && !IS("NtCreatePagingFile")) return (NTSTATUS)0xC0000024; }
     { int th; NTSTATUS ts = ut_syscall(name, c, &th); if (th) return ts; }
     { static int ht = -1; if (ht < 0) ht = getenv("NT_HTRACE") != NULL; if (ht && (IS("NtQueryObject") || IS("NtClose") || IS("NtDuplicateObject") || IS("NtQueryInformationProcess") || IS("NtQuerySystemInformation"))) { struct handle *hh = IS("NtDuplicateObject") ? h_get(c->a[1]) : IS("NtQueryObject") || IS("NtClose") ? h_get(c->a[0]) : NULL; fprintf(stderr, "[ht %d] %s(%#llx,%#llx,%#llx,%#llx) type=%d path=%.80s\n", getpid(), name, (unsigned long long)c->a[0], (unsigned long long)c->a[1], (unsigned long long)c->a[2], (unsigned long long)c->a[3], hh ? hh->type : -1, hh ? hh->path : ""); } }
     /* ObjectHandleFlagInformation (class 4) = {BOOLEAN Inherit, ProtectFromClose}: kernelbase SetHandleInformation does Query+Set;
@@ -911,7 +1566,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if ((h->type != H_FILE && h->type != H_DIR) || h >= &htab[MAXH-2]) { /* other objects: their NT name if they have one, else an empty name (sandbox HandleCloserAgent queries every handle; failure = SBOX_FATAL_CLOSEHANDLES 7010) */
             const char *p = h < &htab[MAXH-2] && h->path[0] == '\\' ? h->path : ""; u32 n = strlen(p), need = 16 + n * 2 + 2; if (c->a[4]) *(u32 *)c->a[4] = need; if (len < need) return ST_INFO_LEN;
             *(u16 *)b = n * 2; *(u16 *)(b + 2) = n ? n * 2 + 2 : 0; *(u64 *)(b + 8) = n ? (u64)(b + 16) : 0; for (u32 i = 0; i < n; i++) ((u16 *)(b + 16))[i] = (u8)p[i]; ((u16 *)(b + 16))[n] = 0; return ST_OK; }
-        const char *p = h->path; if (!strncmp(p, "\\??\\", 4)) p += 4; if (p[0] && p[1] == ':') p += 2; char full[640]; snprintf(full, sizeof full, "\\Device\\HarddiskVolume1%s", p); u32 n = strlen(full), need = 16 + n * 2 + 2;
+        char full[640]; nt_device_path(h->path, full, sizeof full); u32 n = strlen(full), need = 16 + n * 2 + 2;
         if (c->a[4]) *(u32 *)c->a[4] = need; if (len < need) return ST_INFO_LEN;
         *(u16 *)b = n * 2; *(u16 *)(b + 2) = n * 2 + 2; *(u64 *)(b + 8) = (u64)(b + 16); for (u32 i = 0; i < n; i++) ((u16 *)(b + 16))[i] = full[i]; ((u16 *)(b + 16))[n] = 0; return ST_OK; }
     /* ObjectTypeInformation (class 2): OBJECT_TYPE_INFORMATION (0x68 bytes) + type name. Firefox ChannelWin::TransferHandles queries it
@@ -929,11 +1584,16 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     if (IS("NtQueryObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); u8 *b = (u8 *)c->a[2]; if (!h) return ST_INVALID_HANDLE; if (c->a[4]) *(u32 *)c->a[4] = 2; if ((u32)c->a[3] < 2) return ST_INFO_LEN; b[0] = h->inherit ? 1 : 0; b[1] = 0; return ST_OK; }
     if (IS("NtSetInformationObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); if (!h) return ST_INVALID_HANDLE; if ((u32)c->a[3] < 2) return ST_INFO_LEN; h->inherit = ((u8 *)c->a[2])[0] != 0; return ST_OK; }
     { int rh; NTSTATUS rs = reg_syscall(name, c->a, &rh); if (rh) return rs; }
-    if (IS("NtClose")) { struct handle *h = h_get(A(0)); if (!h || h == &htab[MAXH-1] || h == &htab[MAXH-2]) { if (++hc_closebad % 50 == 1 && getenv("NT_HSTAT")) { int ix = H2I(A(0)); fprintf(stderr, "[hstat] closebad h=%#llx idx=%d type=%d tag=%s\n", (unsigned long long)A(0), ix, ix > 0 && ix < MAXH ? htab[ix].type : -1, ix > 0 && ix < MAXH && h_tag[ix] ? h_tag[ix] : "-"); } return ST_INVALID_HANDLE; } if (h->delete_on_close) { char dp[1100]; if (!nt_to_host(h->path, dp, sizeof dp)) { if (h->type == H_DIR) rmdir(dp); else unlink(dp); } h->delete_on_close = 0; } if (afd_isafd(h)) afd_cancel(h); if (h->type == H_FILE) pio_cancel(h, 0); if (h->fd >= 0) close(h->fd); h->type = H_NONE; return ST_OK; }
+    if (IS("NtClose") && h_is_selfproc(H2I(A(0)))) { htab[H2I(A(0))].type = H_NONE; return ST_OK; }
+    if (IS("NtClose")) { struct handle *h = h_get(A(0)); if (!h || h == &htab[MAXH-1] || h == &htab[MAXH-2]) { if (++hc_closebad % 50 == 1 && getenv("NT_HSTAT")) { int ix = H2I(A(0)); fprintf(stderr, "[hstat] closebad h=%#llx idx=%d type=%d tag=%s\n", (unsigned long long)A(0), ix, ix > 0 && ix < MAXH ? htab[ix].type : -1, ix > 0 && ix < MAXH && h_tag[ix] ? h_tag[ix] : "-"); } return ST_INVALID_HANDLE; } if (h->delete_on_close) { char dp[1100]; if (!nt_to_host(h->path, dp, sizeof dp)) { if (h->type == H_DIR) rmdir(dp); else unlink(dp); } h->delete_on_close = 0; } if (afd_isafd(h)) afd_cancel(h); if (h->type == H_FILE) pio_cancel(h, 0); if (h->type == H_FILE && h->xpl) { int k = xpl_slot((int)(h - htab)); if (k >= 0) { close(npipes[k].cfd); npipes[k].name[0] = 0; } xpl_release(h); } if (h->fd >= 0) close(h->fd); h->type = H_NONE; return ST_OK; }
+    if (IS("NtFsControlFile") && (u32)A(5) == 0x110018 && h_get(A(0)) && h_get(A(0))->type == H_OTHER && !strcasecmp(h_get(A(0))->path, "\\Device\\NamedPipe\\")) {
+        NTSTATUS r = npipe_wait((const u8 *)A(6), (u32)A(7)); PTR("wait -> %#x\n", r); if (A(4)) put_iosb(A(4), r, 0); return r; }
     if (IS("NtFsControlFile") && h_get(A(0)) && h_get(A(0))->type == H_FILE && !strncasecmp(h_get(A(0))->path, "\\Device\\NamedPipe", 16)) {
         u32 code = (u32)A(5); NTSTATUS r = ST_OK; u64 info = 0;
         if (code == 0x110008 && h_get(A(0))->async && strcasestr(h_get(A(0))->path, "\\lrpc\\")) return 0x103;  /* LRPC (OLE/COM) server: no cross-process client ever connects; leave the overlapped listen pending instead of faking a connection (rpcrt4 would spin creating instances/threads) */
-        if (code == 0x110008) r = (NTSTATUS)0xC00000B2;               /* FSCTL_PIPE_LISTEN: client already connected (socketpair) */
+        if (code == 0x110008 && h_get(A(0))->xpl) { r = xpl_listen(h_get(A(0)), A(1), A(3), A(4)); PTR("listen %s -> %#x\n", h_get(A(0))->path, r); if (r == 0x103) return r; }
+        else if (code == 0x110004 && h_get(A(0))->xpl) { xpl_disconnect(h_get(A(0))); r = ST_OK; }
+        else if (code == 0x110008) r = (NTSTATUS)0xC00000B2;               /* FSCTL_PIPE_LISTEN: client already connected (socketpair) */
         else if (code == 0x11400C) { if (A(8) && A(9) >= 24) memset((void *)A(8), 0, 24), info = 24; }   /* FSCTL_PIPE_PEEK: nothing buffered */
         else if (code == 0x110004 || code == 0x110018 || code == 0x11C017) r = ST_OK;  /* disconnect / wait / transceive */
         else { if (getenv("NT_UNIMPL")) fprintf(stderr, "[unimpl] pipe fsctl %#x\n", code); r = ST_OK; }
@@ -942,7 +1602,17 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     if (IS("NtCreateNamedPipeFile")) { struct objattr *oa = (struct objattr *)A(2); char n[512]; get_objname(oa, n, sizeof n); pipe_norm(n);
         if (oa && oa->root) { struct handle *rh = h_get(oa->root); if (rh) { char t[1100]; snprintf(t, sizeof t, "%s%s%s", rh->path, rh->path[strlen(rh->path)-1]=='\\'?"":"\\", n); snprintf(n, sizeof n, "%s", t); } }
         else if (n[0] != '\\') { char t[600]; snprintf(t, sizeof t, "\\Device\\NamedPipe\\%s", n); snprintf(n, sizeof n, "%s", t); }
-        if (trace) fprintf(stderr, "   pipe create: %s\n", n); NTSTATUS r = npipe_create((u64 *)A(0), (u32)A(1), n, oa && (oa->attrs & 2)); if (r == 0) { htab[H2I(*(u64 *)A(0))].async = !(A(6) & 0x30); } if (r == 0 && A(3)) { ((u64 *)A(3))[0] = 0; ((u64 *)A(3))[1] = 1; } return r; }
+        if (trace) fprintf(stderr, "   pipe create: %s\n", n); int xl = 0; if (xpl_named(n)) { xl = xpl_get(n); if (xl < 0 && (u32)A(5) == 2) return ST_ACCESS_DENIED; if (xl < 0) xl = 0; }   /* FILE_FLAG_FIRST_PIPE_INSTANCE (FILE_CREATE) while another process serves the name */
+        NTSTATUS r = npipe_create((u64 *)A(0), (u32)A(1), n, oa && (oa->attrs & 2)); if (r == 0) { struct handle *ph = &htab[H2I(*(u64 *)A(0))]; ph->async = !(A(6) & 0x30); ph->xpl = xl; ph->pnowait = (u32)A(9) & 1; } if (r == 0 && A(3)) { ((u64 *)A(3))[0] = 0; ((u64 *)A(3))[1] = 1; } return r; }
+    if (IS("NtDeviceIoControlFile") && h_get(A(0)) && h_get(A(0))->type == H_OTHER && !strcmp(h_get(A(0))->path, "\\Device\\MountPointManager")) {
+        /* IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH: MOUNTMGR_TARGET_NAME {USHORT len; WCHAR name[]} "\Device\HarddiskVolumeN" -> MOUNTMGR_VOLUME_PATHS {ULONG MultiSzLength; "X:\0\0"} (GetFinalPathNameByHandle) */
+        u8 *in = (u8 *)A(6), *out = (u8 *)A(8); u32 inl = (u32)A(7), outl = (u32)A(9);
+        if ((u32)A(5) != 0x6D0030 || !in || inl < 2) { put_iosb(A(4), (NTSTATUS)0xC0000010, 0); return (NTSTATUS)0xC0000010; }
+        u32 nl = *(u16 *)in / 2; char nm[128]; u32 k = 0; for (; k < nl && k < sizeof nm - 1 && 2 + k * 2 + 2 <= inl; k++) nm[k] = (char)((u16 *)(in + 2))[k]; nm[k] = 0;
+        int L = !strncasecmp(nm, "\\Device\\HarddiskVolume", 22) ? drv_of_volno(atoi(nm + 22)) : -1; if (L >= 0) { drv_load(); if (!(drv_mask & 1u << L)) L = -1; }
+        if (L < 0) { put_iosb(A(4), ST_NOT_FOUND, 0); return ST_NOT_FOUND; }
+        if (outl < 12) { if (outl >= 4) *(u32 *)out = 8; put_iosb(A(4), (NTSTATUS)0x80000005, 4); return (NTSTATUS)0x80000005; }
+        *(u32 *)out = 8; u16 *w = (u16 *)(out + 4); w[0] = 'A' + L; w[1] = ':'; w[2] = 0; w[3] = 0; put_iosb(A(4), ST_OK, 12); return ST_OK; }
     if (IS("NtDeviceIoControlFile") && h_get(A(0)) && h_get(A(0))->type == H_OTHER && !strcmp(h_get(A(0))->path, "\\Device\\KsecDD")) {
         /* ksecdd: RtlGenRandom (0x390008) and RtlEncryptMemory/RtlDecryptMemory (0x39000e..0x390022). The "cipher" is a fixed XOR keystream:
            self-inverse, so a decrypt always undoes an encrypt, in this process or any other (advapi32 SystemFunction040/041 rely on this) */
@@ -957,7 +1627,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         u32 code = (u32)A(5); u64 *iosb = (u64 *)A(4); if (code == 0x128004) { if (iosb) { iosb[0] = 0; iosb[1] = 0; } return ST_OK; }   /* TCP_SET_INFORMATION_EX (wshtcpip socket options): accept, the host socket owns them */
         if (code != 0x120003) { if (getenv("NT_UNIMPL")) fprintf(stderr, "[unimpl] \\Device\\Tcp ioctl %#x\n", code); return (NTSTATUS)0xC0000010; }
         u32 need = 0; int n = tdi_query((u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &need);
-        if (n < 0) { if (iosb) { iosb[0] = 0xC000000D; iosb[1] = 0; } return (NTSTATUS)0xC000000D; }
+        if (n < 0) { if (getenv("NT_UNIMPL") && A(7) >= 20) { u32 *q = (u32 *)A(6); fprintf(stderr, "[unimpl] tdi_query ent=%#x inst=%u cls=%#x id=%#x\n", q[0], q[1], q[2], q[4]); } if (iosb) { iosb[0] = 0xC000000D; iosb[1] = 0; } return (NTSTATUS)0xC000000D; }
         NTSTATUS st = need > (u32)n ? (NTSTATUS)0x80000005 : ST_OK;
         if (iosb) { iosb[0] = (u32)st; iosb[1] = st ? need : (u32)n; } return st; }
     if (IS("NtDeviceIoControlFile")) { u64 *iosb = (u64 *)A(4); u64 info = 0; NTSTATUS st; if (aud_kind_of(h_get(A(0)))) st = aud_ioctl(h_get(A(0)), A(1), A(4), (u32)A(5), (u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &info); else if (!idev_ioctl(h_get(A(0)), (u32)A(5), (u8 *)A(8), (u32)A(9), &info, &st)) st = console_ioctl(A(0), (u32)A(5), (u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &info);
@@ -977,6 +1647,8 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (uc->uc_mcontext.fpregs && (*(u32 *)(ctx + 0x30) & 0x8)) for (int xi = 0; xi < 16; xi++) memcpy(&uc->uc_mcontext.fpregs->_xmm[xi], ctx + 0x1a0 + xi * 16, 16);
         { static u64 ustart_addr; if (!ustart_addr) ustart_addr = (u64)find_export(ntdll_img, "RtlUserThreadStart"); if (r[REG_RIP] == ustart_addr && (r[REG_RSP] & 0xf) == 0) r[REG_RSP] -= 0x28; }
         r[REG_EFL] = *(u32 *)(ctx + 0x44);
+        if (ns_depth) { ns_rec(r, 2); if (ns_sticky && ns_sb4) { ns_sticky = 0; ns_stop("continue-after-setb4"); } else if (--ns_depth > 0) r[REG_EFL] |= 0x100; else ns_stop("continue"); }
+        if ((u8)A(1) && nuapc) apc_deliver(r, uc);   /* TestAlert: KiUserApcDispatcher's NtContinue(ctx, TRUE) runs the next queued APC */
         return (NTSTATUS)0x7fffffff; /* sentinel: registers fully set */
     }
     if (IS("NtAllocateVirtualMemoryEx")) { /* (proc, *base, *size, type, prot, ext, n): same as NtAllocateVirtualMemory without zero-bits; extended params (alignment, numa) ignored */
@@ -1058,7 +1730,12 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (found) {
             u32 prot = perm[0] != 'r' ? 1 : perm[2] == 'x' ? (perm[1] == 'w' ? 0x40 : 0x20) : (perm[1] == 'w' ? 4 : 2);
             u64 off; const char *mn = foreign ? "?" : mod_for(page, &off); u32 type = strcmp(mn, "?") ? 0x1000000 : 0x20000;
-            *(u64 *)buf = page; *(u64 *)(buf + 8) = rs; *(u32 *)(buf + 0x10) = prot; *(u64 *)(buf + 0x18) = re - page; *(u32 *)(buf + 0x20) = 0x1000; *(u32 *)(buf + 0x24) = prot; *(u32 *)(buf + 0x28) = type;
+            u32 aprot = prot;
+            /* an image view is one allocation, as on NT: AllocationBase = the image base and AllocationProtect = PAGE_EXECUTE_WRITECOPY for every
+               region of it, and no region runs past SizeOfImage (NT_QVMOLD: the old per-host-mapping values) */
+            if (type == 0x1000000 && !getenv("NT_QVMOLD")) { u64 mb = page - off, me = 0; for (int i = 0; i < nmods; i++) if (mods[i].base == mb) { me = mb + mods[i].size; break; }
+                rs = mb; aprot = 0x80; if (me && re > me) re = me; }
+            *(u64 *)buf = page; *(u64 *)(buf + 8) = rs; *(u32 *)(buf + 0x10) = aprot; *(u64 *)(buf + 0x18) = re - page; *(u32 *)(buf + 0x20) = 0x1000; *(u32 *)(buf + 0x24) = prot; *(u32 *)(buf + 0x28) = type;
             if (resv_none) { *(u32 *)(buf + 0x10) = 4; *(u32 *)(buf + 0x20) = 0x2000; *(u32 *)(buf + 0x24) = 0; }   /* MEM_RESERVE, Protect 0 */
         } else {
             u64 end = nextstart == ~0ull ? 0x7ffffffe0000ull : nextstart;
@@ -1076,12 +1753,33 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     if (IS("NtQueryInformationProcess")) {
         { struct handle *ph = h_get(A(0)); if (ph && ph != &htab[MAXH-1] && ph->type == H_PROCESS && (u32)A(1) == 0) { u8 *b = (u8 *)A(2); if ((u32)A(3) < 48) return ST_INFO_LEN; { int64_t z = 0; if (!ph->exited) ctl_fd_parent_wait(ph, &z); } memset(b, 0, 48); *(u32 *)b = ph->exit_status; *(u64 *)(b + 8) = ph->child_peb; *(u64 *)(b + 0x20) = NTID(ph->pid); if (A(4)) *(u32 *)A(4) = 48; return ST_OK; } }
         u32 cls = (u32)A(1); u8 *buf = (u8 *)A(2); u32 len = (u32)A(3); u32 *ret = (u32 *)A(4);
+        if (cls == 27 || cls == 43) { /* ProcessImageFileName (\Device\HarddiskVolume1\..) / ProcessImageFileNameWin32 (C:\..): UNICODE_STRING + chars */
+            char img[600] = ""; struct handle *ph = h_get(A(0));
+            if (ph && ph != &htab[MAXH-1] && ph->type == H_PROCESS) { if (ph->pid <= 0 || !peer_proc_image(ph->pid, img, sizeof img, NULL)) return ST_ACCESS_DENIED; }
+            else { u8 *pp = *(u8 **)(peb + 0x20); u16 il = pp ? *(u16 *)(pp + 0x60) : 0; u16 *iw = pp ? *(u16 **)(pp + 0x68) : NULL; u32 k = 0; for (; iw && k < il / 2 && k < sizeof img - 1; k++) img[k] = (char)iw[k]; img[k] = 0; }
+            const char *s = img; if (!strncmp(s, "\\??\\", 4)) s += 4; char full[660];
+            if (cls == 27) nt_device_path(s, full, sizeof full); else snprintf(full, sizeof full, "%s", s);
+            u32 n = strlen(full), need = 16 + n * 2 + 2; if (ret) *ret = need; if (len < need) return ST_INFO_LEN;
+            memset(buf, 0, 16); u16 *w = (u16 *)(buf + 16); for (u32 k = 0; k < n; k++) w[k] = (u8)full[k]; w[n] = 0;
+            *(u16 *)buf = n * 2; *(u16 *)(buf + 2) = n * 2 + 2; *(u64 *)(buf + 8) = (u64)w; return ST_OK; }
         if (cls == 0) { if (len < 48) return ST_INFO_LEN; memset(buf, 0, 48); *(u64 *)(buf + 8) = (u64)peb; *(u64 *)(buf + 32) = NTID(getpid()); if (ret) *ret = 48; return ST_OK; }
         if (cls == 1) { /* ProcessQuotaLimits: QUOTA_LIMITS {Paged, NonPaged, MinWS, MaxWS, PagefileLimit : SIZE_T; TimeLimit : LARGE_INTEGER} = no limits */
             if (len < 48) return ST_INFO_LEN; memset(buf, 0xff, 48); *(u64 *)(buf + 16) = 0; if (ret) *ret = 48; return ST_OK; }
         if (cls == 3) { /* ProcessVmCounters: VM_COUNTERS (11 SIZE_T): virtual size, working set, pagefile usage from /proc/self/statm */
             if (len < 88) return ST_INFO_LEN; memset(buf, 0, len < 128 ? len : 128); u64 vsz = 0, rss = 0; FILE *sf = fopen("/proc/self/statm", "r"); if (sf) { fscanf(sf, "%lu %lu", &vsz, &rss); fclose(sf); } vsz *= 4096; rss *= 4096;
             *(u64 *)buf = vsz; *(u64 *)(buf + 8) = vsz; *(u64 *)(buf + 24) = rss; *(u64 *)(buf + 32) = rss; *(u64 *)(buf + 72) = rss; *(u64 *)(buf + 80) = rss; if (ret) *ret = 88; return ST_OK; }
+        if (cls == 23) { /* ProcessDeviceMap (query): {ULONG DriveMap; UCHAR DriveType[32]} - GetLogicalDrives, GetDriveType's fast path, the shell's This PC */
+            if (len < 36) return ST_INFO_LEN; drv_load(); memset(buf, 0, 36); *(u32 *)buf = drv_mask; for (int i = 0; i < 26; i++) if (drv_mask & 1u << i) buf[4 + i] = 3;   /* DRIVE_FIXED */
+            if (ret) *ret = 36; return ST_OK; }
+        if (cls == 4) { /* ProcessTimes: KERNEL_USER_TIMES {CreateTime, ExitTime, KernelTime, UserTime}. Unimplemented, GetProcessTimes
+                           failed and Wow.exe's crash report read "App Up Time: 20780 days". CreateTime = boot time (btime) + starttime ticks. */
+            if (len < 32) return ST_INFO_LEN; struct handle *ph = h_get(A(0)); int pid = ph && ph != &htab[MAXH-1] && ph->type == H_PROCESS && ph->pid > 0 ? ph->pid : getpid();
+            u64 btime = 0, st0 = 0, ut = 0, kt = 0; long hz = sysconf(_SC_CLK_TCK); char pth[64], sb[1024]; FILE *f = fopen("/proc/stat", "r");
+            if (f) { char ln[256]; while (fgets(ln, sizeof ln, f)) if (!strncmp(ln, "btime ", 6)) { btime = strtoull(ln + 6, 0, 10); break; } fclose(f); }
+            snprintf(pth, sizeof pth, "/proc/%d/stat", pid); f = fopen(pth, "r");
+            if (f) { size_t n = fread(sb, 1, sizeof sb - 1, f); sb[n] = 0; fclose(f); char *p = strrchr(sb, ')'); if (p) { int fld = 2; for (p++; *p && fld < 22; p++) if (*p == ' ') { fld++; if (fld == 14) ut = strtoull(p + 1, 0, 10); if (fld == 15) kt = strtoull(p + 1, 0, 10); if (fld == 22) st0 = strtoull(p + 1, 0, 10); } } }
+            memset(buf, 0, 32); struct timespec cts = { (time_t)(btime + st0 / hz), (long)(st0 % hz) * (1000000000L / hz) };
+            *(u64 *)buf = nt_time(cts); *(u64 *)(buf + 16) = kt * (10000000ull / hz); *(u64 *)(buf + 24) = ut * (10000000ull / hz); if (ret) *ret = 32; return ST_OK; }
         if (cls == 36) { if (len < 4) return ST_INFO_LEN; *(u32 *)buf = 0x5eed1234; if (ret) *ret = 4; return ST_OK; }
         if (cls == 26) { if (len < 8) return ST_INFO_LEN; *(u64 *)buf = (u64)peb32; if (ret) *ret = 8; return ST_OK; }   /* ProcessWow64Information: the PEB32 */
         if (cls == 29) { *(u32 *)buf = 0; if (ret) *ret = 4; return ST_OK; }
@@ -1090,19 +1788,48 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             if (fdsock_in >= 0) drain_injected(); u32 cnt = 0; H_EACH(i, 1) if (htab[i].type != H_NONE && htab[i].type != H_RESV) { if (cls == 58 && (cnt + 1) * 4 <= len) ((u32 *)buf)[cnt] = (u32)I2H(i); cnt++; }
             if (cls == 20) { if (len < 4) return ST_INFO_LEN; *(u32 *)buf = cnt; if (ret) *ret = 4; return ST_OK; }
             if (ret) *ret = cnt * 4; return cnt * 4 > len ? ST_INFO_LEN : ST_OK; }
-        if (cls == 31 || cls == 12 || cls == 7 || cls == 34) { if (len >= 4) *(u32 *)buf = 0; if (ret) *ret = 4; return ST_OK; }
-        if (cls == 14 || cls == 18 || cls == 30) { if (len >= 8) *(u64 *)buf = 0; if (ret) *ret = 8; return ST_OK; }
+        /* anti-debug probes must read "no debugger" exactly as Windows reports it: ProcessDebugPort (7) is a pointer-sized port (writing only
+           4 bytes would leave stack garbage in the high half, read as an attached debugger), ProcessDebugObjectHandle (30) fails with
+           STATUS_PORT_NOT_SET, ProcessDebugFlags (31) is NoDebugInherit = 1 */
+        if (cls == 7) { if (len != 8) return ST_INFO_LEN; *(u64 *)buf = 0; if (ret) *ret = 8; return ST_OK; }
+        if (cls == 30) { if (len != 8) return ST_INFO_LEN; *(u64 *)buf = 0; if (ret) *ret = 8; return (NTSTATUS)0xC0000353; }
+        if (cls == 31) { if (len != 4) return ST_INFO_LEN; *(u32 *)buf = 1; if (ret) *ret = 4; return ST_OK; }
+        if (cls == 52) { /* ProcessMitigationPolicy: {PROCESS_MITIGATION_POLICY Policy; union {DWORD Flags}} - in: Policy; out: no mitigations */
+            if (len != 8) return ST_INFO_LEN; *(u32 *)(buf + 4) = 0; if (ret) *ret = 8; return ST_OK; }
+        if (cls == 12 || cls == 34) { if (len >= 4) *(u32 *)buf = 0; if (ret) *ret = 4; return ST_OK; }
+        if (cls == 14 || cls == 18) { if (len >= 8) *(u64 *)buf = 0; if (ret) *ret = 8; return ST_OK; }
         return ST_NOTIMPL;
     }
     if (IS("NtSetSystemInformation")) { u32 cls = (u32)A(0); if (cls == 26) return ntk_load_gdi((u8 *)A(1)); return ST_OK; }
+    /* ThreadNameInformation (38): {UNICODE_STRING ThreadName; WCHAR data[]}. Set/GetThreadDescription. A query too small for the
+       record must fail with STATUS_BUFFER_TOO_SMALL and the needed size: kernel32!GetThreadDescription only allocates on that status,
+       and on STATUS_SUCCESS returns HRESULT 0x10000000 (a success) with a NULL string, which Wow.exe then reads (+0x2484d3). */
+    if ((IS("NtQueryInformationThread") || IS("NtSetInformationThread")) && (u32)c->a[1] == 38) {
+        static struct { u32 tid; u16 len; u16 s[255]; } tn[512]; static pthread_mutex_t tnl = PTHREAD_MUTEX_INITIALIZER;
+        u32 tid = (i64)c->a[0] == -2 ? *(u32 *)(teb + 0x48) : ut_tid_of_handle(c->a[0]); u8 *buf = (u8 *)c->a[2]; u32 len = (u32)c->a[3];
+        pthread_mutex_lock(&tnl); int k = -1, fr = -1; for (int i = 0; i < 512; i++) { if (tid && tn[i].tid == tid) { k = i; break; } if (fr < 0 && !tn[i].tid) fr = i; }
+        NTSTATUS st = ST_OK;
+        if (IS("NtSetInformationThread")) {
+            if (len < 16 || !buf) st = ST_INFO_LEN;
+            else { u16 n = *(u16 *)buf / 2; u16 *src = *(u16 **)(buf + 8); if (n > 255) n = 255; if (k < 0) k = fr;
+                if (k >= 0 && tid) { tn[k].tid = tid; tn[k].len = n; if (n && src) memcpy(tn[k].s, src, n * 2); else tn[k].len = 0; } }
+        } else {
+            u32 n = k >= 0 ? tn[k].len : 0, need = 16 + n * 2; if (c->a[4]) *(u32 *)c->a[4] = need;
+            if (len < need || !buf) st = ST_BUF_TOO_SMALL;
+            else { *(u16 *)buf = *(u16 *)(buf + 2) = (u16)(n * 2); *(u32 *)(buf + 4) = 0; *(u64 *)(buf + 8) = n ? (u64)(buf + 16) : 0; if (n) memcpy(buf + 16, tn[k].s, n * 2); }
+        }
+        pthread_mutex_unlock(&tnl); return st; }
     if (IS("NtSetInformationThread") && (u32)c->a[1] == 5 && (i64)c->a[0] != -2) { struct handle *t = h_get(c->a[0]); if (t && t->type == H_THREAD) t->imptoken = c->a[2] && *(u64 *)c->a[2]; return ST_OK; } /* ThreadImpersonationToken on another thread (sandbox initial token): remembered so NtOpenThreadToken can confirm it */
     if (IS("NtSetInformationProcess") || IS("NtSetInformationThread") || IS("NtSetInformationObject")) return ST_OK;
     if (IS("NtQueryInformationThread")) {
         u32 cls = (u32)A(1); u8 *buf = (u8 *)A(2); u32 len = (u32)A(3); u32 *ret = (u32 *)A(4);
-        if (cls == 0 && len >= 48) { memset(buf, 0, 48); *(u64 *)(buf + 8) = (u64)teb; *(u64 *)(buf + 16) = NTID(getpid()); *(u64 *)(buf + 24) = NTID(syscall(SYS_gettid)); if (ret) *ret = 48; return ST_OK; }
+        if (cls == 0 && len >= 48) { memset(buf, 0, 48); *(u64 *)(buf + 8) = (u64)teb; *(u64 *)(buf + 16) = NTID(getpid()); *(u64 *)(buf + 24) = *(u64 *)(teb + 0x48); if (ret) *ret = 48; return ST_OK; }
         if (len >= 8) memset(buf, 0, len < 16 ? len : 16);
         if (ret) *ret = len < 8 ? len : 8; return ST_OK;
     }
+    if (IS("NtQuerySystemInformationEx") && (u32)A(0) == 0x6b) {   /* SystemLogicalProcessorAndGroupInformation: input is the LOGICAL_PROCESSOR_RELATIONSHIP */
+        if (!A(1) || (u32)A(2) < 4) return ST_INVALID_PARAM; u32 rel = *(u32 *)A(1); if (rel > 7 && rel != 0xffff) return ST_INVALID_PARAM;
+        return topo_query_ex(rel, (u8 *)A(3), (u32)A(4), (u32 *)A(5)); }
     if (IS("NtQuerySystemInformationEx") && (u32)A(0) == 181) {   /* SystemSupportedProcessorArchitectures: {Machine:16, KernelMode, UserMode, Native, Process, WoW64Container} */
         u32 *o = (u32 *)A(3); u32 len = (u32)A(4); if (len < 12) return ST_INFO_LEN;
         o[0] = 0x8664 | 1u << 16 | 1u << 17 | 1u << 18 | (wow64 ? 0 : 1u << 19); o[1] = 0x14c | 1u << 17 | 1u << 20 | (wow64 ? 1u << 19 : 0); o[2] = 0;
@@ -1110,7 +1837,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     if (IS("NtQuerySystemInformation")) {
         u32 cls = (u32)A(0); u8 *buf = (u8 *)A(1); u32 len = (u32)A(2); u32 *ret = (u32 *)A(3);
         if (cls == 0) {   /* SystemBasicInformation (x64: 0x40 bytes) */
-            if (len < 0x40) return ST_INFO_LEN; memset(buf, 0, 0x40); long np = sysconf(_SC_NPROCESSORS_ONLN); if (np < 1) np = 1; if (np > 64) np = 64; u64 pages = (u64)sysconf(_SC_PHYS_PAGES);
+            if (len < 0x40) return ST_INFO_LEN; memset(buf, 0, 0x40); long np = topo_count(); u64 pages = (u64)sysconf(_SC_PHYS_PAGES);
             *(u32 *)(buf + 4) = 156250; *(u32 *)(buf + 8) = 4096; *(u32 *)(buf + 0xc) = (u32)pages; *(u32 *)(buf + 0x10) = 1; *(u32 *)(buf + 0x14) = (u32)pages; *(u32 *)(buf + 0x18) = 0x10000;
             *(u64 *)(buf + 0x20) = 0x10000; *(u64 *)(buf + 0x28) = 0x7FFFFFFEFFFFull; *(u64 *)(buf + 0x30) = np >= 64 ? ~0ull : ((1ull << np) - 1); buf[0x38] = (u8)np; if (ret) *ret = 0x40; return ST_OK; }
         if (cls == 1) {   /* SystemProcessorInformation: PROCESSOR_ARCHITECTURE_AMD64, level 6 */
@@ -1128,6 +1855,12 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             if (len < 12) return ST_INFO_LEN; memset(buf, 0, 12); long np = sysconf(_SC_NPROCESSORS_ONLN); *(u16 *)buf = 0; *(u16 *)(buf + 2) = 6; *(u16 *)(buf + 4) = 0x0a01; *(u16 *)(buf + 6) = (u16)(np > 0 ? (np > 32 ? 32 : np) : 1); if (ret) *ret = 12; return ST_OK; }
         if (cls == 0xc4 || cls == 0xc8) { if (len < 0x80) return ST_INFO_LEN; memset(buf, 0, 0x80); if (ret) *ret = 0x80; return ST_OK; }
         if (cls == 0x15 || cls == 0x62 || cls == 0xa4) { if (ret) *ret = 0; return ST_OK; }
+        /* SystemRangeStartInformation: kernel32 reads it once into SystemRangeStart, and GlobalLock / GlobalSize treat any GMEM_FIXED pointer
+           >= it as invalid. Left at 0, every fixed block failed to lock (user32's GetClipboardData copies clipboard data into one: pastes came out empty). */
+        if (cls == 0x1c) {   /* SystemTimeAdjustmentInformation (GetSystemTimeAdjustment): {TimeAdjustment, TimeIncrement, Enable}; no adjustment, 15.625 ms tick */
+            if (len < 12) return ST_INFO_LEN; *(u32 *)buf = 156250; *(u32 *)(buf + 4) = 156250; *(u32 *)(buf + 8) = 0; buf[8] = 1; if (ret) *ret = 12; return ST_OK; }
+        if (cls == 0x49) return topo_query_legacy(buf, len, ret);   /* SystemLogicalProcessorInformation */
+        if (cls == 0x32) { if (len < 8) return ST_INFO_LEN; *(u64 *)buf = 0xFFFF800000000000ull; if (ret) *ret = 8; return ST_OK; }
         return ST_NOTIMPL;
     }
     if (IS("NtCreateDirectoryObject") || IS("NtOpenDirectoryObject")) {
@@ -1152,14 +1885,19 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (!strcasecmp(n, "\\Device\\Afd\\Endpoint")) return afd_create(ph, (u8 *)A(9), (u32)A(10), (u64)iosb);
         if (!strcasecmp(n, "\\Device\\Tcp") || !strcasecmp(n, "\\Device\\Tcp6") || !strcasecmp(n, "\\Device\\Udp") || !strcasecmp(n, "\\Device\\Afd") || !strncasecmp(n, "\\Device\\Afd\\", 12)) { int i = h_alloc(H_OTHER); snprintf(htab[i].path, sizeof htab[i].path, "%s", n); *ph = I2H(i); if (iosb) { ((u64 *)iosb)[0] = 0; ((u64 *)iosb)[1] = 1; } return ST_OK; }
         if (!strncasecmp(n, "\\Device\\NamedPipe", 16)) {
-            if (!n[16] || !strcmp(n + 16, "\\")) { int i = h_alloc(H_OTHER); snprintf(htab[i].path, sizeof htab[i].path, "\\Device\\NamedPipe\\"); *ph = I2H(i); if (iosb) { ((u64 *)iosb)[0] = 0; ((u64 *)iosb)[1] = 1; } return ST_OK; }
+            if (!n[17] || !strcmp(n + 17, "\\")) { int i = h_alloc(H_OTHER);   /* the \Device\NamedPipe\ root (WaitNamedPipe's FSCTL_PIPE_WAIT target) */ snprintf(htab[i].path, sizeof htab[i].path, "\\Device\\NamedPipe\\"); *ph = I2H(i); if (iosb) { ((u64 *)iosb)[0] = 0; ((u64 *)iosb)[1] = 1; } return ST_OK; }
             if (npipe_open(n, ph, oa && (oa->attrs & 2))) { htab[H2I(*ph)].async = !(opts & 0x30); if (iosb) { ((u64 *)iosb)[0] = 0; ((u64 *)iosb)[1] = 1; } return ST_OK; }
             return ST_NOT_FOUND; }
         if (idev_open(n, ph, iosb)) return ST_OK;
         if (aud_open(n, ph, iosb)) return ST_OK;
-        if (!strncasecmp(n, "\\Device\\HarddiskVolume1", 23) && (!n[23] || n[23]=='\\')) { char t[600]; snprintf(t, sizeof t, "\\??\\C:%s", n[23] ? n + 23 : "\\"); snprintf(n, sizeof n, "%s", t); }
+        if (!strncasecmp(n, "\\Device\\HarddiskVolume", 22) && isdigit((unsigned char)n[22])) { char *e; int L = drv_of_volno((int)strtol(n + 22, &e, 10)); if (L >= 0 && (!*e || *e == '\\')) { char t[600]; snprintf(t, sizeof t, "\\??\\%c:%s", 'A' + L, *e ? e : "\\"); snprintf(n, sizeof n, "%s", t); } }
+        if (!strcasecmp(n, "\\Device\\MountPointManager")) { int i = h_alloc(H_OTHER); snprintf(htab[i].path, sizeof htab[i].path, "\\Device\\MountPointManager"); *ph = I2H(i); put_iosb(iosb, ST_OK, 1); return ST_OK; }
         if (!strncmp(n, "\\Device\\", 8) || !strncmp(n, "\\KnownDlls", 10)) return ST_NOT_FOUND;
+        { /* "C:\dir\" names the same object as "C:\dir" (CreateDirectory("C:\windows\Installer\") from msi, then files inside it); keep "\??\C:\" */
+          size_t L = strlen(n), keep = !strncmp(n, "\\??\\", 4) && nt_drive_of(n) >= 0 ? 7 : 1; while (L > keep && n[L - 1] == '\\') n[--L] = 0; }
         int rc = nt_to_host(n, hp, sizeof hp);
+        { const char *fs = getenv("NT_FILESUB"), *eq = fs ? strchr(fs, '=') : 0;   /* debug: NT_FILESUB=<substr>=<hostpath>, read-only opens with access 0x80100080 only */
+          if (eq && (access == 0x80100080 || getenv("NT_FILESUB_ANY"))) {   /* NT_FILESUB_ANY: every open of the path, the loader's image map included */ char sub[256]; snprintf(sub, sizeof sub, "%.*s", (int)(eq - fs), fs); if (strcasestr(n, sub)) { snprintf(hp, sizeof hp, "%s", eq + 1); rc = 0; fprintf(stderr, "[filesub] %s -> %s\n", n, hp); } } }
         struct stat st; int exists = !rc && stat(hp, &st) == 0;
         int isdir_existing = exists && S_ISDIR(st.st_mode); int want_write = (access & (0x40000000 | 0x2 | 0x4 | 0x10000 | 0x100)) != 0;   /* GENERIC_WRITE, FILE_WRITE_DATA, FILE_APPEND_DATA, DELETE, FILE_WRITE_ATTRIBUTES */
         if (rc && !(disp == 0 || disp == 2 || disp == 3 || disp == 5)) return nt_missing_status(n);
@@ -1202,8 +1940,11 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (cls == 6) { if (len < 8) return ST_INFO_LEN; *(u64 *)buf = st.st_ino; put_iosb(iosb, 0, 8); return ST_OK; }
         if (cls == 34) { /* FileNetworkOpenInformation */ if (len < 56) return ST_INFO_LEN; memset(buf, 0, 56); *(u64 *)buf = nt_time(st.st_ctim); *(u64 *)(buf + 8) = nt_time(st.st_atim); *(u64 *)(buf + 16) = nt_time(st.st_mtim); *(u64 *)(buf + 24) = nt_time(st.st_mtim); *(u64 *)(buf + 32) = S_ISDIR(st.st_mode) ? 0 : (st.st_size + 4095) & ~4095ull; *(u64 *)(buf + 40) = S_ISDIR(st.st_mode) ? 0 : st.st_size; *(u32 *)(buf + 48) = nt_file_attrs(&st); put_iosb(iosb, 0, 56); return ST_OK; }
         if (cls == 35) { /* FileAttributeTagInformation: attributes + reparse tag (none) */ if (len < 8) return ST_INFO_LEN; *(u32 *)buf = nt_file_attrs(&st); *(u32 *)(buf + 4) = 0; put_iosb(iosb, 0, 8); return ST_OK; }
+        if (cls == 28) { /* FileCompressionInformation (GetCompressedFileSize): uncompressed, size = file size */ if (len < 16) return ST_INFO_LEN; memset(buf, 0, 16); *(u64 *)buf = S_ISDIR(st.st_mode) ? 0 : st.st_size; put_iosb(iosb, 0, 16); return ST_OK; }
         if (cls == 7 || cls == 16 || cls == 8) { if (len >= 4) *(u32 *)buf = 0; put_iosb(iosb, 0, 4); return ST_OK; }
-        if (cls == 9 || cls == 0x30) { const char *p = h->path; if (!strncmp(p, "\\??\\", 4)) p += 4; if (p[0] && p[1] == ':') p += 2; int n = strlen(p); if (!n) { p = "\\"; n = 1; } if (len < 4 + n * 2) return ST_BUF_TOO_SMALL; *(u32 *)buf = n * 2; for (int i = 0; i < n; i++) ((u16 *)(buf + 4))[i] = p[i]; put_iosb(iosb, 0, 4 + n * 2); return ST_OK; }
+        if (cls == 9 || cls == 0x30) { const char *p = h->path; if (!strncmp(p, "\\??\\", 4)) p += 4; if (p[0] && p[1] == ':') p += 2; int n = strlen(p); if (!n) { p = "\\"; n = 1; } if (len < 8) return ST_INFO_LEN; *(u32 *)buf = n * 2;
+            if (len < 4 + n * 2) { /* NT: partial name + full FileNameLength + STATUS_BUFFER_OVERFLOW (ntmarta/GetFinalPathNameByHandle size from it; Burn's ResetPathPermissions) */
+                for (int i = 0; i < (int)(len - 4) / 2; i++) ((u16 *)(buf + 4))[i] = p[i]; put_iosb(iosb, (NTSTATUS)0x80000005, len & ~1u); return (NTSTATUS)0x80000005; } for (int i = 0; i < n; i++) ((u16 *)(buf + 4))[i] = p[i]; put_iosb(iosb, 0, 4 + n * 2); return ST_OK; }
         if (trace) fprintf(stderr, "   NtQueryInformationFile unhandled class %u\n", cls);
         return ST_NOTIMPL;
     }
@@ -1212,7 +1953,12 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (!h) return ST_INVALID_HANDLE;
         struct statvfs sv; if (fstatvfs(h->fd >= 0 ? h->fd : 0, &sv)) memset(&sv, 0, sizeof sv);
         u64 bs = sv.f_frsize ? sv.f_frsize : 4096;
-        if (cls == 1) { const char *lab = "LIBERNT"; u32 nl = strlen(lab) * 2, need = 18 + nl; if (len < need) return ST_BUF_TOO_SMALL; memset(buf, 0, need); *(u64 *)buf = 0; *(u32 *)(buf + 8) = 0x1234ABCD; *(u32 *)(buf + 12) = nl; buf[16] = 0; for (u32 i = 0; i < nl / 2; i++) ((u16 *)(buf + 18))[i] = lab[i]; put_iosb(iosb, 0, need); return ST_OK; }
+        int L = nt_drive_of(h->path); if (L < 0) L = 2;
+        if (cls == 1) { /* FileFsVolumeInformation: C: keeps LIBERNT/0x1234ABCD; host drives are labelled after their directory (Z: = "Root") */
+            char lab[64] = "LIBERNT"; u32 ser = 0x1234ABCD;
+            if (L != 2) { if (!drv_loaded) drv_load(); const char *r = drv_root[L], *b = strrchr(r, '/'); b = b && b[1] ? b + 1 : NULL; snprintf(lab, sizeof lab, "%.32s", b ? b : "Root");
+                for (char *q = lab; *q; q++) if ((unsigned char)*q >= 0x80) *q = '_'; ser = 0x4E540000u ^ (u32)(drv_dev[L] * 2654435761u) ^ (u32)L; }
+            u32 nl = strlen(lab) * 2, need = 18 + nl; if (len < need) return ST_BUF_TOO_SMALL; memset(buf, 0, need); *(u64 *)buf = 0; *(u32 *)(buf + 8) = ser; *(u32 *)(buf + 12) = nl; buf[16] = 0; for (u32 i = 0; i < nl / 2; i++) ((u16 *)(buf + 18))[i] = lab[i]; put_iosb(iosb, 0, need); return ST_OK; }
         if (cls == 3) { if (len < 24) return ST_INFO_LEN; *(u64 *)buf = sv.f_blocks * bs / 4096; *(u64 *)(buf + 8) = sv.f_bavail * bs / 4096; *(u32 *)(buf + 16) = 8; *(u32 *)(buf + 20) = 512; put_iosb(iosb, 0, 24); return ST_OK; }
         if (cls == 7) { if (len < 32) return ST_INFO_LEN; *(u64 *)buf = sv.f_blocks * bs / 4096; *(u64 *)(buf + 8) = sv.f_bavail * bs / 4096; *(u64 *)(buf + 16) = sv.f_bavail * bs / 4096; *(u32 *)(buf + 24) = 8; *(u32 *)(buf + 28) = 512; put_iosb(iosb, 0, 32); return ST_OK; }
         if (cls == 4) { if (len < 8) return ST_INFO_LEN; *(u32 *)buf = 7; *(u32 *)(buf + 4) = 0; put_iosb(iosb, 0, 8); return ST_OK; }
@@ -1242,6 +1988,8 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     if (IS("NtSetInformationFile")) {
         struct handle *h = h_get(A(0)); u64 iosb = A(1); u8 *buf = (u8 *)A(2); u32 len = (u32)A(3), cls = (u32)A(4);
         if (!h) return ST_INVALID_HANDLE;
+        if (cls == 23 && len >= 8 && !strncasecmp(h->path, "\\Device\\NamedPipe", 16)) { h->pnowait = ((u32 *)buf)[1] & 1; PTR("pipe info %s readmode=%u nowait=%u\n", h->path, ((u32 *)buf)[0], ((u32 *)buf)[1]); put_iosb(iosb, 0, 0); return ST_OK; }   /* FilePipeInformation {ReadMode, CompletionMode} (SetNamedPipeHandleState) */
+        if (cls == 41 && len >= 1) { h->skipcp = buf[0] & 1; put_iosb(iosb, 0, 0); return ST_OK; }   /* FileIoCompletionNotificationInformation: FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (honoured by AFD) */
         if (cls == 30 && len >= 16) { h->iocp = ((u64 *)buf)[0]; h->iocp_key = ((u64 *)buf)[1]; put_iosb(iosb, 0, 0); return ST_OK; }   /* FileCompletionInformation */
         if (cls == 14 /*FilePositionInformation*/) { if (len < 8 || h->fd < 0) return ST_INFO_LEN; if (lseek(h->fd, *(i64 *)buf, SEEK_SET) < 0) return ST_INVALID_PARAM; put_iosb(iosb, 0, 0); return ST_OK; }
         if (cls == 20 /*FileEndOfFileInformation*/) { if (len < 8 || h->fd < 0) return ST_INFO_LEN; if (ftruncate(h->fd, *(i64 *)buf) < 0) return ST_ACCESS_DENIED; put_iosb(iosb, 0, 0); return ST_OK; }
@@ -1275,7 +2023,8 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (n == 0 && !strncasecmp(h->path, "\\Device\\NamedPipe", 16)) return (NTSTATUS)0xC000014B;   /* STATUS_PIPE_BROKEN: every writer closed. A synchronous NT_ERROR completes nothing (no IOSB/event/IOCP packet); posting one made mio (audioipc) drop its overlapped Arc twice -> use-after-free */
         if (n <= 0) { put_iosb(iosb, ST_END_OF_FILE, 0); return ST_END_OF_FILE; }
         if (ispipe) PTR("read h=%#llx fd=%d len=%u async=%d iocp=%#llx evt=%#llx -> now n=%zd\n", (unsigned long long)A(0), fd, len, h->async, (unsigned long long)h->iocp, (unsigned long long)A(1), n);
-        put_iosb(iosb, 0, n); if (ispipe) pio_complete(h, A(1), A(3), 0, n); return ST_OK;
+        put_iosb_inline(h, iosb, 0, n); if (h->type == H_FILE) pio_complete(h, A(1), A(3), 0, n); return ST_OK;   /* any file, not just pipes: an overlapped disk read bound to an IOCP
+            must post its packet even when it completes inline (Battle.net tact reads its cached build config that way and waited forever at 25%) */
     }
     if (IS("NtCancelIoFile") || IS("NtCancelIoFileEx")) { struct handle *h = h_get(A(0)); if (afd_isafd(h)) afd_cancel(h); if (h && h->type == H_FILE && !afd_isafd(h)) pio_cancel(h, IS("NtCancelIoFileEx") ? A(1) : 0); if (aud_kind_of(h)) { NTSTATUS r = aud_cancel(h, IS("NtCancelIoFileEx") ? A(1) : 0); u64 ios = IS("NtCancelIoFileEx") ? A(2) : A(1); if (ios) put_iosb(ios, r, 0); return r; } put_iosb(IS("NtCancelIoFileEx") ? A(2) : A(1), 0, 0); return ST_OK; }
     if (IS("NtWriteFile")) {
@@ -1290,12 +2039,12 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         else if (n >= 0 && off && (int64_t)*off >= 0 && !h->async && strncasecmp(h->path, "\\Device\\NamedPipe", 16)) lseek(fd, (off_t)*off + n, SEEK_SET);
         if (!strncasecmp(h->path, "\\Device\\NamedPipe", 16)) PTR("write h=%#llx fd=%d len=%u async=%d iocp=%#llx evt=%#llx -> n=%zd errno=%d\n", (unsigned long long)A(0), fd, len, h->async, (unsigned long long)h->iocp, (unsigned long long)A(1), n, n < 0 ? errno : 0);
         if (n < 0) return errno == EPIPE ? (NTSTATUS)0xC00000B1 /* STATUS_PIPE_CLOSING */ : ST_ACCESS_DENIED;
-        put_iosb(iosb, 0, n); if (h->type == H_FILE && !strncasecmp(h->path, "\\Device\\NamedPipe", 16)) pio_complete(h, A(1), A(3), 0, n); return ST_OK;
+        put_iosb_inline(h, iosb, 0, n); if (h->type == H_FILE) pio_complete(h, A(1), A(3), 0, n); return ST_OK;   /* event + IOCP packet for every file, as in NtReadFile */
     }
     if (IS("NtCreateSection")) {
         u64 *ph = (u64 *)A(0); u32 prot = (u32)A(4), attrs = (u32)A(5); struct handle *fh = h_get(A(6));
         int i = h_alloc(H_SECTION); if (!i) return ST_NO_MEMORY;
-        htab[i].attrs = attrs;
+        htab[i].attrs = attrs; htab[i].gacc = sec_map_generic((u32)A(1)); htab[i].gaccv = 1; htab[i].nodacl = A(2) && sd_empty_dacl(*(u8 **)(A(2) + 0x20));
         if (fh && fh->fd >= 0) { htab[i].fd = dup(fh->fd); snprintf(htab[i].path, sizeof htab[i].path, "%s", fh->path); }
         else if (!(attrs & 0x1000000)) {
             /* pagefile-backed section (CreateFileMapping(INVALID_HANDLE_VALUE, ...)): MaximumSize is mandatory and every view must see the same
@@ -1317,26 +2066,47 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         struct handle *s = h_get(A(0)); u64 *pbase = (u64 *)A(2); u64 *psize = (u64 *)A(6);
         if (!s || s->type != H_SECTION) return ST_INVALID_HANDLE;
         if (s->attrs & 0x1000000) {
-            struct pe pe; u8 *m = map_image(s->fd, &pe, 0); if (!m) return (NTSTATUS)0xC000007B;
-            mod_note((u64)m, pe.size, s->path); build_sysnames(m); if (pe.base == (u8 *)pe.pref) img_secprot(m); *pbase = (u64)m; *psize = pe.size; if (trace) fprintf(stderr, "   mapped image %s at %p (pref %#lx)\n", s->path, m, pe.pref);
+            struct pe pe; map_image_lim = *pbase ? 0 : zero_bits_limit(A(3)); u8 *m = map_image(s->fd, &pe, 0); map_image_lim = 0; if (!m) return (NTSTATUS)0xC000007B;
+            { size_t pl = strlen(s->path); if (((pl >= 11 && !strcasecmp(s->path + pl - 11, "sechost.dll")) || (pl >= 12 && !strcasecmp(s->path + pl - 12, "advapi32.dll")) || (pl >= 12 && !strcasecmp(s->path + pl - 12, "wintrust.dll"))) && !getenv("NT_NOSCM")) patch_sechost(m, pe.machine == 0x8664); }
+            /* a relocatable image that missed its preferred base is relocated here, like the NT memory manager does (ASLR): the view's
+               OptionalHeader.ImageBase then holds the real base and the map returns STATUS_SUCCESS. Left to ntdll (STATUS_IMAGE_NOT_AT_BASE),
+               LiberNT's LdrRelocateImage kept the file's ImageBase in the mapped header, unlike Windows. NT_NOKRELOC restores the old path.
+               Note: this was tried for Wow_loader's c00000e5 INTERNAL_ERROR 0x1100 on the winsxs COMCTL32.dll and did NOT fix it (r140, r141) */
+            if (pe.base != (u8 *)pe.pref && !getenv("NT_NOKRELOC") && img_reloc(m, pe.pref)) pe.pref = (u64)m;
+            mod_note((u64)m, pe.size, s->path); build_sysnames(m); img_secprot_w(m, pe.base != (u8 *)pe.pref); *pbase = (u64)m; *psize = pe.size; if (trace) fprintf(stderr, "   mapped image %s at %p (pref %#lx)\n", s->path, m, pe.pref); if (getenv("NT_BP")) { const char *bn = strrchr(s->path, '\\'); bn = bn ? bn + 1 : s->path; ntk_bp_install(bn, m, pe.size); }
             return (pe.base != (u8 *)pe.pref) ? (NTSTATUS)0x40000003 : ST_OK;
         }
+        /* WoW64: unplaced data views stay below 2GB like NtAllocateVirtualMemory's. 32-bit callers get a ZeroBits mask from the wow64 thunk, but
+           the in-process win32k does not: DIB_CreateDIBSection's ZwMapViewOfSection(ZeroBits 0) mapped Chromium's software-compositor DIB above
+           4GB and the 32-bit GPU process got the truncated pointer (memset AV at libcef+0x318e992, 3 GPU crashes, "GPU process isn't usable") */
+        u64 vlim = zero_bits_limit(A(3)); if (!vlim && wow64) vlim = 0x80000000ull;
+        /* Win32Protect PAGE_EXECUTE_*: the view must be executable (wow_loader.dll's Arxan layer writes code into a pagefile-section view
+           mapped PAGE_EXECUTE_READWRITE and calls it; a rw view faulted on the instruction fetch and killed Wow.exe). Writes stay allowed. */
+        int vprot = PROT_READ | PROT_WRITE | (((u32)A(9) & 0xf0) ? PROT_EXEC : 0);
         if (s->fd >= 0 && s->secanon) {
             u64 off = A(5) ? (*(u64 *)A(5) & ~0xffffull) : 0; if (off >= s->secsize) return (NTSTATUS)0xC000001F /*STATUS_INVALID_VIEW_SIZE*/;
             u64 sz = *psize ? *psize : s->secsize - off; sz = (sz + 0xfff) & ~0xfffull; if (off + sz > s->secsize) return (NTSTATUS)0xC000001F;
-            void *m = !*pbase && zero_bits_limit(A(3)) ? low_mmap(sz, zero_bits_limit(A(3)), PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, (off_t)off)
-                    : mmap(*pbase ? (void *)(*pbase & ~0xffffull) : NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED | (*pbase ? MAP_FIXED_NOREPLACE : 0), s->fd, (off_t)off);
+            void *m = !*pbase && vlim ? low_mmap(sz, vlim, vprot, MAP_SHARED, s->fd, (off_t)off)
+                    : mmap(*pbase ? (void *)(*pbase & ~0xffffull) : NULL, sz, vprot, MAP_SHARED | (*pbase ? MAP_FIXED_NOREPLACE : 0), s->fd, (off_t)off);
+            if (trace) fprintf(stderr, "   anon view base=%#lx off=%#lx size=%#lx alloc=%#lx prot=%#lx -> %p\n", *pbase, off, sz, (u64)A(8), (u64)A(9), m);
             if (m == MAP_FAILED) return *pbase ? (NTSTATUS)0xC0000018 : ST_NO_MEMORY;
             resv_add_view((u64)m, sz); *pbase = (u64)m; *psize = sz; if (A(5)) *(u64 *)A(5) = off; return ST_OK;
         }
         if (s->fd >= 0) {
             struct stat st; fstat(s->fd, &st); u64 sz = *psize ? *psize : st.st_size;
-            void *m = !*pbase && zero_bits_limit(A(3)) ? low_mmap((sz + 0xfff) & ~0xfffull, zero_bits_limit(A(3)), PROT_READ | PROT_WRITE, MAP_PRIVATE, s->fd, A(5) ? *(u64 *)A(5) : 0)
-                    : mmap(*pbase ? (void *)*pbase : NULL, (sz + 0xfff) & ~0xfffull, PROT_READ | PROT_WRITE, MAP_PRIVATE | (*pbase ? MAP_FIXED_NOREPLACE : 0), s->fd, A(5) ? *(u64 *)A(5) : 0);
+            /* a PAGE_READWRITE / PAGE_EXECUTE_READWRITE view of a file opened for writing is the file itself on NT: stores reach the file and every
+               other view of it (MapViewOfFile(FILE_MAP_WRITE)). MAP_PRIVATE dropped them: wininet's cache_container_set_size wrote the index.dat
+               header through such a view, the file stayed 32 KB of zeros, and the next process's validation -> FreeUrlCacheSpaceW -> delete
+               (fails on an MTA thread) -> open_index recursed until Battle.net's 32-bit urlcache thread overflowed its stack. WRITECOPY and
+               read-only views stay private. NT_PRIVVIEW=1 restores the old behaviour. */
+            int vfl = MAP_PRIVATE; { u32 wp = (u32)A(9) & 0xff; int ffl = fcntl(s->fd, F_GETFL); if ((wp == 0x04 || wp == 0x40) && ffl >= 0 && (ffl & O_ACCMODE) == O_RDWR && S_ISREG(st.st_mode) && !getenv("NT_PRIVVIEW")) vfl = MAP_SHARED; }
+            void *m = !*pbase && vlim ? low_mmap((sz + 0xfff) & ~0xfffull, vlim, vprot, vfl, s->fd, A(5) ? *(u64 *)A(5) : 0)
+                    : mmap(*pbase ? (void *)*pbase : NULL, (sz + 0xfff) & ~0xfffull, vprot, vfl | (*pbase ? MAP_FIXED_NOREPLACE : 0), s->fd, A(5) ? *(u64 *)A(5) : 0);
+            if (getenv("NT_SHVIEW")) fprintf(stderr, "[shview] %s %s off=%#llx sz=%#llx prot=%#x -> %p\n", vfl == MAP_SHARED ? "SHARED" : "private", s->path, A(5) ? (unsigned long long)*(u64 *)A(5) : 0ULL, (unsigned long long)sz, (u32)A(9), m);
             if (m != MAP_FAILED && *pbase && (u64)m != *pbase) { munmap(m, (sz + 0xfff) & ~0xfffull); m = MAP_FAILED; }
             if (m == MAP_FAILED) return *pbase ? (NTSTATUS)0xC0000018 : ST_NO_MEMORY; resv_add_view((u64)m, (sz + 0xfff) & ~0xfffull); *pbase = (u64)m; *psize = (sz + 0xfff) & ~0xfffull; return ST_OK;
         }
-        void *m = mmap(NULL, 0x100000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); resv_add((u64)m, 0x100000); *pbase = (u64)m; return ST_OK;
+        void *m = mmap(NULL, 0x100000, vprot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); resv_add((u64)m, 0x100000); *pbase = (u64)m; return ST_OK;
     }
     if (IS("NtUnmapViewOfSection") || IS("NtUnmapViewOfSectionEx")) {
         /* Session 8p: data/pagefile views are really unmapped (they used to leak: WoW maps+unmaps thousands of file views per area load and
@@ -1346,7 +2116,17 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         struct handle *ph = h_get(A(0)); if (nounmap || (ph && ph != &htab[MAXH-1] && ph->type == H_PROCESS)) return ST_OK;
         u64 a = A(1);
         for (int i = 0; i < nresv; i++) if (resvs[i].view && a >= resvs[i].base && a < resvs[i].base + resvs[i].size) {
-            u64 b = resvs[i].base, sz = resvs[i].size; munmap((void *)b, sz); resv_del(b); if (b < 0x100000000ull) low_freed(b); break; }
+            u64 b = resvs[i].base, sz = resvs[i].size; munmap((void *)b, sz); resv_del(b); if (b < 0x100000000ull) low_freed(b); return ST_OK; }
+        /* The main exe's image view at its exact base is unmapped too (NT_IMGUNMAP=1: any image but ntdll; DLL views are otherwise
+           still kept, FreeLibrary never unmapped them here): Wow_loader's anti-tamper remaps Wow.exe by copying it into a pagefile
+           section, unmapping the image at 0x140000000 and mapping the section back at that base. The no-op unmap made that map fail with
+           STATUS_CONFLICTING_ADDRESSES and Wow.exe then ran its still-encrypted .text (c000001d). The mods[] record is kept for fault naming. */
+        if ((u8 *)a != ntdll_img && ((u8 *)a == exe_pe.base || getenv("NT_IMGUNMAP")))
+            for (int i = 0; i < nresv; i++) if (!resvs[i].view && a == resvs[i].base) {
+                int img = 0; for (int k = 0; k < nmods; k++) if (mods[k].base == a) img = 1;
+                if (!img) break;
+                u64 sz = resvs[i].size; if (trace) fprintf(stderr, "   unmapped image view at %#lx size %#lx\n", a, sz);
+                munmap((void *)a, sz); resv_del(a); if (a < 0x100000000ull) low_freed(a); break; }
         return ST_OK;
     }
     if (IS("NtQuerySection")) {
@@ -1443,6 +2223,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         struct hello_msg hello; int spctl; pid_t pid;
         int stdfd[3]; for (int i = 0; i < 3; i++) { struct handle *sh0 = h_get(*(u64 *)(params + 0x20 + 8 * i)); stdfd[i] = sh0 && sh0->type == H_FILE && sh0->fd >= 0 ? sh0->fd : -1; }
         if (trace) fprintf(stderr, "   spawn %s stdfd=%d,%d,%d handles=%#lx,%#lx,%#lx\n", img, stdfd[0], stdfd[1], stdfd[2], *(u64 *)(params + 0x20), *(u64 *)(params + 0x28), *(u64 *)(params + 0x30));
+        if (getenv("NT_PROCLOG")) { u16 cl = *(u16 *)(params + 0x70); u64 cb = *(u64 *)(params + 0x78); if (cb && cb < 0x10000) cb += (u64)params; char cs[1600] = ""; if (cb) u16_to_ascii((u16 *)cb, cl / 2, cs, sizeof cs); fprintf(stderr, "[proc %d] spawn %s cmd=%s\n", (int)getpid(), img, cs); }
         if (spawn_child(img, params, plen, envp, envsz, &hello, &spctl, &pid, stdfd)) return ST_NO_MEMORY;
         int sp[2] = { spctl, -1 };
         int pi = h_alloc(H_PROCESS), ti = h_alloc(H_THREAD);
@@ -1451,7 +2232,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         *(u64 *)A(0) = I2H(pi); *(u64 *)A(1) = I2H(ti);
         if (clientid) { clientid[0] = hello.pid; clientid[1] = hello.tid; }
         *(u32 *)(ci + 8) = 6; *(u32 *)(ci + 0x10) = 0; *(u64 *)(ci + 0x18) = 0; *(u64 *)(ci + 0x20) = 0;
-        *(u64 *)(ci + 0x28) = hello.params; *(u64 *)(ci + 0x38) = hello.peb; *(u32 *)(ci + 0x40) = 0;
+        *(u64 *)(ci + 0x28) = hello.params; *(u64 *)(ci + 0x38) = hello.peb; *(u32 *)(ci + 0x40) = (u32)hello.peb32;   /* PebAddressWow64: kernel32 CreateProcessInternalW fails an i386 image with STATUS_INVALID_IMAGE_FORMAT (OS error 193) when it is 0 on an x64 system */
         if (trace) fprintf(stderr, "   spawned child pid %d peb %#lx for %s\n", pid, hello.peb, img);
         return ST_OK;
     }
@@ -1500,6 +2281,10 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     if (IS("NtOpenProcess") && A(0) && A(3)) { /* our own children (ipc_channel_win "privileged handle"): hand out a copy of the spawn handle */
         u64 cpid = *(u64 *)A(3); H_EACH(i, 1) if (htab[i].type == H_PROCESS && htab[i].pid > 0 && NTID(htab[i].pid) == cpid) {
             int n = h_alloc(H_PROCESS); if (!n) return ST_NO_MEMORY; htab[n] = htab[i]; htab[n].inherit = 0; *(u64 *)A(0) = I2H(n); return ST_OK; } }
+    if (IS("NtOpenProcess") && A(0) && A(3)) { u64 cpid = *(u64 *)A(3); if (getenv("NT_UNIMPL")) fprintf(stderr, "[unimpl] NtOpenProcess cid=%llu self=%llu ppid=%llu\n", (unsigned long long)cpid, (unsigned long long)NTID(getpid()), (unsigned long long)NTID(getppid()));
+        if (cpid == NTID(getpid())) { int n = h_alloc(H_PROCESS); if (!n) return ST_NO_MEMORY; htab[n].pid = h_mypid(); htab[n].fd = -1; htab[n].ctl = -1; htab[n].exit_status = 0x103; *(u64 *)A(0) = I2H(n); return ST_OK; }   /* a real handle, not -1 (callers test for INVALID_HANDLE_VALUE) */
+        if (child_mode && cpid == NTID(getppid())) { int n = h_alloc(H_PROCESS); if (!n) return ST_NO_MEMORY; htab[n].pid = getppid(); htab[n].exit_status = 0x103; htab[n].ctl = -1; *(u64 *)A(0) = I2H(n); return ST_OK; }
+        if (cpid && !(cpid & 3) && peer_proc_image((int)(cpid / 4), NULL, 0, NULL)) { int n = h_alloc(H_PROCESS); if (!n) return ST_NO_MEMORY; htab[n].pid = (int)(cpid / 4); htab[n].exit_status = 0x103; htab[n].ctl = -1; *(u64 *)A(0) = I2H(n); return ST_OK; } }
     if (IS("NtOpenProcess") || IS("NtOpenThread")) return ST_ACCESS_DENIED;
     if (IS("NtDuplicateObject")) {
         { /* source handle lives in another (child) process: ipc_channel_win's privileged side pulls handles the child "leaked"
@@ -1521,7 +2306,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             if (!out) { if (nfd >= 0) close(nfd); return ST_OK; }
             int i = h_alloc(rh.type); if (!i) { if (nfd >= 0) close(nfd); return ST_NO_MEMORY; }
             htab[i] = rh; htab[i].fd = nfd; htab[i].base = nb; htab[i].sigp = NULL; htab[i].dnames = NULL; htab[i].dn = htab[i].dpos = 0; memset(&htab[i].pe, 0, sizeof htab[i].pe);
-            htab[i].signaled = sig; htab[i].inherit = ((u32)A(5) & 2) ? 1 : 0; htab[i].iocp = 0; htab[i].iocp_key = 0; htab[i].fdsock = 0; htab[i].ms = NULL;
+            htab[i].signaled = sig; htab[i].inherit = ((u32)A(5) & 2) ? 1 : 0; htab[i].iocp = 0; htab[i].iocp_key = 0; htab[i].fdsock = 0; htab[i].ms = NULL; htab[i].xpl = 0;
             /* a mutant the source process already shares (mut_share) maps its memfd page; one it never shared cannot be reached, so the copy starts free */
             if (rh.type == H_MUTANT) { void *mb = nfd >= 0 ? mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, nfd, 0) : MAP_FAILED; htab[i].ms = mb != MAP_FAILED ? mb : calloc(1, sizeof(struct mstate)); }
             if ((u32)A(6) & 1) { int none = H_NONE; struct iovec l3 = { &none, sizeof none }, r3 = { &htab[ri].type, sizeof none }; process_vm_writev(sp->pid, &l3, 1, &r3, 1, 0); }
@@ -1530,16 +2315,21 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         struct handle *src = h_get(A(1)); u64 *out = (u64 *)A(3); if ((u32)A(6) & 1) hc_dupcs++;
         if (!src) return ST_INVALID_HANDLE; if (!out) { if (((u32)A(6) & 1) && src < &htab[MAXH-2] && src->type != H_OTHER) { if (src->fd >= 0) close(src->fd); src->type = H_NONE; } return ST_OK; }
         { struct handle *tp0 = h_get(A(2)); if (tp0 && tp0 != &htab[MAXH-1]) PTR("dup xproc src=0x%lx type=%d fd=%d path=%.60s\n", (unsigned long)A(1), src->type, src->fd, src->path); }
-        if (src >= &htab[MAXH-2]) { int i = h_alloc(src == &htab[MAXH-1] ? H_PROCESS : H_THREAD); *out = I2H(i); return ST_OK; }
+        if (src >= &htab[MAXH-2]) { int i = h_alloc(src == &htab[MAXH-1] ? H_PROCESS : H_THREAD); if (src == &htab[MAXH-1] && i) { htab[i].pid = h_mypid(); htab[i].ctl = -1; htab[i].exit_status = 0x103; } *out = I2H(i); return ST_OK; }
+        if (src->type == H_SECTION && src->nodacl && src->gaccv && !((u32)A(6) & 2) && !((u32)A(4) & 0x02000000)
+            && (sec_map_generic((u32)A(4)) & ~src->gacc & ~(0x100000u | 0x20000 | 0x40000))) return (NTSTATUS)0xC0000022;   /* see sd_empty_dacl */
         { struct handle *tp = h_get(A(2)); if (tp && tp != &htab[MAXH-1] && tp->type == H_PROCESS && tp->pid > 0 && src->type == H_EVENT && !src->base) {
             /* cross-process event: move the signal state into a shared memfd page; every local alias (same sigp) follows */
             int mfd = (int)syscall(SYS_memfd_create, "ntevent", 1); u8 *b = mfd >= 0 && !ftruncate(mfd, 4096) ? mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0) : MAP_FAILED;
             if (b != MAP_FAILED) { *(int *)(b + 4) = *ev_sig(src); int *sp = src->sigp; H_EACH(k, 1) if (&htab[k] != src && htab[k].type == H_EVENT && sp && htab[k].sigp == sp) { htab[k].base = b; htab[k].fd = dup(mfd); }
                 src->base = b; src->fd = mfd; } else if (mfd >= 0) close(mfd); }
-          if (tp && tp != &htab[MAXH-1] && tp->type == H_PROCESS && tp->pid > 0 && (((src->type == H_SECTION || src->type == H_FILE || src->type == H_EVENT) && src->fd >= 0) || src->type == H_SEMA || src->type == H_MUTANT)) { if (src->type == H_MUTANT) mut_share(src); int ix = inject_handle(tp, src); PTR("dup inject type %d fd %d -> pid %d (tp idx %ld) fdsock %d: idx %d\n", src->type, src->fd, tp->pid, (long)(tp - htab), tp->fdsock, ix); if (ix) { *out = I2H(ix); if ((u32)A(6) & 1) { if (src->fd >= 0) close(src->fd); src->type = H_NONE; } return ST_OK; } } }
+          if (tp && tp != &htab[MAXH-1] && tp->type == H_PROCESS && tp->pid > 0 && (((src->type == H_SECTION || src->type == H_FILE || src->type == H_EVENT) && src->fd >= 0) || src->type == H_SEMA || src->type == H_MUTANT)) { if (src->type == H_MUTANT) mut_share(src);
+            struct handle sx = *src; if (src->type == H_SECTION && !((u32)A(6) & 2) && !((u32)A(4) & 0x02000000)) { sx.gacc = sec_map_generic((u32)A(4)); sx.gaccv = 1; }
+            int ix = inject_handle(tp, src->type == H_SECTION ? &sx : src); PTR("dup inject type %d fd %d -> pid %d (tp idx %ld) fdsock %d: idx %d\n", src->type, src->fd, tp->pid, (long)(tp - htab), tp->fdsock, ix); if (ix) { *out = I2H(ix); if ((u32)A(6) & 1) { if (src->fd >= 0) close(src->fd); src->type = H_NONE; } return ST_OK; } } }
         if (src->type == H_EVENT && !src->base && !src->sigp) { src->sigp = malloc(sizeof(int)); *src->sigp = src->signaled; }
         if ((u32)A(6) & 1) { hc_dupcs_ign++; struct handle *tq = h_get(A(2)); if (tq && tq != &htab[MAXH-1]) hc_dupx_fall++; }
-        int i = h_alloc(src->type); if (!i) return (NTSTATUS)0xC000009A; htab[i] = *src; if (src->fd >= 0) htab[i].fd = dup(src->fd); if (!((u32)A(6) & 4)) htab[i].inherit = ((u32)A(5) & 2) ? 1 : 0; *out = I2H(i);
+        int i = h_alloc(src->type); if (!i) return (NTSTATUS)0xC000009A; htab[i] = *src;
+        if (src->type == H_SECTION && !((u32)A(6) & 2) && !((u32)A(4) & 0x02000000)) { htab[i].gacc = sec_map_generic((u32)A(4)); htab[i].gaccv = 1; } if (src->fd >= 0) htab[i].fd = dup(src->fd); if (!((u32)A(6) & 4)) htab[i].inherit = ((u32)A(5) & 2) ? 1 : 0; *out = I2H(i);
         /* a duplicated semaphore is the same object: alias the copy to the original's count (a private copy of 'signaled' let two holders each
            consume the same release) -- unless the source is being closed, then the copy simply becomes the object */
         if (src->type == H_SEMA && !src->base && src->attrs != 0x55544852 && !((u32)A(6) & 1)) htab[i].base = (u8 *)(long)(src - htab + 1);
@@ -1552,8 +2342,25 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (A(4) && (u32)A(3) >= 4) *(u32 *)A(4) = 0; if (A(5)) *(u32 *)A(5) = 4; return ST_OK; }
     if (IS("NtSetInformationToken")) { struct handle *t = h_get(A(0)); return t && t->type == H_TOKEN ? ST_OK : ST_INVALID_HANDLE; }  /* sandbox sets TokenDefaultDacl/IntegrityLevel on the restricted token: accept, tokens are not enforced */
     if (IS("NtQuerySecurityObject")) { /* minimal self-relative SD: owner/group S-1-5-18, empty DACL/SACL (sandbox AlternateDesktop/GetSecurityInfo) */
-        u32 si = (u32)A(1), len = (u32)A(3), need = 20; u8 sd[64] = { 1, 0 }; u16 ctl = 0x8000;
+        u32 si = (u32)A(1), len = (u32)A(3), need = 20; u8 sd[256] = { 1, 0 }; u16 ctl = 0x8000;
         static const u8 sys[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 }, acl[8] = { 2, 0, 8, 0, 0, 0, 0, 0 };
+        /* Files under C:\Windows get Windows' real system-file SD (owner TrustedInstaller, DACL TI full / SYSTEM,Admins,Users read+execute), so
+           SfcIsFileProtected answers TRUE for protected system DLLs like on Windows. Wow_loader's checker SfcIsFileProtected()s system32\COMCTL32.dll;
+           FALSE sent it down a hash/verify path that ended in c00000e5 e1d05001/0x1100 ~30 s in. NT_SDTI=0 restores the old minimal SD. */
+        { static int sdti = -1; if (sdti < 0) { const char *e = getenv("NT_SDTI"); sdti = !(e && *e == '0'); }
+          struct handle *h = sdti ? h_get(A(0)) : NULL; if (h && getenv("NT_SDTI_LOG")) fprintf(stderr, "[sdti] h=%#llx type=%d path=%s\n", (unsigned long long)A(0), h->type, h->path);
+          if (h && h < &htab[MAXH-2] && h->type == H_FILE && (strcasestr(h->path, "C:\\windows\\") || strcasestr(h->path, "/c/windows/"))) {
+            static const u8 ti[32] = { 1, 6, 0, 0, 0, 0, 0, 5, 80, 0, 0, 0, 0xb5, 0x89, 0xfb, 0x38, 0x19, 0x84, 0xc2, 0xcb, 0x5c, 0x6c, 0x23, 0x6d, 0x57, 0x00, 0x77, 0x6e, 0xc0, 0x02, 0x64, 0x87 };
+            static const u8 adm[16] = { 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0 }, usr[16] = { 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0 };
+            if (si & 1) { *(u32 *)(sd + 4) = need; memcpy(sd + need, ti, 32); need += 32; }
+            if (si & 2) { *(u32 *)(sd + 8) = need; memcpy(sd + need, sys, 12); need += 12; }
+            if (si & 4) { u8 *a = sd + need; u32 o = 8; ctl |= 0x1004; *(u32 *)(sd + 16) = need;
+                const u8 *sids[4] = { ti, sys, adm, usr }; const u32 sl[4] = { 32, 12, 16, 16 }, mk[4] = { 0x1f01ff, 0x1200a9, 0x1200a9, 0x1200a9 };
+                for (int i = 0; i < 4; i++) { a[o] = 0; a[o + 1] = 0; *(u16 *)(a + o + 2) = 8 + sl[i]; *(u32 *)(a + o + 4) = mk[i]; memcpy(a + o + 8, sids[i], sl[i]); o += 8 + sl[i]; }
+                a[0] = 2; a[1] = 0; *(u16 *)(a + 2) = o; *(u16 *)(a + 4) = 4; *(u16 *)(a + 6) = 0; need += o; }
+            if (si & 8) { ctl |= 0x10; *(u32 *)(sd + 12) = need; memcpy(sd + need, acl, 8); need += 8; }
+            *(u16 *)(sd + 2) = ctl; if (A(4)) *(u32 *)A(4) = need;
+            if (len < need) return 0xC0000023; memcpy((void *)A(2), sd, need); return ST_OK; } }
         if (si & 1) { *(u32 *)(sd + 4) = need; memcpy(sd + need, sys, 12); need += 12; }
         if (si & 2) { *(u32 *)(sd + 8) = need; memcpy(sd + need, sys, 12); need += 12; }
         if (si & 0x18) { ctl |= 0x10; *(u32 *)(sd + 12) = need; memcpy(sd + need, acl, 8); need += 8; }
@@ -1561,15 +2368,27 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         *(u16 *)(sd + 2) = ctl; if (A(4)) *(u32 *)A(4) = need;
         if (len < need) return 0xC0000023; memcpy((void *)A(2), sd, need); return ST_OK; }
     if (IS("NtSetSecurityObject")) return ST_OK;  /* not enforced */
+    if (IS("NtAccessCheck")) {
+        /* (SecurityDescriptor, ClientToken, DesiredAccess, GenericMapping, PrivilegeSet, PrivilegeSetLength, GrantedAccess, AccessStatus): security is not
+           enforced, so everything asked for is granted (generic bits mapped, MAXIMUM_ALLOWED -> GenericAll). Battle.net's agent AccessChecks its install dir. */
+        u32 want = (u32)A(2); u32 *gm = (u32 *)A(3), *psl = (u32 *)A(5);
+        if (!A(0) || !A(6) || !A(7) || !psl) return 0xC000000D;
+        if (*psl < 8) { *psl = 8; return 0xC0000023; }
+        if (A(4)) { *(u32 *)A(4) = 0; *(u32 *)(A(4) + 4) = 0; } *psl = 8;
+        if (want & 0x02000000) want = (want & ~0x02000000u) | 0x10000000u;
+        u32 g = want & 0x00ffffffu | (want & 0x0f000000u);   /* standard/specific + ACCESS_SYSTEM_SECURITY etc */
+        if (gm) { if (want & 0x80000000u) g |= gm[0]; if (want & 0x40000000u) g |= gm[1]; if (want & 0x20000000u) g |= gm[2]; if (want & 0x10000000u) g |= gm[3]; }
+        else g |= want & 0xf0000000u;
+        *(u32 *)A(6) = g ? g : want; *(u32 *)A(7) = 0; return ST_OK; }
     if (IS("NtQueryInformationToken")) {
         u32 cls = (u32)A(1), blen = (u32)A(3); u8 *b = (u8 *)A(2); u32 need = 0;
         static const u8 sid[16] = {1,2,0,0,0,0,0,5, 32,0,0,0, 32,2,0,0}; /* S-1-5-32-544 */
         switch (cls) {
-        case 1: need = 8 + 16; if (blen >= need) { memset(b, 0, need); *(u64 *)b = (u64)(b + 16); memcpy(b + 16, sid, 16); *(u64 *)(b+8)=0; } break; /* TokenUser */
+        case 1: need = 16 + 16; if (blen >= need) { memset(b, 0, need); *(u64 *)b = (u64)(b + 16); memcpy(b + 16, sid, 16); *(u64 *)(b+8)=0; } break; /* TokenUser: SID_AND_ATTRIBUTES is 16 bytes on x64, SID at b+16 -> 32 total (was 24: 8-byte heap overflow, FreeHintBitmap assert heap.c:594) */
         case 8: need = 4; if (blen >= need) *(u32 *)b = 1; break;          /* TokenType primary */
         case 9: need = 4; if (blen >= need) *(u32 *)b = 0; break;          /* impersonation level */
         case 20: need = 4; if (blen >= need) *(u32 *)b = 1; break;         /* TokenElevation */
-        case 2: need = 8; if (blen >= need) *(u64 *)b = 0; break;   /* TokenGroups: empty; >= offsetof(TOKEN_GROUPS, Groups) or wow64 NtQueryInformationToken computes a negative SID length */
+        case 2: need = 40; if (blen >= need) { memset(b, 0, need); *(u32 *)b = 1; *(u64 *)(b + 8) = (u64)(b + 24); *(u32 *)(b + 16) = 0xF; memcpy(b + 24, sid, 16); } break;   /* TokenGroups: empty; >= offsetof(TOKEN_GROUPS, Groups) or wow64 NtQueryInformationToken computes a negative SID length */
         case 3: need = 16; if (blen >= need) { *(u32 *)b = 1; *(u32 *)(b + 4) = 23; *(u32 *)(b + 8) = 0; *(u32 *)(b + 12) = 3; } break; /* TokenPrivileges: SeChangeNotifyPrivilege (LUID 23) enabled, like every real token.
              Must be >= sizeof(TOKEN_PRIVILEGES): chromium AccessToken::RemoveAllPrivileges (Utility Generic / audio decoder sandbox) fails silently on a
              4-byte reply and SpawnTarget then reports the stale ERROR_INSUFFICIENT_BUFFER from the size probe. */
@@ -1580,7 +2399,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         case 29: need = 4; if (blen >= need) *(u32 *)b = 0; break;        /* IsAppContainer */
         case 18: need = 4; if (blen >= need) *(u32 *)b = 0; break;         /* TokenOrigin-ish/session */
         case 12: need = 4; if (blen >= need) *(u32 *)b = 1; break;         /* TokenSessionId */
-        case 25: need = 8 + 12; if (blen >= need) { memset(b, 0, need); *(u64 *)b = (u64)(b + 16); u8 *q = b + 16; q[0]=1; q[1]=1; q[7]=16; *(u32 *)(q+8)=0x2000; *(u32 *)(b+8)=0x20; } break; /* integrity medium */
+        case 25: need = 16 + 12; if (blen >= need) { memset(b, 0, need); *(u64 *)b = (u64)(b + 16); u8 *q = b + 16; q[0]=1; q[1]=1; q[7]=16; *(u32 *)(q+8)=0x2000; *(u32 *)(b+8)=0x20; } break; /* integrity medium; 16-byte SID_AND_ATTRIBUTES + 12-byte SID (was 20: overflow) */
         default: return ST_NOTIMPL;
         }
         if (A(4)) *(u32 *)A(4) = need;
@@ -1634,7 +2453,8 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             else {
                 *(u64 *)(p + 8) = ft; *(u64 *)(p + 0x10) = ft; *(u64 *)(p + 0x18) = ft; *(u64 *)(p + 0x20) = ft;
                 *(u64 *)(p + 0x28) = st.st_size; *(u64 *)(p + 0x30) = (st.st_size + 4095) & ~4095ull;
-                *(u32 *)(p + 0x38) = isdir ? 0x10 : 0x80; *(u32 *)(p + 0x3c) = nl * 2;
+                *(u32 *)(p + 0x38) = nm[0] == '.' && strcmp(nm, ".") && strcmp(nm, "..") ? (isdir ? 0x12 : 0x2) : isdir ? 0x10 : 0x80;   /* host dotfiles are FILE_ATTRIBUTE_HIDDEN, like Wine */
+                *(u32 *)(p + 0x3c) = nl * 2;
                 if (cls == 37) *(u64 *)(p + 0x60) = st.st_ino;
             }
             u16 *w = (u16 *)(p + hdr); for (int i = 0; i < nl; i++) w[i] = (u8)nm[i];
@@ -1663,6 +2483,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         }
     }
     if (IS("NtRaiseException")) { u8 *er = (u8 *)A(0); fprintf(stderr, "[fatal] NtRaiseException code=%#x flags=%#x addr=%#lx nparams=%u first=%d\n", *(u32 *)er, *(u32 *)(er + 4), *(u64 *)(er + 0x10), *(u32 *)(er + 0x18), (int)(u8)A(2)); { u64 sb = user_sb, sl = user_sl; u8 *cx = (u8 *)A(1); fprintf(stderr, "[fatal]   ctx rsp=%#llx rip=%#llx teb stack %#llx..%#llx\n", *(unsigned long long *)(cx + 0x98), *(unsigned long long *)(cx + 0xf8), (unsigned long long)sl, (unsigned long long)sb);
+        { u64 ro = 0; const char *rm = mod_for(*(u64 *)(cx + 0xf8), &ro); u64 tg; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(tg)); fprintf(stderr, "[fatal]   rip in %s+%#llx tid %u\n", rm, (unsigned long long)ro, (u32)tg); }
         if (wow64) { u8 *tb; __asm__ volatile("mov %%gs:0x30,%0" : "=r"(tb)); u8 *t32 = tb + 0x2000; u8 *cpu = *(u8 **)(tb + 0x1488);
             fprintf(stderr, "[fatal]   teb64=%p teb32 ExceptionList=%#x StackBase=%#x StackLimit=%#x DeallocationStack=%#x", tb, *(u32 *)t32, *(u32 *)(t32 + 4), *(u32 *)(t32 + 8), *(u32 *)(t32 + 0xe0c));
             if (cpu) fprintf(stderr, " ctx32 eip=%#x esp=%#x ebp=%#x", *(u32 *)(cpu + 4 + 0xb8), *(u32 *)(cpu + 4 + 0xc4), *(u32 *)(cpu + 4 + 0xb4));
@@ -1671,6 +2492,9 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         u64 *sp = (u64 *)*(u64 *)(cx + 0x98); for (int k = 0; k < 400 && (u64)(sp + k) < sb; k++) { u64 v = sp[k]; u64 off = 0; const char *mn = mod_for(v, &off); if (strcmp(mn, "?")) fprintf(stderr, "    [%#llx] %s+%#llx\n", (unsigned long long)(u64)(sp + k), mn, (unsigned long long)off); } }
         jobs_on_exit(); _exit(99); }
     if (IS("NtRaiseHardError")) { fprintf(stderr, "[fatal] NtRaiseHardError status=%#x\n", (u32)A(0));
+        for (u32 i = 0, np = (u32)A(1), mask = (u32)A(2); A(3) && i < np && i < 8; i++) { u64 p = ((u64 *)A(3))[i];   /* the strings (missing DLL, entry point) */
+            if (mask >> i & 1 && p && mem_readable((void *)p, 16)) { char s[300]; struct ustr *us = (struct ustr *)p; s[0] = 0; if (us->buf && mem_readable(us->buf, us->len)) u16_to_ascii(us->buf, us->len / 2, s, sizeof s); fprintf(stderr, "[fatal]   param %u: \"%s\"\n", i, s); }
+            else fprintf(stderr, "[fatal]   param %u: %#llx\n", i, (unsigned long long)p); }
         { const char *md = getenv("NT_MEMDUMP"); while (md && *md) { char *e; unsigned long a = strtoul(md, &e, 0), n = 0x100; if (*e == ':') n = strtoul(e + 1, &e, 0);
             for (unsigned long o = 0; o < n; o += 16) { fprintf(stderr, "[md] %08lx:", a + o); for (int k = 0; k < 16; k++) fprintf(stderr, " %02x", ((unsigned char *)a)[o + k]); fputc(' ', stderr); for (int k = 0; k < 16; k++) { unsigned char c = ((unsigned char *)a)[o + k]; fputc(c >= 32 && c < 127 ? c : '.', stderr); } fputc('\n', stderr); }
             md = *e == ',' ? e + 1 : 0; } } jobs_on_exit(); _exit(98); }
@@ -1751,15 +2575,22 @@ extern void *nt_handlers[32];
 extern u32 nt_tm_tid[4096]; extern u64 nt_tm_fs[4096], nt_tm_gs[4096];
 #include <pthread.h>
 static pthread_mutex_t nt_tm_lk = PTHREAD_MUTEX_INITIALIZER;
+/* NT_NODIRECT=0 direct calls (see nt_direct): the glibc TLS bases (fs) of ntlayer threads, two-way hashed, so the trampoline can tell from rdfsbase
+   alone whether %fs-relative TLS is safe to touch. nt_dtop: top of this thread's direct-call stack (the bottom 64 KB of its altstack; 0 = none). */
+u64 nt_fsk[4096] __attribute__((aligned(64))); __thread u64 nt_mygs; char nt_fsgs_ok; __thread u64 nt_dtop; __thread volatile char nt_dbusy; u64 nt_direct_fb; extern void nt_direct(void);
+static inline u32 nt_fsk_hash(u64 fs) { return ((u32)(fs >> 12) * 0x9E3779B1u) >> 20; }
 static void nt_tmap_set(u32 tid, u64 fs, u64 gs, int del)
 {
     pthread_mutex_lock(&nt_tm_lk); u32 i = tid & 4095, ins = ~0u;
+    if (fs) { u32 h = nt_fsk_hash(fs);
+        if (del) { if (nt_fsk[h] == fs) __atomic_store_n(&nt_fsk[h], 0, __ATOMIC_RELEASE); else if (nt_fsk[h ^ 1] == fs) __atomic_store_n(&nt_fsk[h ^ 1], 0, __ATOMIC_RELEASE); }
+        else if (nt_fsk[h] != fs && nt_fsk[h ^ 1] != fs) { if (!nt_fsk[h]) __atomic_store_n(&nt_fsk[h], fs, __ATOMIC_RELEASE); else if (!nt_fsk[h ^ 1]) __atomic_store_n(&nt_fsk[h ^ 1], fs, __ATOMIC_RELEASE); } }
     for (int k = 0; k < 4096; k++, i = (i + 1) & 4095) { u32 v = nt_tm_tid[i]; if (v == tid) { ins = i; break; } if (v == ~0u && ins == ~0u) ins = i; if (!v) { if (ins == ~0u) ins = i; break; } }
     if (ins != ~0u && del) { if (nt_tm_tid[ins] == tid) __atomic_store_n(&nt_tm_tid[ins], ~0u, __ATOMIC_RELEASE); }
     else if (ins != ~0u) { nt_tm_fs[ins] = fs; nt_tm_gs[ins] = gs; __atomic_store_n(&nt_tm_tid[ins], tid, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&nt_tm_lk);
 }
-static void nt_tmap_self(u64 gs, int del) { u64 fs = 0; syscall(SYS_arch_prctl, ARCH_GET_FS, &fs); nt_tmap_set((u32)syscall(SYS_gettid), fs, gs, del); }
+static void nt_tmap_self(u64 gs, int del) { nt_mygs = del ? 0 : gs; u64 fs = 0; syscall(SYS_arch_prctl, ARCH_GET_FS, &fs); nt_tmap_set((u32)syscall(SYS_gettid), fs, gs, del); }
 static int nt_baton_enter(void); static void nt_baton_leave(int took);
 static NTSTATUS ntgpu_syscall(struct sc *c);   /* gpu.inc: private service 0xFEE (GPU bridge transport) */
 extern char nt_stub_start[], nt_stub_end[];
@@ -1779,7 +2610,12 @@ __asm__(".data\n.globl nt_fs_base\nnt_fs_base: .quad 0\n.globl nt_gs_base\nnt_gs
            code at once, so one global pair is not enough). Unregistered threads keep fs/gs as they are. */
         ".globl nt_sig_entry\n.type nt_sig_entry,@function\nnt_sig_entry:\n"
         "  movw %fs, %ax\n  movw %ax, 196(%rsp)\n  pushq %rdi\n  pushq %rsi\n  pushq %rdx\n  pushq %rcx\n  pushq %r11\n  pushq %r8\n"
-        "  movl $186, %eax\n  syscall\n  movl %eax, %edx\n  andl $4095, %edx\n  movl $4096, %r8d\n  leaq nt_tm_tid(%rip), %rcx\n"
+        /* FSGSBASE fast path: fs already is a registered ntlayer TLS (any 64-bit thread: x64 NT code never touches fs) -> just wrgsbase that
+           thread's TEB64 (nt_mygs). WoW64 (fs = TEB32), unregistered threads and NT_NOFSGS take the gettid + arch_prctl lookup below. */
+        "  cmpb $0, nt_fsgs_ok(%rip)\n  je 5f\n  rdfsbase %rax\n  testq %rax, %rax\n  jz 5f\n  movq %rax, %rcx\n  shrq $12, %rcx\n"
+        "  imull $-1640531535, %ecx, %ecx\n  shrl $20, %ecx\n  cmpq %rax, nt_fsk(,%rcx,8)\n  je 6f\n  xorl $1, %ecx\n  cmpq %rax, nt_fsk(,%rcx,8)\n  jne 5f\n"
+        "6:\n  movq %fs:nt_mygs@tpoff, %rsi\n  testq %rsi, %rsi\n  jz 5f\n  wrgsbase %rsi\n  jmp 4f\n"
+        "5:\n  movl $186, %eax\n  syscall\n  movl %eax, %edx\n  andl $4095, %edx\n  movl $4096, %r8d\n  leaq nt_tm_tid(%rip), %rcx\n"
         "2:\n  movl (%rcx,%rdx,4), %esi\n  cmpl %esi, %eax\n  je 3f\n  testl %esi, %esi\n  jz 4f\n  incl %edx\n  andl $4095, %edx\n  decl %r8d\n  jnz 2b\n  jmp 4f\n"
         "3:\n  movl %edx, %r8d\n  leaq nt_tm_fs(%rip), %rcx\n  movq (%rcx,%r8,8), %rsi\n  movl $158, %eax\n  movl $0x1002, %edi\n  syscall\n"
         "  leaq nt_tm_gs(%rip), %rcx\n  movq (%rcx,%r8,8), %rsi\n  movl $158, %eax\n  movl $0x1001, %edi\n  syscall\n"
@@ -1876,27 +2712,78 @@ static void slow_summary(u64 now)
     slow_last = now; slow_calls = slow_run_ns = slow_bw_ns = slow_bw_n = slow_bw_max = slow_fast_ns = 0;
 }
 static int ut_fast(u32 id, greg_t *r);   /* threads.inc: the hot synchronisation services, served without the baton */
+/* 64-bit stack growth, the TEB64 twin of the TEB32 widening in sigsys_handler: reservations are mapped RW up front, so no
+   guard page ever lowers StackLimit. ut_create starts threads with the whole reservation, but SwitchToFiber reloads the
+   fiber's committed limit (one page for CreateFiber(0, ...)), and RtlUnwindEx then rejects its own deeper Rsp
+   (RtlpIsStackPointerValid) and returns: a __try/__except around Wow_loader's int3 handler (+0xaa2680 on its worker
+   fibers) never reaches its target and the breakpoint ends up unhandled. Widen to DeallocationStack while rsp is in it. */
+static inline void widen_sl64(u64 rsp)
+{
+    if (!teb) return; u64 sb = *(u64 *)(teb + 8), sl = *(u64 *)(teb + 0x10), ds = *(u64 *)(teb + 0x1478);
+    if (ds && ds < sl && sl <= sb && sb - ds <= 0x40000000ull && rsp >= ds && rsp < sb) *(u64 *)(teb + 0x10) = ds;
+}
+static __thread u32 exc_code_override;   /* set by a caller that knows the NT status better than the signal does (int 0x2c, syscall TF) */
+static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si);
+/* A syscall executed with TF set (pushfq; or [rsp],0x100; popfq; syscall; ret: Wow_loader's direct-syscall probe). Windows reports
+   STATUS_SINGLE_STEP with Rip at the instruction after the syscall, before it runs; returning to Linux with TF still set traps one
+   instruction later (after the ret), which the protection's handler does not recognise (unhandled 0x80000004). Raise it here. */
+static void syscall_tf_trap(ucontext_t *uc, siginfo_t *si, int tf_in)
+{
+    greg_t *r = uc->uc_mcontext.gregs;
+    if (!tf_in || !(r[REG_EFL] & 0x100) || (r[REG_CSGSFS] & 0xffff) == 0x23 || !mod_is_app((u64)r[REG_RIP])) return;
+    exc_code_override = 0x80000004; sud_selector = ALLOW; if (!deliver_nt_exception(uc, SIGTRAP, si)) sud_selector = BLOCK; exc_code_override = 0;
+}
+/* Userspace signal return for the served-without-the-baton SIGSYS fast path (ut_fast: QPC ~28k/s and the alert/keyed-event waits in WoW).
+   rt_sigreturn costs ~0.7 us on this host (SRSO "safe RET" on the kernel exit paths); restoring the interrupted context here is
+   xrstor + register loads + one sigaltstack() to re-arm the SS_AUTODISARM altstack the delivery disarmed (~0.3 us). The result equals
+   what rt_sigreturn would do: the signal mask is untouched by delivery (SA_NODEFER, empty sa_mask) and by the fast services, fs/gs bases
+   are not restored by the kernel either, and the frame is simply abandoned. Only for a plain 64-bit context (CS 0x33, no TF, fs selector
+   0 so nt_restorer has nothing to reload), an xsave-format frame, and no user shadow stack (whose sigreturn token a jmp would leave
+   behind). AMX tile state (XCR0 bits 17-18, XFD-armed) is left out of the xrstor mask; ntlayer never touches it. NT_NOURET=1 disables. */
+__thread u64 nt_uret_rip;
+extern void nt_uret(ucontext_t *uc) __attribute__((noreturn));
+__asm__(".text\n.globl nt_uret\n.type nt_uret,@function\nnt_uret:\n"
+        "  movq %rdi, %rbx\n  movq 224(%rbx), %rcx\n  movl $0xfff9ffff, %eax\n  movl $-1, %edx\n  xrstor64 (%rcx)\n"
+        "  movq 168(%rbx), %rax\n  movq %rax, %fs:nt_uret_rip@tpoff\n  pushq 176(%rbx)\n  popfq\n"
+        "  movq 40(%rbx), %r8\n  movq 48(%rbx), %r9\n  movq 56(%rbx), %r10\n  movq 64(%rbx), %r11\n  movq 72(%rbx), %r12\n  movq 80(%rbx), %r13\n"
+        "  movq 88(%rbx), %r14\n  movq 96(%rbx), %r15\n  movq 104(%rbx), %rdi\n  movq 112(%rbx), %rsi\n  movq 120(%rbx), %rbp\n  movq 136(%rbx), %rdx\n"
+        "  movq 144(%rbx), %rax\n  movq 152(%rbx), %rcx\n  movq 160(%rbx), %rsp\n  movq 128(%rbx), %rbx\n  jmpq *%fs:nt_uret_rip@tpoff\n"
+        ".size nt_uret, .-nt_uret\n");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_R8]) == 40 && offsetof(ucontext_t, uc_mcontext.gregs[REG_RIP]) == 168 &&
+               offsetof(ucontext_t, uc_mcontext.gregs[REG_EFL]) == 176 && offsetof(ucontext_t, uc_mcontext.fpregs) == 224, "ucontext layout");
+static void nt_uret_try(ucontext_t *uc)
+{
+    static int on = -1; if (on < 0) { u64 f = 0; on = !getenv("NT_NOURET") && (syscall(SYS_arch_prctl, 0x5005 /* ARCH_SHSTK_STATUS */, &f) != 0 || !(f & 1)); }
+    greg_t *r = uc->uc_mcontext.gregs; const u8 *fp = (const u8 *)uc->uc_mcontext.fpregs;
+    if (!on || (r[REG_CSGSFS] & 0xffff) != 0x33 || *(u16 *)((u8 *)uc + 188) || (r[REG_EFL] & 0x100) || !fp || ((u64)fp & 63) || *(u32 *)(fp + 464) != 0x46505853u) return;
+    if (syscall(SYS_sigaltstack, &uc->uc_stack, NULL)) return;
+    nt_uret(uc);
+}
 static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
 {
     ucontext_t *uc = ctx; greg_t *r = uc->uc_mcontext.gregs;
-    sud_selector = ALLOW;
+    sud_selector = ALLOW; int tf_in = (r[REG_EFL] & 0x100) != 0;
     int slow = slow_on(); u64 sl_t0 = 0, sl_t1 = 0, sl_w0 = 0; char sl_path[200]; sl_path[0] = 0;
     if (slow) { sl_t0 = slow_now(); u32 i0 = (u32)r[REG_RAX]; slow_name = i0 < 8192 && sysnames[i0] ? sysnames[i0] : "NtUnknown"; }
     { u32 id0 = (u32)r[REG_RAX]; if (ut_fast(id0, r)) { nt_scstat(id0, 1);
         if (slow) { u64 d = slow_now() - sl_t0; slow_fast_ns += d; slow_calls++;
             if (d >= slow_ns && (slow_block || !slow_blocking(slow_name))) { char b[200]; int n = snprintf(b, sizeof b, "[slow %u %s] %s [fast] run=%.1fms\n", slow_gettid(), ntk_my_name(), slow_name, d / 1e6); write(2, b, n); }
             slow_summary(sl_t0 + d); }
-        sud_selector = BLOCK; return; } nt_scstat(id0, 0); }
+        sud_selector = BLOCK; syscall_tf_trap(uc, si, tf_in); if (!tf_in) nt_uret_try(uc); return; } nt_scstat(id0, 0); }
     if (slow) { sl_w0 = slow_bw_ns; slow_last_wait = 0; }
     int took = nt_baton_enter();   /* guest user code runs without the baton; every syscall takes it (NtCallbackReturn longjmps out still holding it) */
     if (slow) { sl_t1 = slow_now(); slow_holder_svc = slow_name; slow_holder_tid = slow_gettid(); }
     ut_note_regs(r);
     ut_preempt();
+    widen_sl64((u64)r[REG_RSP]);
     u64 save_sb = *(u64 *)(teb + 8), save_sl = *(u64 *)(teb + 0x10); user_sb = save_sb; user_sl = save_sl; if (alt_hi) { *(u64 *)(teb + 8) = alt_hi; *(u64 *)(teb + 0x10) = alt_lo; }
+    u64 save_ursp = sc_user_rsp, save_urip = sc_user_rip; sc_user_rsp = (u64)r[REG_RSP]; sc_user_rip = (u64)r[REG_RIP];
+    if ((r[REG_CSGSFS] & 0xffff) == 0x23 || (alt_hi && sc_user_rsp >= alt_lo && sc_user_rsp < alt_hi)) sc_user_rsp = 0;   /* not a 64-bit guest stack */
     u32 id = (u32)r[REG_RAX];
     if (getenv("NT_ENTRY")) { char b[80]; int n = snprintf(b, sizeof b, "ENTRY id=%#x rip=%#llx rsp=%#llx\n", id, (unsigned long long)r[REG_RIP], (unsigned long long)r[REG_RSP]); write(2, b, n); }
     { extern void wle_arm_ext(u64); static int wa = -1; if (wa < 0) wa = getenv("NT_WATCHLE32") != NULL; if (wa && teb && *(u64 *)(teb + 0x1488)) wle_arm_ext((u64)teb); }
     { extern void wrd_arm_ext(u64); if (teb && *(u64 *)(teb + 0x1488)) wrd_arm_ext((u64)teb); }
+    { extern void b32_arm_ext(void); static int bo = -1; if (bo < 0) bo = getenv("NT_BP32") != NULL; if (bo && teb && *(u64 *)(teb + 0x1488)) b32_arm_ext(); }
     { extern void k32_fwdpatch_ext(u64); if (teb && *(u64 *)(teb + 0x1488)) k32_fwdpatch_ext((u64)teb); }
     /* WoW64 stack growth: reservations are mapped RW up front, so no guard page ever lowers TEB32 StackLimit (the
        kernel's MiCheckForUserStackOverflow). Fibers (CreateFiber + SwitchToFiber) reload the committed limit, and 32-bit
@@ -1925,6 +2812,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
               while (fgets(ln, sizeof ln, mf)) { unsigned long lo, hi, off; char perm[8]; if (sscanf(ln, "%lx-%lx %7s %lx", &lo, &hi, perm, &off) == 4 && v >= lo && v < hi) { if (perm[2] == 'x') { char *nl = strchr(ln, '\n'); if (nl) *nl = 0; fprintf(stderr, "  [%3d] %#lx lo=%#lx +%#lx %s\n", j, (unsigned long)v, lo, (unsigned long)(v - lo + off), ln + 49 < ln + strlen(ln) ? ln + 49 : ""); } break; } } }
           if (mf) fclose(mf); }
         lastle = le; } }
+    if (hw_n) hw_arm();
     struct sc c; c.r = r;
     c.a[0] = r[REG_R10]; c.a[1] = r[REG_RDX]; c.a[2] = r[REG_R8]; c.a[3] = r[REG_R9];
     u64 *sp = (u64 *)r[REG_RSP];
@@ -1932,17 +2820,41 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
       int ok_all = (lim >= 17*8); if (!ok_all) { unsigned char vec; u64 pg = ((u64)sp & ~0xfffULL) + 0x1000; ok_all = (mincore((void *)pg, 1, &vec) == 0); }
       for (int i = 4; i < 16; i++) c.a[i] = (ok_all || (u64)(i - 4 + 5) * 8 < lim) ? sp[i - 4 + 5] : 0; }
     const char *name = id < 8192 && sysnames[id] ? sysnames[id] : "NtUnknown";
+    static __thread char unkname[32]; if (name[2] == 'U' && !strcmp(name, "NtUnknown")) { snprintf(unkname, sizeof unkname, "NtUnknown#%x", (unsigned)id); name = unkname; }
     NTSTATUS st; u64 kret = 0; int kdone = 0;
     if (id >= 0x1000) { if (!getenv("NT_WIN32K")) st = (NTSTATUS)0xC000001C; else { sud_selector = BLOCK; st = ntk_syscall(id, c.a, &kret); sud_selector = ALLOW; if (st == 0) { kdone = 1; } } }
     else if (id == 0xFEE) st = ntgpu_syscall(&c);
     else { if (slow) { struct handle *sh = c.a[0] ? h_get(c.a[0]) : NULL; if (sh && sh != &htab[MAXH-1] && sh->path[0]) snprintf(sl_path, sizeof sl_path, "%s", sh->path); }
-           h_cursys = name; h_cursp = sp; h_allocfail = 0; st = do_syscall(name, &c, uc); if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
+           h_cursys = name; h_cursp = sp; h_allocfail = 0;
+           apc_alertable = IS_ALERTABLE(name, c.a);
+           if (apc_alertable && nuapc && apc_pending(apc_cur_tid())) st = strcmp(name, "NtTestAlert") ? (NTSTATUS)0xC0 /* STATUS_USER_APC */ : 0;   /* pending: no wait at all */
+           else st = do_syscall(name, &c, uc); if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
     if (st == (NTSTATUS)0x7fffffff) { if (trace) fprintf(stderr, "[sys] %s -> context switch rip=%#llx\n", name, (unsigned long long)r[REG_RIP]); }
     else {
         if (trace) {
             if (kdone) fprintf(stderr, "[sys] %s(%#lx,%#lx,%#lx,%#lx) = %#x ret=%#lx\n", name, c.a[0], c.a[1], c.a[2], c.a[3], (u32)st, (unsigned long)kret); else
             fprintf(stderr, "[sys:%d] %s(%#lx,%#lx,%#lx,%#lx) = %#x\n", (int)syscall(SYS_gettid), name, c.a[0], c.a[1], c.a[2], c.a[3], (u32)st);
         }
+        { static int nl = -1; if (nl < 0) nl = getenv("NT_NANOLOG") != NULL;   /* debug: who reports on the protection's event 0xb4 */
+          if (ns_depth) { ns_rec(r, 3); fprintf(stderr, "[nanostep] tid=%ld step=%llu sys %s(%#lx,%#lx,%#lx,%#lx) = %#x\n", (long)syscall(SYS_gettid), (unsigned long long)ns_steps, name, c.a[0], c.a[1], c.a[2], c.a[3], (u32)st); }
+          if (nl && !strcmp(name, "NtSetEvent") && c.a[0] == 0xb4) { if (ns_t0 == 0) ns_t0 = ns_now(); if (ns_depth && ns_sticky) ns_sb4 = 1; else if (ns_depth) { r[REG_EFL] &= ~0x100; ns_stop("setb4"); } }
+          { static int tw = -1; static u64 tlast; if (tw < 0) tw = getenv("NT_TAILWATCH") != NULL;   /* debug: when does exe+0x3c71e60 (past .text VirtualSize) change */
+            if (tw && exe_pe.base && exe_pe.size > 0x3c72000) { static int mf = -1; if (mf < 0) mf = open("/proc/self/mem", O_RDONLY); u64 v = 0;
+              pread(mf, &v, 8, (off_t)(u64)(exe_pe.base + 0x3c71e60));
+              if (v != tlast) { fprintf(stderr, "[tail] tid=%ld after %s(%#lx,%#lx,%#lx,%#lx)=%#x rip=%#llx: %#llx -> %#llx\n", (long)syscall(SYS_gettid), name, c.a[0], c.a[1], c.a[2], c.a[3], (u32)st,
+                                    (unsigned long long)r[REG_RIP], (unsigned long long)tlast, (unsigned long long)v); tlast = v; } } }
+          if (nl && getenv("NT_DUMPEXE") && !strcmp(name, "NtSetEvent") && c.a[0] == 0xb4) { static int nd; if (nd < 3) {   /* debug: the exe's view as is (PROT_NONE pages too) */
+              char fn[64]; snprintf(fn, sizeof fn, "/tmp/wowp/exe.%d.bin", nd++); int mf = open("/proc/self/mem", O_RDONLY), of = open(fn, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+              static u8 pg[65536]; for (u64 a = 0; mf >= 0 && of >= 0 && a < exe_pe.size; a += sizeof pg) { ssize_t k = pread(mf, pg, sizeof pg, (off_t)(u64)(exe_pe.base + a)); if (k <= 0) { memset(pg, 0xcc, sizeof pg); k = sizeof pg; } write(of, pg, k); }
+              if (mf >= 0) close(mf); if (of >= 0) close(of); fprintf(stderr, "[nano] dumped exe %p+%#x to %s\n", exe_pe.base, exe_pe.size, fn); } }
+          if (nl && getenv("NT_DUMPMOD") && !strcmp(name, "NtSetEvent") && c.a[0] == 0xb4) { static int nd; if (nd < 2) {   /* debug: NT_DUMPMOD=comctl32.dll dumps that module's view */
+              const char *want = getenv("NT_DUMPMOD"); for (int i = 0; i < nmods; i++) if (!strcasecmp(mods[i].name, want)) {
+                char fn[96]; snprintf(fn, sizeof fn, "/tmp/wowp/mod.%s.%d.%llx.bin", want, nd, (unsigned long long)mods[i].base); int mf = open("/proc/self/mem", O_RDONLY), of = open(fn, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                static u8 pg[4096]; for (u64 a = 0; mf >= 0 && of >= 0 && a < mods[i].size; a += sizeof pg) { ssize_t k = pread(mf, pg, sizeof pg, (off_t)(mods[i].base + a)); if (k <= 0) { memset(pg, 0xcc, sizeof pg); k = sizeof pg; } write(of, pg, k); }
+                if (mf >= 0) close(mf); if (of >= 0) close(of); fprintf(stderr, "[nano] dumped %s %#llx+%#llx to %s\n", want, (unsigned long long)mods[i].base, (unsigned long long)mods[i].size, fn); } nd++; } }
+          if (nl && !strcmp(name, "NtSetEvent") && c.a[0] == 0xb4) { u64 o; const char *m = mod_for((u64)r[REG_RIP], &o);
+            fprintf(stderr, "[nano] setb4 tid=%ld rip=%s+%#llx rsp=%p\n", (long)syscall(SYS_gettid), m, (unsigned long long)o, (void *)sp);
+            for (int j = 0; j < 2048 && mem_readable(sp + j, 8); j++) { u64 v = sp[j]; m = mod_for(v, &o); if (strcmp(m, "?")) fprintf(stderr, "[nano]   [%4d] %#llx %s+%#llx\n", j, (unsigned long long)v, m, (unsigned long long)o); } } }
         { static int sto = -1; static u32 stv; if (sto < 0) { const char *e = getenv("NT_STTRACE"); sto = e != NULL; if (e) stv = (u32)strtoul(e, NULL, 16); }  /* NT_STTRACE=c0000023: log every syscall returning that status; NT_STTRACE=0: every non-success status */
           if (sto && (stv ? (u32)st == stv : ((u32)st >= 0x80000000u && (u32)st != 0xC0000034u))) fprintf(stderr, "[sttrace %d/%ld] %s(%#lx,%#lx,%#lx,%#lx,%#lx,%#lx) = %#x\n", (int)getpid(), syscall(SYS_gettid), name, c.a[0], c.a[1], c.a[2], c.a[3], c.a[4], c.a[5], (u32)st); }
         if (st == ST_NOTIMPL) {   /* tally by service; NT_UNIMPL=1 prints the table at exit. A runaway loop of unimplemented calls still aborts. */
@@ -1950,8 +2862,10 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
             if (k == nun && nun < 96) { snprintf(un[nun].n, 40, "%s", name); nun++; if (getenv("NT_UNIMPL")) fprintf(stderr, "[unimpl] %s(%#lx,%#lx,%#lx,%#lx,%#lx,%#lx)\n", name, c.a[0], c.a[1], c.a[2], c.a[3], c.a[4], c.a[5]); } if (k < nun) un[k].c++;
             if (++nunimpl > 5000000) { fprintf(stderr, "too many unimplemented\n"); _exit(97); } }
         r[REG_RAX] = kdone ? (greg_t)kret : (greg_t)(u32)st; if (!kdone && st < 0) r[REG_RAX] = (greg_t)(int64_t)st & 0xffffffff;
+        if (apc_alertable && (st == (NTSTATUS)0xC0 || !strcmp(name, "NtTestAlert")) && nuapc) apc_deliver(r, uc);
     }
-    *(u64 *)(teb + 8) = save_sb; *(u64 *)(teb + 0x10) = save_sl;
+    apc_alertable = 0;
+    *(u64 *)(teb + 8) = save_sb; *(u64 *)(teb + 0x10) = save_sl; sc_user_rsp = save_ursp; sc_user_rip = save_urip;
     if (slow) { u64 t2 = slow_now(), wait = slow_bw_ns - sl_w0, run = t2 - sl_t1; slow_run_ns += run; slow_calls++;
         if ((wait >= slow_ns || run >= slow_ns) && (slow_block || !slow_blocking(name))) {
             int oi = slow_oa_arg(name); if (oi >= 0 && st >= 0 && c.a[oi]) slow_oa_name(c.a[oi], sl_path, sizeof sl_path);
@@ -1961,6 +2875,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
         slow_summary(t2); slow_name = NULL; }
     nt_baton_leave(took);
     sud_selector = BLOCK;
+    if (st != (NTSTATUS)0x7fffffff) syscall_tf_trap(uc, si, tf_in);
 }
 
 
@@ -1971,8 +2886,15 @@ static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si)
        (Wow's exit-time VEH calls 0x8950fce4) or into manually mapped code faults there, and Windows dispatches that AV like any other */
     u64 off; const char *mn = mod_for(rip, &off); if (!strcmp(mn, "?") && (r[REG_CSGSFS] & 0xffff) != 0x23) return 0;
     static u64 disp; if (!disp) disp = (u64)find_export(ntdll_img, "KiUserExceptionDispatcher"); if (!disp) return 0;
-    u32 code = sig == SIGSEGV || sig == SIGBUS ? 0xC0000005 : sig == SIGFPE ? (si->si_code == FPE_INTDIV ? 0xC0000094 : 0xC000008E) : sig == SIGILL ? 0xC000001D : sig == SIGTRAP ? 0x80000003 : 0xC0000005;
+    u32 code = sig == SIGSEGV || sig == SIGBUS ? 0xC0000005 : sig == SIGFPE ? (si->si_code == FPE_INTDIV ? 0xC0000094 : 0xC000008E) : sig == SIGILL ? 0xC000001D : sig == SIGTRAP ? (si->si_code == TRAP_TRACE ? 0x80000004 /* STATUS_SINGLE_STEP */ : 0x80000003) : 0xC0000005;
+    if (exc_code_override) code = exc_code_override;
+    if ((r[REG_CSGSFS] & 0xffff) != 0x23) widen_sl64((u64)r[REG_RSP]);
     u64 fr = ((u64)r[REG_RSP] - 0x80 - 0x5c0) & ~0xfull; u8 *cx = (u8 *)fr, *er = cx + 0x4f0, *mf = cx + 0x590;
+    if (!mem_readable(cx, 0x640)) {
+        fprintf(stderr, "[seh] no room for exception %#x frame: rip=%s+%#llx rsp=%#llx teb sb=%#llx sl=%#llx ds=%#llx\n", code, mn, (unsigned long long)off,
+                (unsigned long long)r[REG_RSP], teb ? *(unsigned long long *)(teb + 8) : 0ULL, teb ? *(unsigned long long *)(teb + 0x10) : 0ULL, teb ? *(unsigned long long *)(teb + 0x1478) : 0ULL);
+        char ln[256]; FILE *mp = fopen("/proc/self/maps", "r"); while (mp && fgets(ln, sizeof ln, mp)) { unsigned long lo, hi; if (sscanf(ln, "%lx-%lx", &lo, &hi) == 2 && hi + 0x400000 > (u64)r[REG_RSP] && lo < (u64)r[REG_RSP] + 0x400000) fputs(ln, stderr); } if (mp) fclose(mp);
+        return 0; }
     memset(cx, 0, 0x5c0);
     *(u32 *)(cx + 0x30) = 0x10000F; *(u32 *)(cx + 0x34) = 0x1f80;
     *(u16 *)(cx + 0x38) = 0x33; *(u16 *)(cx + 0x3a) = 0x2b; *(u16 *)(cx + 0x3c) = 0x2b; *(u16 *)(cx + 0x3e) = 0x53; *(u16 *)(cx + 0x40) = 0x2b; *(u16 *)(cx + 0x42) = 0x2b;
@@ -1984,9 +2906,34 @@ static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si)
     *(u64 *)(cx + 0xf8) = rip;
     if (uc->uc_mcontext.fpregs) for (int i = 0; i < 16; i++) memcpy(cx + 0x1a0 + i * 16, &uc->uc_mcontext.fpregs->_xmm[i], 16);
     *(u32 *)er = code; *(u64 *)(er + 0x10) = rip;
-    if (code == 0xC0000005) { *(u32 *)(er + 0x18) = 2; *(u64 *)(er + 0x20) = (r[REG_ERR] & 0x10) ? 8 : (r[REG_ERR] & 2) ? 1 : 0; *(u64 *)(er + 0x28) = (u64)si->si_addr; }
-    if (code == 0x80000003) { *(u64 *)(er + 0x10) = rip - 1; *(u64 *)(cx + 0xf8) = rip - 1; }
+    if (code == 0xC0000005 || code == 0xC00000FD) { *(u32 *)(er + 0x18) = 2; *(u64 *)(er + 0x20) = (r[REG_ERR] & 0x10) ? 8 : (r[REG_ERR] & 2) ? 1 : 0; *(u64 *)(er + 0x28) = (u64)si->si_addr; }
+    if (code == 0x80000003) { *(u64 *)(er + 0x10) = rip - 1; *(u64 *)(cx + 0xf8) = rip - 1; *(u32 *)(er + 0x18) = 1; }   /* KiBreakpointTrap: Rip back on the int3, Information[0] = BREAKPOINT_BREAK */
+    { static int nl = -1; if (nl < 0) nl = getenv("NT_NANOLOG") != NULL;   /* debug: nanomite int3s in the exe (registers, stack, clocks) */
+      if (nl && (code == 0x80000003 || code == 0xC0000005) && !strcmp(mn, "exe")) { u32 lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); struct timespec m; clock_gettime(CLOCK_MONOTONIC, &m);
+        fprintf(stderr, "[nano] tid=%ld exe+%#llx efl=%#llx rax=%#llx rcx=%#llx rdx=%#llx rbx=%#llx rsp=%#llx rbp=%#llx rsi=%#llx rdi=%#llx r8=%#llx r9=%#llx r10=%#llx r11=%#llx r12=%#llx r13=%#llx r14=%#llx r15=%#llx it=%#llx tc=%#x tsc=%#llx mono=%ld.%09ld\n",
+                (long)syscall(SYS_gettid), (unsigned long long)off - 1, (unsigned long long)r[REG_EFL], (unsigned long long)r[REG_RAX], (unsigned long long)r[REG_RCX], (unsigned long long)r[REG_RDX], (unsigned long long)r[REG_RBX],
+                (unsigned long long)r[REG_RSP], (unsigned long long)r[REG_RBP], (unsigned long long)r[REG_RSI], (unsigned long long)r[REG_RDI], (unsigned long long)r[REG_R8], (unsigned long long)r[REG_R9],
+                (unsigned long long)r[REG_R10], (unsigned long long)r[REG_R11], (unsigned long long)r[REG_R12], (unsigned long long)r[REG_R13], (unsigned long long)r[REG_R14], (unsigned long long)r[REG_R15],
+                *(unsigned long long *)0x7ffe0008, *(u32 *)0x7ffe0320, ((unsigned long long)hi << 32) | lo, (long)m.tv_sec, m.tv_nsec);
+        if (mem_readable((void *)r[REG_RSP], 64)) { u64 *q = (u64 *)r[REG_RSP]; fprintf(stderr, "[nano]  stk %#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx\n", q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]); }
+        if (mem_readable((void *)rip, 16)) { u8 *q = (u8 *)rip; fprintf(stderr, "[nano]  code"); for (int i = 0; i < 16; i++) fprintf(stderr, " %02x", q[i]); fputc('\n', stderr); } } }
+    if (code == 0x80000004) *(u32 *)(cx + 0x44) &= ~0x100u;   /* KiDebugTrapOrFault clears TF in the trap frame */
+    if (sig == SIGTRAP) r[REG_EFL] &= ~0x100;
     *(u64 *)mf = rip; *(u64 *)(mf + 8) = 0x33; *(u64 *)(mf + 0x10) = r[REG_EFL]; *(u64 *)(mf + 0x18) = r[REG_RSP]; *(u64 *)(mf + 0x20) = 0x2b;
+    { static long ns_at = -2; static double ns_after; if (ns_at == -2) { const char *e = getenv("NT_NANOSTEP"); ns_at = e ? (!strcmp(e, "any") ? -3 : strtol(e, 0, 16)) : -1; ns_after = getenv("NT_NANOSTEP_T") ? atof(getenv("NT_NANOSTEP_T")) : 25; }
+      if (ns_depth) { *(u32 *)(cx + 0x44) &= ~0x100u; *(u64 *)(mf + 0x10) &= ~0x100ull; ns_depth++; ns_rec(r, 1 | (u64)code << 32);
+          fprintf(stderr, "[nanostep] tid=%ld step=%llu nested exception %#x at %s+%#llx depth=%d\n", (long)syscall(SYS_gettid), (unsigned long long)ns_steps, code, mn, (unsigned long long)off, ns_depth); }
+      else if (ns_at != -1 && !strcmp(mn, "exe") && (ns_at == -3 ? (code == 0x80000003 || code == 0xC0000005) : code == 0x80000003 && off - 1 == (u64)ns_at) && ns_t0 > 0 && ns_now() - ns_t0 >= ns_after) ns_start(r, code);
+      else { static long av_at = -2; if (av_at == -2) av_at = getenv("NT_NANOSTEP_AV") ? strtol(getenv("NT_NANOSTEP_AV"), 0, 16) : -1;
+        if (av_at >= 0 && code == 0xC0000005 && !strcmp(mn, "exe") && off == (u64)av_at) { ns_sticky = 1; ns_start(r, code); }
+        { static long wr_lo = -2, wr_hi; if (wr_lo == -2) { const char *e = getenv("NT_WLREGS"); wr_lo = e ? strtol(e, (char **)&e, 16) : -1; if (e && *e == '-') wr_hi = strtol(e + 1, 0, 16); }   /* NT_WLREGS=lo-hi: CONTEXT GPRs at every Wow_loader exception in [lo,hi] */
+          if (wr_lo >= 0 && !strcmp(mn, "Wow_loader.dll") && off >= (u64)wr_lo && off <= (u64)wr_hi) { u64 *g = (u64 *)(cx + 0x78);
+            fprintf(stderr, "[wlregs] tid=%ld %#x +%#llx rax=%llx rcx=%llx rdx=%llx rbx=%llx rsp=%llx rbp=%llx rsi=%llx rdi=%llx r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx efl=%x\n",
+              (long)syscall(SYS_gettid), code, (unsigned long long)off, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15], *(u32 *)(cx + 0x44));
+            u64 *q = (u64 *)g[4]; if (mem_readable(q, 128)) { fprintf(stderr, "[wlregs]  stk"); for (int i = 0; i < 16; i++) fprintf(stderr, " %llx", q[i]); fputc('\n', stderr); } } }
+        /* NT_NANOSTEP_WL=<Wow_loader offset of an int3>: sticky trace from its first dispatch, no time gate */
+        static long wl_at = -2; static int wl_done; if (wl_at == -2) wl_at = getenv("NT_NANOSTEP_WL") ? strtol(getenv("NT_NANOSTEP_WL"), 0, 16) : -1;
+        if (wl_at >= 0 && !wl_done && code == 0x80000003 && !strcmp(mn, "Wow_loader.dll") && (off == (u64)wl_at || off - 1 == (u64)wl_at)) { wl_done = 1; ns_sticky = 1; ns_start(r, code); } } }
     /* fault in 32-bit (WoW64) code: like KiDispatchException for a compat-mode trap frame, the CONTEXT carries SegCs=0x23
        and the 32-bit registers, the frame stays on the 32-bit stack, and the 64-bit KiUserExceptionDispatcher runs in long
        mode; ntdll calls Wow64PrepareForException, which moves the frame to the 64-bit stack held in r14 (wow64cpu keeps it
@@ -1996,6 +2943,9 @@ static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si)
         *(u64 *)(mf + 8) = 0x23;
         r[REG_CSGSFS] = (r[REG_CSGSFS] & ~0xffffULL) | 0x33;
         static int n32; if (++n32 <= 6) fprintf(stderr, "[seh] 32-bit exception %#x at eip %#llx (r14=%#llx) -> wow64\n", code, (unsigned long long)rip, (unsigned long long)r[REG_R14]);
+        if (getenv("NT_EXCSTK") && n32 <= 6 && mem_readable((void *)(r[REG_RSP] & 0xffffffffULL), 0x100)) {   /* debug: 64 dwords of the 32-bit stack (return addresses) */
+            u32 *sp = (u32 *)(r[REG_RSP] & 0xffffffffULL); fprintf(stderr, "[excstk] esp=%p eax=%#llx ecx=%#llx edx=%#llx esi=%#llx:", (void *)sp, r[REG_RAX], r[REG_RCX], r[REG_RDX], r[REG_RSI]);
+            for (int k = 0; k < 64; k++) fprintf(stderr, "%s%08x", k % 8 ? " " : "\n[excstk] ", sp[k]); fputc('\n', stderr); }
         if (getenv("NT_EXCSCAN") && n32 == 1) {   /* debug: find every copy of a byte pattern below 4 GB (where did a heap-smashing string come from) */
             const char *pat = getenv("NT_EXCSCAN"); size_t pl = strlen(pat); FILE *mf2 = fopen("/proc/self/maps", "r"); char ln[512]; int hits = 0;
             while (mf2 && fgets(ln, sizeof ln, mf2) && hits < 60) { unsigned long lo, hi; char pr[8]; if (sscanf(ln, "%lx-%lx %7s", &lo, &hi, pr) != 3 || pr[0] != 'r' || hi > 0x100000000UL) continue;
@@ -2039,8 +2989,23 @@ static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si)
         }
     }
     if (getenv("NT_DUMPHT") && w32k_img_p && *w32k_img_p) { u8 *ht = *(u8 **)(*w32k_img_p + 0x27ad48); fprintf(stderr, "[ht] gHandleTable=%p handles=%p freelist=%p nb=%d alloc=%d\n", ht, ht ? *(void **)ht : 0, ht ? *(void **)(ht + 8) : 0, ht ? *(int *)(ht + 16) : -1, ht ? *(int *)(ht + 20) : -1); }
-    static int nexc; if (++nexc <= 6) fprintf(stderr, "[seh] dispatching exception %#x at %s+%#llx addr=%p to KiUserExceptionDispatcher\n", code, mn, (unsigned long long)off, si->si_addr);
+    if (getenv("NT_EXCAT") && off == strtoull(getenv("NT_EXCAT"), 0, 16)) {   /* debug: 64-bit stack qwords at one module offset */
+        u64 *sp = (u64 *)r[REG_RSP]; fprintf(stderr, "[excat] %s+%#llx rsp=%p:", mn, (unsigned long long)off, (void *)sp);
+        for (int k = 0; k < 48; k++) fprintf(stderr, "%s%016llx", k % 4 ? " " : "\n[excat] ", (unsigned long long)sp[k]); fputc('\n', stderr);
+        u8 *cb = (u8 *)rip - 96; if (mem_readable(cb, 128)) { fprintf(stderr, "[excat] code rip-96:"); for (int k = 0; k < 128; k++) fprintf(stderr, " %02x", cb[k]); fputc('\n', stderr); }
+        for (const char *md = getenv("NT_EXCATMEM"); md && *md; ) { char *e; u64 a = strtoull(md, &e, 0), n = 0x100; if (*e == ':') n = strtoull(e + 1, &e, 0);
+            if (mem_readable((void *)a, n)) { fprintf(stderr, "[excatmem] %#llx:", (unsigned long long)a); for (u64 k = 0; k < n; k++) fprintf(stderr, " %02x", ((u8 *)a)[k]); fputc('\n', stderr); }
+            md = *e == ',' ? e + 1 : 0; }
+        for (const char *md = getenv("NT_EXCATPTR"); md && *md; ) { char *e; u64 a = strtoull(md, &e, 0); md = *e == ',' ? e + 1 : 0;
+            if (!mem_readable((void *)a, 8)) continue; u64 v = *(u64 *)a, o = 0; const char *m2 = mod_for(v, &o); fprintf(stderr, "[excatptr] %#llx -> %#llx %s+%#llx\n", (unsigned long long)a, (unsigned long long)v, m2, (unsigned long long)o); } }
+    static int nexc; if (++nexc <= 6 || getenv("NT_EXCALLLOG")) fprintf(stderr, "[seh] dispatching exception %#x at %s+%#llx addr=%p to KiUserExceptionDispatcher tid=%ld\n", code, mn, (unsigned long long)off, si->si_addr, (long)syscall(SYS_gettid));
+    if (getenv("NT_EXCSTKLIM") && teb) fprintf(stderr, "[seh]   tid %u rsp=%#llx teb sb=%#llx sl=%#llx ds=%#llx rcx=%#llx\n", *(u32 *)(teb + 0x48), (unsigned long long)r[REG_RSP], *(unsigned long long *)(teb + 8), *(unsigned long long *)(teb + 0x10), *(unsigned long long *)(teb + 0x1478), (unsigned long long)r[REG_RCX]);
+    if (getenv("NT_EXCSTKLIM") && code == 0x80000004) { u8 *a = (u8 *)rip - 24, *b = (u8 *)r[REG_RCX] - 24; u64 *sp = (u64 *)r[REG_RSP];
+        if (mem_readable(a, 48)) { fprintf(stderr, "[ss] rip-24:"); for (int k = 0; k < 48; k++) fprintf(stderr, " %02x", a[k]); fputc('\n', stderr); }
+        if (mem_readable(b, 48)) { fprintf(stderr, "[ss] rcx-24:"); for (int k = 0; k < 48; k++) fprintf(stderr, " %02x", b[k]); fputc('\n', stderr); }
+        fprintf(stderr, "[ss] stk:"); for (int k = -4; k < 8; k++) fprintf(stderr, " %llx", (unsigned long long)sp[k]); fputc('\n', stderr); }
     r[REG_RIP] = (greg_t)disp; r[REG_RSP] = (greg_t)fr; r[REG_RCX] = (greg_t)cx; r[REG_RDX] = (greg_t)er;
+    if (ns_depth) r[REG_EFL] |= 0x100;
     sud_selector = BLOCK; return 1;
 }
 
@@ -2060,6 +3025,22 @@ static void wle_arm(u64 teb) {
     long fd = syscall(SYS_perf_event_open, &a, 0, -1, -1, 8 /* CLOEXEC */); fprintf(stderr, "[wle] watch %#llx fd=%ld errno=%d\n", (unsigned long long)(teb + 0x2034), fd, fd < 0 ? errno : 0);
     if (fd < 0) { wle_mp = 1; wle_last = *(u32 *)(teb + 0x2034); mprotect((void *)((teb + 0x2000) & ~0xfffULL), 0x1000, PROT_READ); fprintf(stderr, "[wle] fallback: write-protecting TEB32 page + single-step\n"); } }
 void wle_arm_ext(u64 t) { wle_arm(t); }
+/* NT_WATCH64=addr[:len]: hardware write-watchpoint on a 64-bit address, armed in the main thread before ntdll runs and inherited
+   by every thread created afterwards; logs tid, rip (module+offset), new value and return-address candidates. Diagnostic only. */
+static u64 w64_addr; static int w64_n;
+static void w64_arm(void) {
+    const char *e = getenv("NT_WATCH64"); if (!e || w64_addr) return; w64_addr = strtoull(e, 0, 16); u64 len = strchr(e, ':') ? strtoull(strchr(e, ':') + 1, 0, 16) : 8;
+    struct { u32 type, size; u64 config, period, sample_type, read_format, flags; u32 wakeup, bp_type; u64 bp_addr, bp_len, branch, regs_user; u32 stack_user; int clock; u64 regs_intr; u32 aux_wm; unsigned short max_stack, r0; u32 aux_ss, r1; u64 sig_data, config3; } a;
+    memset(&a, 0, sizeof a); a.type = 5; a.size = sizeof a; a.period = 1; a.bp_type = 2; a.bp_addr = w64_addr; a.bp_len = len;
+    a.flags = (1ULL << 1) /* inherit */ | (1ULL << 5) | (1ULL << 6) | (1ULL << 36) | (1ULL << 37);
+    long fd = syscall(SYS_perf_event_open, &a, 0, -1, -1, 8); fprintf(stderr, "[w64] watch %#llx len %llu fd=%ld errno=%d\n", (unsigned long long)w64_addr, (unsigned long long)len, fd, fd < 0 ? errno : 0); }
+static int w64_trap(greg_t *r, siginfo_t *si) {
+    if (!w64_addr || si->si_code != 6 /* TRAP_PERF */) return 0;
+    if (++w64_n > (getenv("NT_WATCHN") ? atoi(getenv("NT_WATCHN")) : 40)) return 1;
+    u64 o; const char *m = mod_for(r[REG_RIP], &o); u64 v = mem_readable((void *)w64_addr, 8) ? *(u64 *)w64_addr : 0;
+    fprintf(stderr, "[w64] tid %ld write %#llx = %#llx at rip %#llx %s+%#llx\n", (long)syscall(SYS_gettid), (unsigned long long)w64_addr, (unsigned long long)v, (unsigned long long)r[REG_RIP], m, (unsigned long long)o);
+    u64 sp = r[REG_RSP]; for (int i = 0, k = 0; i < 256 && k < 12 && mem_readable((void *)(sp + 8 * i), 8); i++) { u64 w = *(u64 *)(sp + 8 * i); const char *mm = mod_for(w, &o); if (*mm != '?') { fprintf(stderr, "  [rsp+%#x] %s+%#llx\n", 8 * i, mm, (unsigned long long)o); k++; } }
+    return 1; }
 static int wle_segv(greg_t *r, siginfo_t *si) {
     u64 pg = (wle_teb + 0x2000) & ~0xfffULL, a = (u64)si->si_addr;
     if (!wle_mp || a < pg || a >= pg + 0x1000) return 0;
@@ -2127,6 +3108,30 @@ static void memscan_dump(const char *hex)
         for (u8 *p = (u8 *)st; p + pl <= (u8 *)en && hits < 20; ) { u8 *q = memmem(p, (u8 *)en - p, pat, pl); if (!q) break; hits++; fprintf(stderr, "[memscan] hit %p map %.60s", q, ml); u8 *c0 = q - 32 >= (u8 *)st ? q - 32 : q; for (u8 *c = c0; c < q + 64 && c < (u8 *)en; c++) fprintf(stderr, "%s%02x", c == q ? "|" : "", *c); fprintf(stderr, "\n"); p = q + 1; } }
     if (mf) fclose(mf); fprintf(stderr, "[memscan] %d hits\n", hits);
 }
+/* NT_BP32=addr[,addr...] (hex, absolute 32-bit VAs, e.g. in the WoW64 main exe): int3 tracer; each hit logs the 32-bit registers
+   plus 8 dwords at ebx/esi/esp, then single-steps the original byte and re-arms. NT_BP32N caps hits (default 200). Diagnostic only. */
+static u32 b32_a[16]; static u8 b32_o[16]; static int b32_n, b32_on = -1, b32_hits; static __thread u32 b32_pend;
+static void b32_arm(void) {
+    if (b32_on >= 0) return; const char *e = getenv("NT_BP32"); if (!e) { b32_on = 0; return; }
+    const char *im = getenv("NT_BP32IMG");   /* only arm in processes whose cmdline contains this (other exes share the VAs) */
+    if (im) { char b[2048]; int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC); ssize_t n = fd >= 0 ? read(fd, b, sizeof b - 1) : 0; if (fd >= 0) close(fd); if (n < 0) n = 0;
+        for (ssize_t i = 0; i < n; i++) if (!b[i]) b[i] = ' '; b[n] = 0; if (!strstr(b, im)) { b32_on = 0; return; } }
+    if (!mem_readable((void *)(u64)(u32)strtoul(e, NULL, 16), 1)) return;   /* image not mapped yet: retry on a later syscall */
+    b32_on = 1;
+    for (const char *p = e; *p && b32_n < 16; ) { u32 a = (u32)strtoul(p, (char **)&p, 16); if (*p == ',') p++;
+        if (!a || !mem_readable((void *)(u64)a, 1) || mprotect((void *)(u64)(a & ~0xfffu), 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC)) { fprintf(stderr, "[bp32] cannot arm %#x\n", a); continue; }
+        b32_a[b32_n] = a; b32_o[b32_n] = *(u8 *)(u64)a; *(u8 *)(u64)a = 0xCC; b32_n++; fprintf(stderr, "[bp32] armed %#x\n", a); } }
+void b32_arm_ext(void) { b32_arm(); }
+static void b32_dump(const char *nm, u32 p) { if (p < 0x10000 || !mem_readable((void *)(u64)p, 32)) return; fprintf(stderr, "  [%s]", nm); for (int i = 0; i < 8; i++) fprintf(stderr, " %08x", ((u32 *)(u64)p)[i]); fprintf(stderr, "\n"); }
+static int b32_trap(greg_t *r, int si_code) {
+    if (b32_pend && si_code == 2 /* TRAP_TRACE */) { *(u8 *)(u64)b32_pend = 0xCC; b32_pend = 0; r[REG_EFL] &= ~0x100ULL; return 1; }
+    if (!b32_n || (u64)r[REG_RIP] >= 0x100000000ULL) return 0; u32 pc = (u32)r[REG_RIP] - 1;
+    for (int i = 0; i < b32_n; i++) if (b32_a[i] == pc) {
+        if (b32_hits++ < (getenv("NT_BP32N") ? atoi(getenv("NT_BP32N")) : 200)) {
+            fprintf(stderr, "[bp32] pid=%d tid=%ld %#x eax=%#x ebx=%#x ecx=%#x edx=%#x esi=%#x edi=%#x ebp=%#x esp=%#x\n", getpid(), (long)syscall(SYS_gettid), pc, (u32)r[REG_RAX], (u32)r[REG_RBX], (u32)r[REG_RCX], (u32)r[REG_RDX], (u32)r[REG_RSI], (u32)r[REG_RDI], (u32)r[REG_RBP], (u32)r[REG_RSP]);
+            b32_dump("ebx", (u32)r[REG_RBX]); b32_dump("esi", (u32)r[REG_RSI]); b32_dump("esp", (u32)r[REG_RSP]); }
+        *(u8 *)(u64)pc = b32_o[i]; r[REG_RIP] = pc; r[REG_EFL] |= 0x100ULL; b32_pend = pc; return 1; }
+    return 0; }
 static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx);
 static void sigsegv_handler(int sig, siginfo_t *si, void *ctx)
 {
@@ -2137,19 +3142,48 @@ static void sigsegv_handler(int sig, siginfo_t *si, void *ctx)
 static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx)
 {
     sud_selector = ALLOW;
+    /* a single-stepped jmp from a direct-call stub (nt_direct) lands in host text: step on into the stub's own syscall instead */
+    if (sig == SIGTRAP && nt_direct_fb && (u64)((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP] == (u64)nt_direct) { ((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP] = (greg_t)nt_direct_fb; sud_selector = BLOCK; return; }
+    if (sig == SIGTRAP && hw_hit(((ucontext_t *)ctx)->uc_mcontext.gregs, si)) { sud_selector = BLOCK; return; }
+    if (sig == SIGTRAP && si->si_code == TRAP_TRACE && ns_depth) { ns_step(((ucontext_t *)ctx)->uc_mcontext.gregs); sud_selector = BLOCK; return; }
+    if (sig == SIGTRAP && b32_trap(((ucontext_t *)ctx)->uc_mcontext.gregs, si->si_code)) { sud_selector = BLOCK; return; }
     if (sig == SIGTRAP && wrd_trap(((ucontext_t *)ctx)->uc_mcontext.gregs)) { sud_selector = BLOCK; return; }
     if (sig == SIGSEGV && wrd_segv(((ucontext_t *)ctx)->uc_mcontext.gregs, si)) { sud_selector = BLOCK; return; }
     if (sig == SIGTRAP && wle_trap(((ucontext_t *)ctx)->uc_mcontext.gregs, si)) { sud_selector = BLOCK; return; }
+    if (sig == SIGTRAP && w64_trap(((ucontext_t *)ctx)->uc_mcontext.gregs, si)) { sud_selector = BLOCK; return; }
     if (sig == SIGSEGV && wle_segv(((ucontext_t *)ctx)->uc_mcontext.gregs, si)) { sud_selector = BLOCK; return; }
+    if (sig == SIGSEGV && nstkz && stkz_hit((u64)si->si_addr) == 1) {   /* stack overflow zone: STATUS_STACK_OVERFLOW to guest code, a plain retry for host code */
+        ucontext_t *uz = ctx; static int nso; u64 oz; const char *mz = mod_for(uz->uc_mcontext.gregs[REG_RIP], &oz);
+        if (++nso <= 5) fprintf(stderr, "[seh] stack overflow at %s+%#llx addr=%p rsp=%#llx -> STATUS_STACK_OVERFLOW\n", mz, (unsigned long long)oz, si->si_addr, (unsigned long long)uz->uc_mcontext.gregs[REG_RSP]);
+        if (nso == 1 && getenv("NT_STKOVFDUMP")) {   /* recursion or a too-small stack? the most frequent code addresses on the overflowed stack, and the outermost frames */
+            u64 *s = (u64 *)(uz->uc_mcontext.gregs[REG_RSP] & ~7ull), *e = s; while ((u8 *)e - (u8 *)s < (8 << 20) && mem_readable((u8 *)e, 0x1000 - ((u64)e & 0xfff))) e = (u64 *)(((u64)e | 0xfff) + 1);
+            static u64 hv[64]; static int hc[64]; int nh = 0; u64 outer[24]; int no = 0;
+            for (u64 *q = s; q < e; q++) { u64 o2; if (*q < 0x10000 || !mod_for(*q, &o2) || !strcmp(mod_for(*q, &o2), "?")) continue; int k; for (k = 0; k < nh && hv[k] != *q; k++) ; if (k < nh) hc[k]++; else if (nh < 64) { hv[nh] = *q; hc[nh++] = 1; } }
+            for (u64 *q = e - 1; q >= s && no < 24; q--) { u64 o2; const char *m2 = *q >= 0x10000 ? mod_for(*q, &o2) : NULL; if (m2 && strcmp(m2, "?")) outer[no++] = *q; }
+            fprintf(stderr, "[stkovf] stack %p..%p (%#llx bytes)\n", (void *)s, (void *)e, (unsigned long long)((u8 *)e - (u8 *)s));
+            for (int round = 0; round < 12; round++) { int bi = -1; for (int k = 0; k < nh; k++) if (hc[k] > 0 && (bi < 0 || hc[k] > hc[bi])) bi = k; if (bi < 0) break; u64 o2; const char *m2 = mod_for(hv[bi], &o2);
+                { const u8 *bp = (const u8 *)hv[bi]; fprintf(stderr, "[stkovf]   x%d %s+%#llx  [%02x %02x %02x %02x]\n", hc[bi], m2, (unsigned long long)o2, bp[0], bp[1], bp[2], bp[3]); } hc[bi] = -hc[bi]; }
+            for (int k = 0; k < 96; k++) { u64 v = s[k], o2; const char *m2 = v >= 0x10000 ? mod_for(v, &o2) : NULL; fprintf(stderr, "[stkovf]   sp+%#x %#llx %s\n", k * 8, (unsigned long long)v, m2 && strcmp(m2, "?") ? m2 : ""); }
+            for (int k = 0; k < no; k++) { u64 o2; const char *m2 = mod_for(outer[k], &o2); fprintf(stderr, "[stkovf]   outer[%d] %s+%#llx\n", k, m2, (unsigned long long)o2); } }
+        exc_code_override = 0xC00000FD; int ok = deliver_nt_exception(uz, sig, si); exc_code_override = 0;
+        if (ok) return; sud_selector = BLOCK; return; }
     write(2, "<SEGV>\n", 7);
     ucontext_t *uc = ctx; greg_t *r = uc->uc_mcontext.gregs;
     u64 rip = r[REG_RIP];
     /* readability probe: /dev/null's write never touches the buffer, so it reported rip=0 as readable and the
        decode below faulted inside this handler; process_vm_readv on ourselves really reads */
     int rip_ok = mem_readable((void *)rip, 2);
+    /* an instruction can straddle into an unreadable page (Wow.exe faults fetching at exe+0x838ffe, next page not mapped readable):
+       every decode below must only touch bytes it has probed */
+    int rip_ok4 = rip_ok && mem_readable((void *)rip, 4), rip_ok16 = rip_ok4 && mem_readable((void *)rip, 16);
     if (sig == SIGTRAP && ntk_bp_trap(r, si->si_code)) { sud_selector = BLOCK; return; }
+    /* a guest int3 / single step is an exception like any other: Wow_loader's protection layer executes int3 and expects its own handler to
+       fix the context (ignoring it ran on into garbage: AV at the next instruction). ntdll's DbgBreakPoint (LiberNT ASSERTs) stays ignored,
+       as does everything with NT_INT3IGNORE=1. */
+    if (sig == SIGTRAP && (si->si_code == SI_KERNEL || si->si_code == TRAP_TRACE) && !getenv("NT_INT3IGNORE")) { u64 o3; const char *m3 = mod_for(rip, &o3);
+        if (strcmp(m3, "ntdll.dll") && strcmp(m3, "ntdll32.dll") && deliver_nt_exception(uc, sig, si)) return; }
     if (sig == SIGTRAP) { static int ntrap; if (++ntrap <= 5) fprintf(stderr, "[ntk] int3 breakpoint trap ignored at %#llx\n", (unsigned long long)rip); sud_selector = BLOCK; return; }
-    if (sig == SIGSEGV && rip_ok) {
+    if (sig == SIGSEGV && rip_ok4) {
         u8 *ib = (u8 *)rip; int o = 0, rex = 0; if ((ib[0] & 0xf0) == 0x40) { rex = ib[0]; o = 1; }
         if (ib[o] == 0x0f && (ib[o + 1] == 0x20 || ib[o + 1] == 0x22) && (ib[o + 2] & 0xc0) == 0xc0) {
             static const int regmap[16] = { REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15 };
@@ -2158,8 +3192,14 @@ static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx)
             r[REG_RIP] = rip + o + 3; sud_selector = BLOCK; return;
         }
     }
-    if (sig == SIGSEGV && rip_ok && (u64)si->si_addr < 0x10000 && (si->si_code == 1 || si->si_code == 128)) { u8 *ib = (u8 *)rip; for (int k = 0; k < 4; k++) if (ib[k] == 0x65) { sud_selector = BLOCK; return; } }
-    if (sig == SIGSEGV && rip_ok && *(u16 *)rip == 0x2ccd) { static int n2c; if (++n2c <= 5) fprintf(stderr, "[ntk] kernel assertion trap (int 0x2c) at %#llx\n", (unsigned long long)rip); r[REG_RIP] = rip + 2; sud_selector = BLOCK; return; }
+    if (sig == SIGSEGV && rip_ok4 && (u64)si->si_addr < 0x10000 && (si->si_code == 1 || si->si_code == 128)) { u8 *ib = (u8 *)rip; for (int k = 0; k < 4; k++) if (ib[k] == 0x65) { sud_selector = BLOCK; return; } }
+    /* int 0x2c: Windows raises STATUS_ASSERTION_FAILURE with Rip on the int (KiRaiseAssertion). Wow_loader's protection uses it as an
+       anti-debug probe (a debugger swallows the trap, so "no exception" means "debugged"), so the game's own code gets the real
+       exception; LiberNT's NT_ASSERTs in the system DLLs and drivers keep being stepped over. */
+    if (sig == SIGSEGV && rip_ok && *(u16 *)rip == 0x2ccd) { static int n2c; u64 o2; const char *m2 = mod_for(rip, &o2); int app = mod_is_app(rip);
+        if (++n2c <= 5) fprintf(stderr, "[ntk] kernel assertion trap (int 0x2c) at %#llx (%s+%#llx)%s\n", (unsigned long long)rip, m2, (unsigned long long)o2, app ? " -> STATUS_ASSERTION_FAILURE" : "");
+        if (app) { exc_code_override = 0xC0000420; int ok = deliver_nt_exception(uc, sig, si); exc_code_override = 0; if (ok) return; }
+        r[REG_RIP] = rip + 2; sud_selector = BLOCK; return; }
     if (sig == SIGSEGV && rip_ok && *(u16 *)rip == 0x2dcd) {
         u32 svc = (u32)r[REG_RAX];
         u32 dl = (u32)r[REG_RDX]; char *dp = (char *)r[REG_RCX];
@@ -2173,10 +3213,14 @@ static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx)
     mod = mod_for(rip, &off);
     fprintf(stderr, "[SEGV pid=%d child=%d] sig=%d addr=%p rip=%#llx (%s+%#llx) rsp=%#llx rax=%#llx rcx=%#llx rdx=%#llx\n", (int)getpid(), child_mode, sig, si->si_addr, (unsigned long long)rip, mod, (unsigned long long)off, (unsigned long long)r[REG_RSP], (unsigned long long)r[REG_RAX], (unsigned long long)r[REG_RCX], (unsigned long long)r[REG_RDX]);
     { u64 gt; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(gt)); fprintf(stderr, "   thread linux_tid=%ld nt_tid=%u main_tid=%d\n", (long)syscall(SYS_gettid), (u32)gt, (int)getpid());
-      FILE *mf = fopen("/proc/self/maps", "r"); char ml[400]; u64 sp = (u64)r[REG_RSP]; while (mf && fgets(ml, sizeof ml, mf)) { u64 st, en; if (sscanf(ml, "%lx-%lx", &st, &en) == 2 && sp >= st && sp < en) fprintf(stderr, "   STACKMAP %s", ml); } if (mf) fclose(mf); }
+      FILE *mf = fopen("/proc/self/maps", "r"); char ml[400]; u64 sp = (u64)r[REG_RSP]; while (mf && fgets(ml, sizeof ml, mf)) { u64 st, en; if (sscanf(ml, "%lx-%lx", &st, &en) == 2 && sp >= st && sp < en) fprintf(stderr, "   STACKMAP %s", ml); else if (sscanf(ml, "%lx-%lx", &st, &en) == 2 && ((u64)rip >= st && (u64)rip < en)) fprintf(stderr, "   RIPMAP %s", ml); } if (mf) fclose(mf); }
     if (sig == SIGBUS) { FILE *mf = fopen("/proc/self/maps", "r"); char ml[400]; u64 fa = (u64)si->si_addr; u64 hb = (u64)r[REG_RBX]; while (mf && fgets(ml, sizeof ml, mf)) { u64 st, en; if (sscanf(ml, "%lx-%lx", &st, &en) == 2 && ((fa + 0x20000 >= st && fa <= en + 0x20000) || (hb >= st && hb < en))) fprintf(stderr, "   MAP %s", ml); } if (mf) fclose(mf); fprintf(stderr, "   si_code=%d\n", si->si_code); }
-    if (rip_ok) { u8 *ib = (u8 *)rip; fprintf(stderr, "   code@rip:"); for (int k = 0; k < 16; k++) fprintf(stderr, " %02x", ib[k]); fprintf(stderr, "\n   regs: rbx=%#llx rsi=%#llx rdi=%#llx rbp=%#llx r8=%#llx r9=%#llx\n", (unsigned long long)r[REG_RBX], (unsigned long long)r[REG_RSI], (unsigned long long)r[REG_RDI], (unsigned long long)r[REG_RBP], (unsigned long long)r[REG_R8], (unsigned long long)r[REG_R9]); }
-    u64 *sp = (u64 *)r[REG_RSP]; if (!mem_readable(sp, 64)) { jobs_on_exit(); _exit(139); } for (int i = 0; i < 4; i++) { u64 o2 = 0; const char *m2 = mod_for(sp[i], &o2); fprintf(stderr, "  [rsp+%d]=%#llx (%s+%#llx)\n", i*8, (unsigned long long)sp[i], m2, (unsigned long long)o2); }
+    if (rip_ok16) { u8 *ib = (u8 *)rip; fprintf(stderr, "   code@rip:"); for (int k = 0; k < 16; k++) fprintf(stderr, " %02x", ib[k]); fprintf(stderr, "\n   regs: rbx=%#llx rsi=%#llx rdi=%#llx rbp=%#llx r8=%#llx r9=%#llx\n", (unsigned long long)r[REG_RBX], (unsigned long long)r[REG_RSI], (unsigned long long)r[REG_RDI], (unsigned long long)r[REG_RBP], (unsigned long long)r[REG_R8], (unsigned long long)r[REG_R9]); }
+    u64 *sp = (u64 *)r[REG_RSP]; if (getenv("NT_SEGVSCAN") && getenv("NT_SEGVSCAN")[0] == 'd' && teb) { /* downward from StackBase: first occurrence of each module pointer */
+        static u64 seen[600]; int ns = 0; u64 *top = (u64 *)*(u64 *)(teb + 8), *bot = (u64 *)(((u64)sp + 0xfff) & ~0xfffull);
+        for (u64 *q = top - 1; q >= bot && ns < 600; q--) { if (!mem_readable(q, 8)) { fprintf(stderr, "  [scand] unreadable at %p\n", (void *)q); q = (u64 *)(((u64)q & ~0xfffull)) ; continue; } u64 v = *q, o2 = 0; const char *m2 = mod_for(v, &o2); if (!strcmp(m2, "?")) continue; int k; for (k = 0; k < ns && seen[k] != v; k++); if (k < ns) continue; seen[ns++] = v; fprintf(stderr, "  [scand %#llx]=%#llx (%s+%#llx)\n", (unsigned long long)(u64)q, (unsigned long long)v, m2, (unsigned long long)o2); } }
+    if (getenv("NT_SEGVSCAN")) { u64 *q = (u64 *)(((u64)sp + 0xfff) & ~0xfffull); if (getenv("NT_SEGVSCAN")[0] == 't' && teb) q = (u64 *)(*(u64 *)(teb + 8) - 0x6000); int nh = 0; for (int i = 0; i < 0x40000 && nh < 3000 && mem_readable(q + i, 8); i++) { u64 o2 = 0; const char *m2 = mod_for(q[i], &o2); if (strcmp(m2, "?")) { nh++; fprintf(stderr, "  [scan %#llx]=%#llx (%s+%#llx)\n", (unsigned long long)(u64)(q + i), (unsigned long long)q[i], m2, (unsigned long long)o2); } } }
+    sp = (u64 *)r[REG_RSP]; if (!mem_readable(sp, 64)) { jobs_on_exit(); _exit(139); } for (int i = 0; i < 4; i++) { u64 o2 = 0; const char *m2 = mod_for(sp[i], &o2); fprintf(stderr, "  [rsp+%d]=%#llx (%s+%#llx)\n", i*8, (unsigned long long)sp[i], m2, (unsigned long long)o2); } if (getenv("NT_SEGVSCAN")) for (int i = 4; i < 0x4000 && mem_readable(sp + i, 8); i++) { u64 o2 = 0; const char *m2 = mod_for(sp[i], &o2); if (strcmp(m2, "?")) fprintf(stderr, "  [rsp+%#x]=%#llx (%s+%#llx)\n", i*8, (unsigned long long)sp[i], m2, (unsigned long long)o2); }
     if (wow64) { u8 *c = wow_cpu_of(teb); fprintf(stderr, "  cs=%#llx", (unsigned long long)(r[REG_CSGSFS] & 0xffff)); if (c) fprintf(stderr, " cpu flags=%#x Eip=%#x Esp=%#x Ebp=%#x Eax=%#x Cs=%#x Ss=%#x Fs=%#x", *(u16 *)c, *(u32 *)(c + 4 + 0xb8), *(u32 *)(c + 4 + 0xc4), *(u32 *)(c + 4 + 0xb4), *(u32 *)(c + 4 + 0xb0), *(u32 *)(c + 4 + 0xbc), *(u32 *)(c + 4 + 0xc8), *(u32 *)(c + 4 + 0x90)); fprintf(stderr, "\n"); }
     if (wow64 && (r[REG_CSGSFS] & 0xffff) == 0x23 && mem_readable(sp, 256)) { u32 *s32 = (u32 *)sp; fprintf(stderr, "  32-bit stack:"); for (int i = 0; i < 64; i++) { u64 o2; const char *m2 = mod_for(s32[i], &o2); if (strcmp(m2, "?")) fprintf(stderr, " [esp+%#x]=%s+%#llx", i * 4, m2, (unsigned long long)o2); } fprintf(stderr, "\n"); if (mem_readable((u8 *)sp - 0x40, 0x140)) { u32 *w = (u32 *)((u8 *)sp - 0x40); for (int i = 0; i < 80; i++) fprintf(stderr, "%s%08x", i % 8 ? " " : i ? "\n  raw " : "  raw ", w[i]); fprintf(stderr, "  (from esp-0x40)\n"); } for (int i = 0; i < nmods; i++) if (mods[i].base < 0x100000000ull) fprintf(stderr, "  mod %s %#llx\n", mods[i].name, (unsigned long long)mods[i].base); }
     if (0) { char *cp = (char *)sp; for (int i = 0; i < 0x300; i++) { if (cp[i] >= 32 && cp[i] < 127) fputc(cp[i], stderr); else if (cp[i] == 10) fputc(10, stderr); } fputc(10, stderr); }
@@ -2185,6 +3229,51 @@ static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx)
 #include "ntk.inc"
 #include "gpu.inc"      /* GPU bridge transport: guest Vulkan ICD (gpu/nekovk.dll) <-> host replayer (gpu/ntgpu.c) */
 #include "threads.inc"
+/* Direct calls (NT_NODIRECT=1: off). The ut_fast services (QPC, alert-by-thread-id, keyed events: every contended SRW lock / critical section)
+   cost ~3.5 us each as a SUD SIGSYS round trip on this kernel (signal delivery + sigreturn + nt_sig_entry's three syscalls), for ~0.1 us of work.
+   nt_direct_patch rewrites those five ntdll stubs to `mov r10,rcx; mov eax,ID; mov r11,nt_direct; jmp r11; syscall; ret`. nt_direct runs the
+   same ut_fast code as a plain call: only when rdfsbase is a registered ntlayer TLS (not WoW64's TEB32, not a foreign thread), the thread has a
+   direct stack and is not already inside one; it switches to that stack, keeps rdi/rsi/rdx/r8-r10/xmm0-15, and returns the status like the
+   syscall would. Anything else (baton held, NT_SERIAL, no uthread, ...) restores rax/args and jumps to a patched stub's `syscall; ret`. */
+u64 nt_direct_c(u32 id, u64 a0, u64 a1, u64 a3)
+{
+    char sel = sud_selector; sud_selector = ALLOW;
+    greg_t r[NGREG]; r[REG_R10] = (greg_t)a0; r[REG_RDX] = (greg_t)a1; r[REG_R9] = (greg_t)a3; u64 res = ~0ull;
+    if (ut_fast(id, r)) { nt_scstat(id, 1); res = (u32)r[REG_RAX]; }
+    sud_selector = sel; return res;
+}
+__asm__(".text\n.globl nt_direct\n.type nt_direct,@function\n.align 16\nnt_direct:\n"
+        "  rdfsbase %r11\n  testq %r11, %r11\n  jz 9f\n  movq %r11, %rcx\n  shrq $12, %rcx\n  imull $-1640531535, %ecx, %ecx\n  shrl $20, %ecx\n"
+        "  cmpq %r11, nt_fsk(,%rcx,8)\n  je 1f\n  xorl $1, %ecx\n  cmpq %r11, nt_fsk(,%rcx,8)\n  jne 9f\n"
+        "1:\n  cmpb $0, %fs:nt_dbusy@tpoff\n  jne 9f\n  movq %fs:nt_dtop@tpoff, %rcx\n  testq %rcx, %rcx\n  jz 9f\n"
+        "  cmpq %fs:alt_hi@tpoff, %rsp\n  jae 3f\n  cmpq %fs:alt_lo@tpoff, %rsp\n  jae 9f\n3:\n"   /* guest code running on the altstack (a callback from a handler) */
+        "  movb $1, %fs:nt_dbusy@tpoff\n  movq %rsp, -8(%rcx)\n  leaq -8(%rcx), %rsp\n"
+        "  pushq %rax\n  pushq %rdx\n  pushq %r8\n  pushq %r9\n  pushq %r10\n  pushq %rdi\n  pushq %rsi\n  subq $256, %rsp\n"
+        "  movaps %xmm0, 0(%rsp)\n  movaps %xmm1, 16(%rsp)\n  movaps %xmm2, 32(%rsp)\n  movaps %xmm3, 48(%rsp)\n  movaps %xmm4, 64(%rsp)\n  movaps %xmm5, 80(%rsp)\n"
+        "  movaps %xmm6, 96(%rsp)\n  movaps %xmm7, 112(%rsp)\n  movaps %xmm8, 128(%rsp)\n  movaps %xmm9, 144(%rsp)\n  movaps %xmm10, 160(%rsp)\n  movaps %xmm11, 176(%rsp)\n"
+        "  movaps %xmm12, 192(%rsp)\n  movaps %xmm13, 208(%rsp)\n  movaps %xmm14, 224(%rsp)\n  movaps %xmm15, 240(%rsp)\n"
+        "  movl %eax, %edi\n  movq %r10, %rsi\n  movq %r9, %rcx\n  cld\n  call nt_direct_c\n"
+        "  movaps 0(%rsp), %xmm0\n  movaps 16(%rsp), %xmm1\n  movaps 32(%rsp), %xmm2\n  movaps 48(%rsp), %xmm3\n  movaps 64(%rsp), %xmm4\n  movaps 80(%rsp), %xmm5\n"
+        "  movaps 96(%rsp), %xmm6\n  movaps 112(%rsp), %xmm7\n  movaps 128(%rsp), %xmm8\n  movaps 144(%rsp), %xmm9\n  movaps 160(%rsp), %xmm10\n  movaps 176(%rsp), %xmm11\n"
+        "  movaps 192(%rsp), %xmm12\n  movaps 208(%rsp), %xmm13\n  movaps 224(%rsp), %xmm14\n  movaps 240(%rsp), %xmm15\n"
+        "  addq $256, %rsp\n  popq %rsi\n  popq %rdi\n  popq %r10\n  popq %r9\n  popq %r8\n  popq %rdx\n"
+        "  cmpq $-1, %rax\n  je 2f\n  addq $8, %rsp\n  popq %rsp\n  movb $0, %fs:nt_dbusy@tpoff\n  ret\n"
+        "2:\n  popq %rax\n  popq %rsp\n  movb $0, %fs:nt_dbusy@tpoff\n"
+        "9:\n  jmpq *nt_direct_fb(%rip)\n.size nt_direct, .-nt_direct\n");
+static void nt_direct_patch(u8 *nt)
+{
+    if (getenv("NT_NODIRECT") || !ntk_par() || getenv("NT_NOFAST") || !(getauxval(AT_HWCAP2) & 2)) return;   /* HWCAP2_FSGSBASE: rdfsbase */
+    static const char *nm[5] = { "NtQueryPerformanceCounter", "NtAlertThreadByThreadId", "NtWaitForAlertByThreadId", "NtWaitForKeyedEvent", "NtReleaseKeyedEvent" };
+    ut_fast_init(); int n = 0;
+    for (int k = 0; k < 5; k++) {
+        u8 *s = find_export(nt, nm[k]); if (!s || ((u64)s & 31) || ut_fid[k] == ~0u) continue;
+        if (s[0] != 0x4c || s[1] != 0x8b || s[2] != 0xd1 || s[3] != 0xb8 || *(u32 *)(s + 4) != ut_fid[k] || s[8] != 0x0f || s[9] != 0x05 || s[10] != 0xc3) continue;
+        int pad = 1; for (int i = 11; i < 32; i++) if (!strchr("\x66\x2e\x0f\x1f\x84\x90\xcc", s[i]) && s[i]) pad = 0; if (!pad) continue;
+        u8 p[16] = { 0x49, 0xbb }; u64 tgt = (u64)nt_direct; memcpy(p + 2, &tgt, 8); p[10] = 0x41; p[11] = 0xff; p[12] = 0xe3; p[13] = 0x0f; p[14] = 0x05; p[15] = 0xc3;
+        memcpy(s + 8, p, 16); if (!nt_direct_fb) nt_direct_fb = (u64)(s + 21); n++;
+    }
+    if (trace || getenv("NT_DIRECTLOG")) fprintf(stderr, "[direct] %d ntdll stubs call ntlayer directly\n", n);
+}
 static void excall_dump(void)
 {
       /* debug: every other thread's 32-bit Eip/Esp, its last syscall, and exe/dll return addresses on its 32-bit stack */
@@ -2195,6 +3284,22 @@ static void excall_dump(void)
                     if ((w >= 0x401000 && w < 0xa00000) || (w >= 0xf00000 && w < 0x1000000) || (w >= 0x10000000 && w < 0x10100000)) { fprintf(stderr, " %#x", w); hits++; } } fprintf(stderr, "\n"); }
 }
 #include "afd.inc"
+
+/* SIGTERM: graceful close (see nt_term_req in ntk.inc). Via nt_sig_entry so a WoW64 thread's fs is swapped back to glibc's. The first SIGTERM
+   in a process with top-level windows only flags the main thread and arms nt_term_timer (which raises SIGTERM again after the grace period);
+   otherwise, or on the second one, kill the job's KILL_ON_JOB_CLOSE children as every exit path does and die of SIGTERM as before. */
+static timer_t nt_term_timer; static int nt_term_timer_ok;
+static void nt_term_handler(int sig, siginfo_t *si, void *ctx)
+{
+    static const char m1[] = "[ntlayer] SIGTERM: asking the app to close\n", m2[] = "[ntlayer] SIGTERM: exiting\n";
+    if (!nt_term_req && nt_term_timer_ok && ntk_term_windows()) {
+        const char *g = getenv("NT_TERM_GRACE"); int sec = g ? atoi(g) : 8;
+        if (sec > 0) { struct itimerspec its = { { 0, 0 }, { sec, 0 } }; nt_term_req = 1; timer_settime(nt_term_timer, 0, &its, NULL); write(2, m1, sizeof m1 - 1); ntk_kick_poller(); return; }
+    }
+    write(2, m2, sizeof m2 - 1); sud_selector = ALLOW; jobs_on_exit();
+    struct ksigaction kd = { SIG_DFL, 0, NULL, 0 }; syscall(SYS_rt_sigaction, SIGTERM, &kd, NULL, 8);
+    u64 un = 1ull << (SIGTERM - 1); syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &un, NULL, 8); kill(getpid(), SIGTERM); _exit(143);
+}
 
 /* ---------------- process setup ---------------- */
 static void put_ustr(u8 *at, u8 *strpool, u32 *pooloff, const char *ascii)
@@ -2252,12 +3357,12 @@ static void wow_main_setup(u8 *ctx)
     u32 rus32 = (u32)(u64)find_export(ntdll32_img, "RtlUserThreadStart");
 
     /* PEB32 (one page; WOW64INFO follows it at +0x488 and the ProcessHeaps array after that) */
-    peb32 = wow_low(0x1000);
+    if (!peb32) peb32 = wow_low(0x1000);   /* a child preallocates it before its hello (PebAddressWow64 for the parent) */
     *(u32 *)(peb32 + 0x4) = 0xffffffff; *(u32 *)(peb32 + 0x8) = (u32)(u64)exe_pe.base;
     *(u32 *)(peb32 + 0x64) = *(u32 *)(peb + 0xb8); *(i64 *)(peb32 + 0x70) = *(i64 *)(peb + 0xc0);
     *(u32 *)(peb32 + 0x78) = 0x100000; *(u32 *)(peb32 + 0x7c) = 0x2000; *(u32 *)(peb32 + 0x80) = 0x10000; *(u32 *)(peb32 + 0x84) = 0x1000;
     *(u32 *)(peb32 + 0x8c) = (0x1000 - 0x488 - 40) / 4; *(u32 *)(peb32 + 0x90) = (u32)(u64)(peb32 + 0x488 + 40);
-    *(u32 *)(peb32 + 0xa4) = 10; *(u32 *)(peb32 + 0xa8) = 0; *(u16 *)(peb32 + 0xac) = 0x4000; *(u32 *)(peb32 + 0xb0) = 2;
+    *(u32 *)(peb32 + 0xa4) = 10; *(u32 *)(peb32 + 0xa8) = 0; *(u16 *)(peb32 + 0xac) = (u16)os_build(); *(u32 *)(peb32 + 0xb0) = 2;
     *(u32 *)(peb32 + 0xb4) = exe_pe.subsys; *(u32 *)(peb32 + 0xb8) = exe_pe.submaj; *(u32 *)(peb32 + 0xbc) = exe_pe.submin;
     if (getenv("NT_GFLAG32")) *(u32 *)(peb32 + 0x68) = strtoul(getenv("NT_GFLAG32"), 0, 16);   /* debug: PEB32 NtGlobalFlag, e.g. 20 = heap free checking (also turns the LFH front end off) */
     { u64 sz; char f[1100];   /* NLS tables: 32-bit ntdll reads them through 32-bit pointers */
@@ -2298,9 +3403,10 @@ int main(int argc, char **argv)
     /* Legacy (bottom-up) mmap layout keeps every user-mode allocation far below the kernel pool arena (see ntk.inc,
        KPOOL_BASE) so MmUserProbeAddress can separate user from kernel pointers like on NT. */
     { int pers = personality(0xffffffff); if (pers != -1 && !(pers & ADDR_COMPAT_LAYOUT) && !getenv("NT_NOCOMPAT")) { personality(pers | ADDR_COMPAT_LAYOUT); execv("/proc/self/exe", argv); } }
-    if (getenv("NT_CHILD")) { if (getenv("NT_CHILDLOG")) { char lf[300]; snprintf(lf, sizeof lf, "%s.%d", getenv("NT_CHILDLOG"), (int)getpid()); freopen(lf, "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); } child_mode = 1; ctl_fd = atoi(getenv("NT_CTL_FD")); fdsock_in = 101; unsetenv("NT_CHILD"); unsetenv("NT_CTL_FD"); }
+    if (getenv("NT_CHILD")) { if (getenv("NT_CHILDLOG")) { char lf[300]; snprintf(lf, sizeof lf, "%s.%d", getenv("NT_CHILDLOG"), (int)getpid()); freopen(lf, "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); } child_mode = 1; ctl_fd = atoi(getenv("NT_CTL_FD")); fdsock_in = 101; unsetenv("NT_CHILD"); unsetenv("NT_CTL_FD"); inj_drainer_start(); }
     if (argc < 3) { fprintf(stderr, "usage: ntlayer <sysroot> <exe-in-c:\\windows\\system32> [args]\n"); return 1; }
     sysroot = argv[1];
+    drv_seed();
     char hostexe[1100], ntpath[512]; snprintf(ntpath, sizeof ntpath, "%s", argv[2]);
     char sys32[1100]; if (resolve_ci(sysroot, "c/windows/system32/ntdll.dll", sys32, sizeof sys32)) { fprintf(stderr, "no ntdll in sysroot\n"); return 1; }
     trace = getenv("NT_QUIET") ? 0 : 1;
@@ -2309,12 +3415,13 @@ int main(int argc, char **argv)
     /* RtlRestoreContext reloads FS from CONTEXT.SegFs (always 0 on Linux), which zeroes the FS base that libc's TLS lives in. This
        breaks any unwind that lands back in host C code (e.g. a win32k SEH handler returning into the syscall shim). NOP it out. */
     { int np = 0; for (u64 o = 0; o + 3 <= ntdll_pe.size; o++) { u8 *q = ntdll_img + o; if (q[0] == 0x8e && q[1] == 0x61 && q[2] == 0x3e) { q[0] = 0x0f; q[1] = 0x1f; q[2] = 0x00; np++; } } if (getenv("NT_SEHDBG")) fprintf(stderr, "[ntl] patched %d mov-fs in ntdll\n", np); }
-    build_sysnames(ntdll_img); img_secprot(ntdll_img);
+    nt_fsgs_ok = (getauxval(AT_HWCAP2) & 2) && !getenv("NT_NOFSGS");   /* HWCAP2_FSGSBASE: nt_sig_entry's syscall-free fs/gs path */
+    build_sysnames(ntdll_img); nt_direct_patch(ntdll_img); img_secprot(ntdll_img);
     fprintf(stderr, "ntdll at %p, %u syscalls named\n", ntdll_img, sysnum_max + 1);
     if (nt_to_host(ntpath, hostexe, sizeof hostexe)) { fprintf(stderr, "exe not found: %s\n", ntpath); return 1; }
     int efd = open(hostexe, O_RDONLY); exe_pe.base = NULL;
     if (!map_image(efd, &exe_pe, 0)) { fprintf(stderr, "exe map failed\n"); return 1; }
-    if (exe_pe.base == (u8 *)exe_pe.pref) img_secprot(exe_pe.base);   /* relocated exe: the loader applies protections after fixups */
+    img_secprot_w(exe_pe.base, exe_pe.base != (u8 *)exe_pe.pref);   /* relocated exe: the loader applies protections after fixups */
     fprintf(stderr, "exe at %p entry %#x subsys %u\n", exe_pe.base, exe_pe.entry, exe_pe.subsys);
 
     /* KUSER_SHARED_DATA */
@@ -2324,11 +3431,16 @@ int main(int argc, char **argv)
     { const char *root = "C:\\windows"; for (int i = 0; root[i]; i++) *(u16 *)(kusd + 0x30 + 2 * i) = root[i]; }
     *(u32 *)(kusd + 0x264) = 1; *(u8 *)(kusd + 0x268) = 1; *(u32 *)(kusd + 0x26c) = 10; *(u32 *)(kusd + 0x270) = 0;
     *(u32 *)(kusd + 0x2d4) = 0; *(u16 *)(kusd + 0x2b8) = 0x8664; /* NativeProcessorArchitecture at 0x026A */
-    *(u16 *)(kusd + 0x26a) = 9; *(u32 *)(kusd + 0x2e8) = 0x100000; *(u32 *)(kusd + 0x2d0) = 1; /* ActiveProcessorCount */
+    *(u16 *)(kusd + 0x26a) = 9; *(u32 *)(kusd + 0x2e8) = 0x100000; *(u32 *)(kusd + 0x2d0) = 0x100; /* SuiteMask: VER_SUITE_SINGLEUSERTS, as on Windows 10 Pro (ActiveProcessorCount is 0x3c0) */
     *(u32 *)(kusd + 0x2ec) = 0; *(u32 *)(kusd + 0x2f0) = 0;
     *(u16 *)(kusd + 0x2c) = 0x8664; *(u16 *)(kusd + 0x2e) = 0x8664;
-    *(u32 *)(kusd + 0x260) = 0x4000; /* NtBuildNumber at 0x260 */
+    *(u32 *)(kusd + 0x260) = os_build(); /* NtBuildNumber at 0x260 */
+    *(u32 *)(kusd + 0x3c0) = (u32)topo_count(); *(u8 *)(kusd + 0x3c4) = 1; /* ActiveProcessorCount, ActiveGroupCount */
     *(u32 *)(kusd + 0x2d4) = 0x10; /* KdDebuggerEnabled etc left */
+    /* ProcessorFeatures[64] at 0x274: the x86-64 baseline (CMPXCHG8B, MMX, SSE, RDTSC, PAE, SSE2) and PF_NX_ENABLED (12). Without NX, ATL's
+       thunk allocator (no atlthunk.dll) puts its executable window-proc thunks on the RW process heap: Battle.net's libcef
+       CreateWindowExW -> SetWindowLongPtr(GWLP_WNDPROC, heap thunk) -> "Failed to execute address" AV. With NX it VirtualAllocs RWX. */
+    { static const u8 pf[] = { 2, 3, 6, 8, 9, 10, 12 }; for (unsigned i = 0; i < sizeof pf; i++) *(u8 *)(kusd + 0x274 + pf[i]) = 1; }
     { u64 ft = filetime_now(); *(u32 *)(kusd + 0x14) = (u32)ft; *(u32 *)(kusd + 0x18) = (u32)(ft >> 32); *(u32 *)(kusd + 0x1c) = (u32)(ft >> 32); }
 
     /* PEB, TEB, params */
@@ -2341,16 +3453,16 @@ int main(int argc, char **argv)
     u8 *pool = params + 0x800; u32 poff = 0;
     char dir[512], cmdline[1024]; snprintf(dir, sizeof dir, "C:\\windows\\system32\\");
     { const char *cw = getenv("NT_CWD"); if (cw && *cw) snprintf(dir, sizeof dir, "%s%s", cw, cw[strlen(cw) - 1] == '\\' ? "" : "\\"); }   /* NT_CWD=D:\\Game sets the initial current directory */
-    snprintf(cmdline, sizeof cmdline, "%s", ntpath + (strncmp(ntpath, "\\??\\", 4) ? 0 : 4));
+    { const char *ip0 = ntpath + (strncmp(ntpath, "\\??\\", 4) ? 0 : 4); snprintf(cmdline, sizeof cmdline, strchr(ip0, ' ') ? "\"%s\"" : "%s", ip0); }   /* quoted like CreateProcess callers do: Qt read argv[0]="C:\Program" */
     for (int i = 3; i < argc; i++) { strcat(cmdline, " "); strcat(cmdline, argv[i]); }
     char imgpath[512]; snprintf(imgpath, sizeof imgpath, "%s", ntpath + (strncmp(ntpath, "\\??\\", 4) ? 0 : 4));
     *(u32 *)(params + 0) = 0x10000; *(u32 *)(params + 4) = 0x10000; *(u32 *)(params + 8) = 1; /* NORMALIZED */
     int hi = h_alloc(H_FILE); htab[hi].fd = 0; int ho = h_alloc(H_FILE); htab[ho].fd = 1; int he = h_alloc(H_FILE); htab[he].fd = 2;
     htab[hi].inherit = htab[ho].inherit = htab[he].inherit = 1;  /* std handles came from the host shell: inheritable (sandbox puts them in PROC_THREAD_ATTRIBUTE_HANDLE_LIST, kernel32 rejects non-inheritable ones with error 87) */
     { const char *il = getenv("NT_INHERIT"); /* handles inherited from the parent: "<handle index>:<host fd>," */
-      while (il && *il) { int idx = 0, fd = 0, ty = H_FILE, sa = 0; unsigned long ss = 0; unsigned at = 0; int fl = 0; char *e; idx = strtol(il, &e, 10); if (*e != ':') break; fd = strtol(e + 1, &e, 10);
-          if (*e == ':') { ty = strtol(e + 1, &e, 10); if (*e == ':') { ss = strtoul(e + 1, &e, 10); if (*e == ':') { sa = strtol(e + 1, &e, 10); if (*e == ':') { at = strtoul(e + 1, &e, 10); if (*e == ':') fl = strtol(e + 1, &e, 10); } } } }
-          if (idx > 3 && idx < INJ_BASE && htab[idx].type == H_NONE) { if (idx >= h_top) h_top = idx + 1; htab[idx].type = ty; htab[idx].fd = fd; htab[idx].inherit = 1; htab[idx].secsize = ss; htab[idx].secanon = sa; htab[idx].attrs = at; htab[idx].async = fl & 1; if (fl & 2) snprintf(htab[idx].path, sizeof htab[idx].path, "\\Device\\NamedPipe\\inherited"); }
+      while (il && *il) { int idx = 0, fd = 0, ty = H_FILE, sa = 0; unsigned long ss = 0; unsigned at = 0; int fl = 0; unsigned ga = 0; char *e; idx = strtol(il, &e, 10); if (*e != ':') break; fd = strtol(e + 1, &e, 10);
+          if (*e == ':') { ty = strtol(e + 1, &e, 10); if (*e == ':') { ss = strtoul(e + 1, &e, 10); if (*e == ':') { sa = strtol(e + 1, &e, 10); if (*e == ':') { at = strtoul(e + 1, &e, 10); if (*e == ':') { fl = strtol(e + 1, &e, 10); if (*e == ':') ga = strtoul(e + 1, &e, 10); } } } } }
+          if (idx > 3 && idx < INJ_BASE && htab[idx].type == H_NONE) { if (idx >= h_top) h_top = idx + 1; htab[idx].type = ty; htab[idx].fd = fd; htab[idx].inherit = 1; htab[idx].secsize = ss; htab[idx].secanon = sa; htab[idx].attrs = at; htab[idx].async = fl & 1; htab[idx].gaccv = (fl >> 2) & 1; htab[idx].nodacl = (fl >> 3) & 1; htab[idx].gacc = ga; if (fl & 2) snprintf(htab[idx].path, sizeof htab[idx].path, "\\Device\\NamedPipe\\inherited"); }
           il = *e == ',' ? e + 1 : e; if (e == il && *il != ',') break; } unsetenv("NT_INHERIT"); }
     *(u64 *)(params + 0x20) = I2H(hi); *(u64 *)(params + 0x28) = I2H(ho); *(u64 *)(params + 0x30) = I2H(he);
     put_ustr(params + 0x38, pool, &poff, dir);
@@ -2392,11 +3504,46 @@ int main(int argc, char **argv)
             for (unsigned i = 0; i < sizeof us / sizeof us[0]; i++) { u64 *bp = (u64 *)(params + us[i] + 8); if (*bp && *bp < hd[1]) *bp += (u64)params; else if (*bp) { *bp = 0; *(u32 *)(params + us[i]) = 0; } }
             *(u32 *)(params + 8) |= 1; }
     }
+    { /* A CEF browser process (libcef.dll in the exe's directory or one level below it, as in Battle.net\Battle.net.<build>\; no --type=)
+         gets --in-process-gpu --disable-gpu appended. Every ntlayer process runs its own win32k, so an out-of-process GPU/viz process cannot
+         present into the browser's HWND: Battle.net's login page laid out in Blink but its window stayed empty (black with software GL).
+         In-process software compositing draws through the browser's own GDI. NT_CEF_GPU=1 leaves the command line alone. */
+      u16 cl = *(u16 *)(params + 0x70); u16 *cw = *(u16 **)(params + 0x78); u16 il = *(u16 *)(params + 0x60); u16 *iw = *(u16 **)(params + 0x68);
+      static const char add[] = " --in-process-gpu --disable-gpu"; u16 *dst = child_mode ? (u16 *)(params + 0x7000) : (u16 *)(((u64)ew + 15) & ~15ull);   /* child: received params end below 0x7000 */
+      if (!getenv("NT_CEF_GPU") && cw && iw && il && (u32)cl + 2 * sizeof add <= 0x1000) {
+          char cs[2100], ip[600], hp[1100]; u16_to_ascii(cw, cl / 2, cs, sizeof cs); u16_to_ascii(iw, il / 2, ip, sizeof ip);
+          char *bs = strrchr(ip, '\\'); if (bs) *bs = 0;
+          char stem[300] = ""; if (bs) { snprintf(stem, sizeof stem, "%s", bs + 1); size_t sl = strlen(stem); if (sl > 4 && !strcasecmp(stem + sl - 4, ".exe")) stem[sl - 4] = 0; }
+          if (bs && !strstr(cs, "--type=") && !strstr(cs, "--in-process-gpu") && !nt_to_host(ip, hp, sizeof hp) && cef_dir_has_libcef(hp, stem)) {
+              memmove(dst, cw, cl); for (unsigned i = 0; i < sizeof add - 1; i++) dst[cl / 2 + i] = (u8)add[i]; dst[cl / 2 + sizeof add - 1] = 0;
+              *(u16 *)(params + 0x70) = cl + 2 * (sizeof add - 1); *(u16 *)(params + 0x72) = cl + 2 * sizeof add; *(u16 **)(params + 0x78) = dst;
+              if (trace || getenv("NT_CEFLOG")) fprintf(stderr, "[cef %d] browser process %s: appended%s\n", (int)getpid(), ip, add); } } }
+    if (child_mode && getenv("NT_DXVK_AUTO")) { unsetenv("NT_DXVK"); unsetenv("NT_DXVK_AUTO"); dxvk_on = -1; }   /* an auto decision is per image, not inherited */
+    if (child_mode && !getenv("NT_DXVK") && getenv("NT_GPU") && *getenv("NT_GPU") == '1' && !getenv("NT_DXVK_NOAUTO")) {
+        /* A game started by a launcher inherits the launcher's environment: the manager sets NT_DXVK per app, and Battle.net (a CEF app)
+           runs without it, so Wow.exe started from its Play button got wined3d over llvmpipe and only showed an empty error box.
+           With NT_GPU=1 and NT_DXVK unset (an explicit NT_DXVK=0 is kept), a child process whose image is not a CEF app gets DXVK;
+           the CEF test is the one above. NT_DXVK_NOAUTO=1 disables this. The image path is argv[2]: NtCreateProcess(Ex) children
+           (ReactOS kernel32, cmd's start) receive an empty parameter block here and get theirs written by the parent later.
+           Not for images under \Windows\ or a Battle.net dir (Agent, AgentHelper, BlizzardError, GameSessionMonitor): the Agent statically
+           imports dxgi and enumerates adapters through WMI; with DXVK's dxgi it hung after start and Battle.net kept trying to wake it.
+           The decision is marked NT_DXVK_AUTO and redone by each descendant (Wow started by the Agent decides for itself). */
+        char ip[600], hp[1100]; snprintf(ip, sizeof ip, "%s", ntpath + (strncmp(ntpath, "\\??\\", 4) ? 0 : 4));
+        if (strcasestr(ip, "\\Battle.net\\") || strcasestr(ip, "\\Battle.net.") || !strncasecmp(ip + (ip[0] && ip[1] == ':' ? 2 : 0), "\\windows\\", 9)) {
+            if (trace || getenv("NT_CEFLOG")) fprintf(stderr, "[dxvk %d] child %s: launcher/system image, no auto DXVK\n", (int)getpid(), ip); ip[0] = 0; }
+        { char *bs = strrchr(ip, '\\');
+            if (bs) { *bs = 0; char stem[300]; snprintf(stem, sizeof stem, "%s", bs + 1); size_t sl = strlen(stem); if (sl > 4 && !strcasecmp(stem + sl - 4, ".exe")) stem[sl - 4] = 0;
+                if (!nt_to_host(ip, hp, sizeof hp) && !cef_dir_has_libcef(hp, stem)) { setenv("NT_DXVK", "1", 1); setenv("NT_DXVK_AUTO", "1", 1); dxvk_on = -1;
+                    if (trace || getenv("NT_CEFLOG")) fprintf(stderr, "[dxvk %d] child %s\\%s.exe: NT_DXVK=1 (parent had none)\n", (int)getpid(), ip, stem); } } } }
 
     *(u64 *)(peb + 0x10) = (u64)exe_pe.base; *(u64 *)(peb + 0x20) = (u64)params;
-    *(u32 *)(peb + 0xb8) = 1; *(u32 *)(peb + 0x118) = 10; *(u32 *)(peb + 0x11c) = 0; *(u16 *)(peb + 0x120) = 0x4000; *(u32 *)(peb + 0x124) = 2;
+    *(u32 *)(peb + 0xb8) = 1; *(u32 *)(peb + 0x118) = 10; *(u32 *)(peb + 0x11c) = 0; *(u16 *)(peb + 0x120) = (u16)os_build(); *(u32 *)(peb + 0x124) = 2;
     if (getenv("NT_SNAPS")) *(u32 *)(peb + 0xbc) = 0x2;
-    *(u64 *)(peb + 0xc8) = 0; /* NumberOfHeaps etc zero */
+    /* PEB64 heap tunables (Windows' MmHeap* defaults, as the PEB32 gets below): HeapSegmentReserve, HeapSegmentCommit, HeapDeCommitTotalFreeThreshold,
+       HeapDeCommitFreeBlockThreshold. They were 0: ntdll's RtlCreateHeap takes them from here, so every heap extension reserved just the request
+       (+1 page) instead of 1 MB doubling to 16 MB, and every free decommitted. Wow's main heap ended up with thousands of tiny segments and its
+       main thread spent ~85% in RtlpHeapSegmentFromAddress (a linear walk of the segment list on every free): the ~15 fps in game. */
+    *(u64 *)(peb + 0xc8) = 0x100000; *(u64 *)(peb + 0xd0) = 0x2000; *(u64 *)(peb + 0xd8) = 0x10000; *(u64 *)(peb + 0xe0) = 0x1000;
     u64 sz;
     char p1[1100];
     resolve_ci(sysroot, "c/windows/system32/c_1252.nls", p1, sizeof p1); *(i64 *)(peb + 0xc0) = -(i64)2592000 * 10000000;   /* PEB.CriticalSectionTimeout: 30 days like Windows (a zero here makes every contended critical section time out at once) */
@@ -2412,15 +3559,16 @@ int main(int argc, char **argv)
     /* The NT main thread gets its own stack in low user space: win32k's ProbeForRead/Write reject anything above MmUserProbeAddress
        and the Linux process stack lives at the very top of the address space. */
     { u64 ssz = 16 << 20; u8 *ns = mmap(0, ssz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (ns == MAP_FAILED) { perror("nt stack"); return 1; } resv_add((u64)ns, ssz);
-      *(u64 *)(teb + 0x08) = (u64)ns + ssz; *(u64 *)(teb + 0x10) = (u64)ns; (void)sp0; if (getenv("NT_VMLOG")) fprintf(stderr, "[vm] main stack %p..%p\n", ns, ns + ssz); }
+      *(u64 *)(teb + 0x08) = (u64)ns + ssz; *(u64 *)(teb + 0x10) = (u64)ns; *(u64 *)(teb + 0x1478) = (u64)ns; stkz_arm((u64)ns, (u64)ns + ssz); (void)sp0; if (getenv("NT_VMLOG")) fprintf(stderr, "[vm] main stack %p..%p\n", ns, ns + ssz); }
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, teb)) { perror("ARCH_SET_GS"); return 1; }
 
-    static char sysstk[16 << 20]; stack_t sst = { sysstk, SS_AUTODISARM, sizeof sysstk }; sigaltstack(&sst, NULL); alt_lo = (unsigned long)sysstk; alt_hi = alt_lo + sizeof sysstk;
+    static char sysstk[16 << 20]; stack_t sst = { sysstk, SS_AUTODISARM, sizeof sysstk }; sigaltstack(&sst, NULL); alt_lo = (unsigned long)sysstk; alt_hi = alt_lo + sizeof sysstk; nt_dtop = (alt_lo + 0x10000) & ~0xfull;
     nt_handlers[SIGSYS] = sigsys_handler; nt_handlers[SIGSEGV] = sigsegv_handler; nt_handlers[SIGILL] = sigsegv_handler; nt_handlers[SIGTRAP] = sigsegv_handler; nt_handlers[SIGFPE] = sigsegv_handler; nt_handlers[SIGBUS] = sigsegv_handler; nt_handlers[SIGALRM] = sigalrm_handler;
     syscall(SYS_arch_prctl, ARCH_GET_FS, &nt_fs_base); nt_gs_base = (u64)teb; nt_tmap_self((u64)teb, 0);
     struct ksigaction ka = { nt_sig_entry, SA_SIGINFO | SA_NODEFER | SA_ONSTACK | 0x04000000, nt_restorer, 0 };
     syscall(SYS_rt_sigaction, SIGSYS, &ka, NULL, 8);
-    { struct ksigaction kw = { nt_sig_entry, SA_SIGINFO | SA_ONSTACK | 0x04000000, nt_restorer, 0 }; syscall(SYS_rt_sigaction, SIGALRM, &kw, NULL, 8); { struct ksigaction ku = { ut_dump_handler, SA_SIGINFO | SA_ONSTACK | SA_RESTART | 0x04000000, nt_restorer, 0 }; syscall(SYS_rt_sigaction, SIGUSR2, &ku, NULL, 8); } if (getenv("NT_WATCHDOG")) alarm(atoi(getenv("NT_WATCHDOG"))); }
+    { struct ksigaction kw = { nt_sig_entry, SA_SIGINFO | SA_ONSTACK | 0x04000000, nt_restorer, 0 }; syscall(SYS_rt_sigaction, SIGALRM, &kw, NULL, 8); { struct ksigaction ku = { ut_dump_handler, SA_SIGINFO | SA_ONSTACK | SA_RESTART | 0x04000000, nt_restorer, 0 }; syscall(SYS_rt_sigaction, SIGUSR2, &ku, NULL, 8); } { struct sigevent se = { 0 }; se.sigev_notify = SIGEV_SIGNAL; se.sigev_signo = SIGTERM; nt_term_timer_ok = !timer_create(CLOCK_MONOTONIC, &se, &nt_term_timer);
+      nt_handlers[SIGTERM] = nt_term_handler; syscall(SYS_rt_sigaction, SIGTERM, &kw, NULL, 8); } if (getenv("NT_WATCHDOG")) alarm(atoi(getenv("NT_WATCHDOG"))); }
     mod_note((u64)ntdll_img, ntdll_pe.size, "ntdll.dll"); mod_note((u64)exe_pe.base, exe_pe.size, "exe");
     { struct ksigaction kb = { nt_sig_entry, SA_SIGINFO | SA_NODEFER | SA_ONSTACK | 0x04000000, nt_restorer, 0 }; syscall(SYS_rt_sigaction, SIGSEGV, &kb, NULL, 8); syscall(SYS_rt_sigaction, SIGTRAP, &kb, NULL, 8); syscall(SYS_rt_sigaction, SIGFPE, &kb, NULL, 8); syscall(SYS_rt_sigaction, SIGILL, &kb, NULL, 8); syscall(SYS_rt_sigaction, SIGBUS, &kb, NULL, 8); }
     if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)&__executable_start, (unsigned long)((char *)&etext - (char *)&__executable_start), &sud_selector)) { perror("SUD"); return 1; }
@@ -2437,8 +3585,10 @@ int main(int argc, char **argv)
     *(u32 *)(ctx + 0x34) = 0x1f80;
     void (*MS thunk)(void *, void *) = find_export(ntdll_img, "LdrInitializeThunk");
     fprintf(stderr, "calling LdrInitializeThunk(%p) = %p, RtlUserThreadStart=%p\n", ctx, (void *)thunk, (void *)ustart);
+    w64_arm();
     if (child_mode) {
-        struct { u64 peb, teb, params; u32 pid, tid; } hello = { (u64)peb, (u64)teb, (u64)params, (u32)NTID(getpid()), (u32)NTID(syscall(SYS_gettid)) };
+        if (wow64 && !peb32) peb32 = wow_low(0x1000);
+        struct hello_msg hello = { (u64)peb, (u64)teb, (u64)params, (u32)NTID(getpid()), (u32)NTID(syscall(SYS_gettid)), (u64)peb32 };
         write(ctl_fd, &hello, sizeof hello);
         for (;;) {
             char cmdc; if (read(ctl_fd, &cmdc, 1) != 1) _exit(124);
@@ -2452,6 +3602,7 @@ int main(int argc, char **argv)
                 u8 itcb[0x28]; for (u32 got = 0; got < 0x4d0;) { ssize_t n = read(ctl_fd, ctx + got, 0x4d0 - got); if (n <= 0) _exit(126); got += n; }
                 for (u32 got = 0; got < 0x28;) { ssize_t n = read(ctl_fd, itcb + got, 0x28 - got); if (n <= 0) _exit(126); got += n; }
                 *(u64 *)(teb + 0x08) = *(u64 *)(itcb + 0x10); *(u64 *)(teb + 0x10) = *(u64 *)(itcb + (*(u64 *)(itcb + 0x20) ? 0x20 : 0x18));   /* whole reservation: see ut_create */
+                if (!wow64) stkz_arm(*(u64 *)(teb + 0x10), *(u64 *)(teb + 0x08));
                 if (getenv("NT_DBGCHILD")) fprintf(stderr, "[child] ctx rip=%#lx rsp=%#lx rcx=%#lx rdx=%#lx itcb: base=%#lx limit=%#lx alloc=%#lx\n", *(u64 *)(ctx + 0xf8), *(u64 *)(ctx + 0x98), *(u64 *)(ctx + 0x80), *(u64 *)(ctx + 0x88), *(u64 *)(itcb + 0x10), *(u64 *)(itcb + 0x18), *(u64 *)(itcb + 0x20));
             }
         }

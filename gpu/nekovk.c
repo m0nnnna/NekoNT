@@ -74,18 +74,26 @@ static void dh_free(const void *h)   /* the host object is gone: drop its wrappe
    command buffer costs one round trip at the next synchronous call (vkEndCommandBuffer, vkQueueSubmit, ...). One global queue
    under cs keeps the host's execution order equal to the guest's call order across threads. */
 #define VKB_QFLUSH (1u << 20)   /* flush the queue past 1 MB, so a single request can still use the rest of the area */
-static uint32_t qlen;           /* bytes of queued records at the start of the request area */
+#define VKB_QKICK (256u << 10)  /* async (vkb_wire.h VKB_ASYNC_OFF): hand the queue to ntgpu past 256 KB, so it replays while the app records */
+#define VKB_QWRAP (12u << 20)   /* async: batches in flight take the request area up to here (then a drain); a request still has 20 MB */
+static uint32_t qlen;           /* bytes of queued records, at qbase in the request area */
+static uint32_t qbase;          /* async: start of the open batch (earlier batches before it may still be replaying); 0 otherwise */
+static uint32_t as_head;        /* async: batches sent */
+static int as_ok = 1;           /* 0: ntlayer has no op 4 */
+static volatile struct vkb_async *as_ring(void) { return (volatile struct vkb_async *)(shm + VKB_ASYNC_OFF); }
+static int as_on(void) { return as_ok && (((volatile struct vkb_ctl *)shm)->pad & VKB_CTLF_ASYNC); }
 static W *vkb_begin(uint32_t id)
 {
     EnterCriticalSection(&cs);
     arena_used = 0;
-    tw.p = shm + VKB_REQ_OFF + qlen + 4; tw.end = shm + VKB_REQ_OFF + VKB_REQ_SIZE; tw.err = 0;
+    if (qbase && !qlen && as_ring()->done == as_head) qbase = 0;   /* nothing in flight: start over */
+    tw.p = shm + VKB_REQ_OFF + qbase + qlen + 4; tw.end = shm + VKB_REQ_OFF + VKB_REQ_SIZE; tw.err = 0;
     w_u32(&tw, id);
     return &tw;
 }
 /* NEKOVK_STATS=1 (guest env; NTENV_NEKOVK_STATS=1 from the host): every ~2 s, OutputDebugString a line with presents/s, bridge
    round trips per frame and where the time goes (round trips, present GPU copy + fence wait, GDI blit). Timed with rdtsc. */
-static int st_on = -1; static uint64_t st_t0, st_q0, st_calls, st_call_tsc, st_frames, st_copy_tsc, st_blit_tsc;
+static int st_on = -1; static uint64_t st_t0, st_q0, st_calls, st_call_tsc, st_frames, st_copy_tsc, st_blit_tsc, st_kicks;
 #define ST_NH 1024   /* round trips by the command that forced them (the last record; ST_NH-5: DMAPRESENT, -4: DMASC, -3: MAPINFO, -2: ALLOCDS, -1: a queue flush) */
 static uint32_t st_hist[ST_NH];
 static int stats_on(void)
@@ -96,36 +104,63 @@ static int stats_on(void)
 static long vkb_send(uint32_t len, uint32_t id)
 {
     struct vkb_ctl *ctl = (struct vkb_ctl *)shm;
-    ctl->req_len = len; ctl->rep_len = 0; qlen = 0;
+    ctl->req_off = qbase; ctl->req_len = len; ctl->rep_len = 0; qlen = 0;
     uint64_t t = st_on > 0 ? __rdtsc() : 0;
     long st = nt_gpu(1, NULL);
+    qbase = 0;   /* replayed after every batch in flight: the whole area is free again */
     if (t) { st_calls++; st_call_tsc += __rdtsc() - t; st_hist[id < ST_NH - 5 ? id : id == VKB_CMD_MAPINFO ? ST_NH - 3 : id == VKB_CMD_ALLOCDS ? ST_NH - 2 : id == VKB_CMD_DMASC ? ST_NH - 4 :
                                                  id == VKB_CMD_DMAPRESENT ? ST_NH - 5 : ST_NH - 1]++; }
     return st;
 }
 static uint32_t vkb_seal(W *w)   /* close the record being written: its length in the slot before it; returns the record's size */
 {
-    uint32_t n = (uint32_t)(w->p - (shm + VKB_REQ_OFF + qlen + 4));
-    memcpy(shm + VKB_REQ_OFF + qlen, &n, 4); return n + 4;
+    uint32_t n = (uint32_t)(w->p - (shm + VKB_REQ_OFF + qbase + qlen + 4));
+    memcpy(shm + VKB_REQ_OFF + qbase + qlen, &n, 4); return n + 4;
 }
 static R *vkb_call(W *w)
 {
     struct vkb_ctl *ctl = (struct vkb_ctl *)shm;
     tr.err = 1; tr.p = tr.end = shm + VKB_REP_OFF;
-    uint32_t id; memcpy(&id, shm + VKB_REQ_OFF + qlen + 4, 4);
+    uint32_t id; memcpy(&id, shm + VKB_REQ_OFF + qbase + qlen + 4, 4);
     if (w->err) { if (qlen) vkb_send(qlen, ST_NH - 1); return &tr; }   /* request did not fit (queued records still go) */
     long st = vkb_send(qlen + vkb_seal(w), id);
     if (st != 0 || !ctl->rep_len) return &tr;
     tr.err = 0; tr.end = shm + VKB_REP_OFF + ctl->rep_len;
     return &tr;
 }
+/* under cs: hand the queued records to ntgpu. Async (vkb_wire.h VKB_ASYNC_OFF): as a batch it replays while this thread goes on, the next
+   batch starts after it; else (or no ring slot free) a synchronous flush */
+static void vkb_kick(void)
+{
+    if (!qlen) return;
+    volatile struct vkb_async *a = as_ring();
+    if (as_on() && as_head - a->done < VKB_ASYNC_N) {
+        a->ent[as_head % VKB_ASYNC_N].off = qbase; a->ent[as_head % VKB_ASYNC_N].len = qlen; a->head = as_head + 1;
+        long st = nt_gpu(4, NULL);
+        if (!st) {
+            as_head++; if (st_on > 0) st_kicks++;
+            qbase = (qbase + qlen + 15) & ~15u; qlen = 0;
+            if (qbase >= VKB_QWRAP) vkb_send(0, ST_NH - 1);   /* drain (an empty synchronous request), the area starts over */
+            return;
+        }
+        if (st == (long)0xC000000D) as_ok = 0;   /* an ntlayer without op 4 */
+    }
+    vkb_send(qlen, ST_NH - 1);
+}
 static R *vkb_post(W *w)
 {
     tr.err = 0; tr.p = tr.end = shm + VKB_REP_OFF;   /* no outputs */
     if (w->err) return &tr;                          /* did not fit: dropped, as a failed void call was before */
     qlen += vkb_seal(w);
-    if (qlen >= VKB_QFLUSH) vkb_send(qlen, ST_NH - 1);
+    if (qlen >= (as_on() ? VKB_QKICK : VKB_QFLUSH)) vkb_kick();
     return &tr;
+}
+/* queue submissions: queued (VK_SUCCESS at once, gen_vkbridge.py KICKED) and handed over at once, so the GPU gets the work now */
+static R *vkb_postk(W *w)
+{
+    R *r = vkb_post(w);
+    if (!w->err) vkb_kick();
+    return r;
 }
 static void vkb_end(R *r) { (void)r; LeaveCriticalSection(&cs); }
 
@@ -156,11 +191,72 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkMapMemory(VkDevice device, VkDeviceMemory mem
     (void)device; (void)size; (void)flags;
     uint64_t off = mapinfo(memory);
     if (off == ~0ull) { *ppData = NULL; return VK_ERROR_MEMORY_MAP_FAILED; }
+    if (off & VKB_MAPINFO_ABS) { *ppData = (void *)(uintptr_t)((off & ~VKB_MAPINFO_ABS) + offset); return VK_SUCCESS; }   /* ReBAR, mapped by ntlayer */
     *ppData = shm + VKB_HEAP_OFF + off + offset; return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL G_vkUnmapMemory(VkDevice device, VkDeviceMemory memory) { (void)device; (void)memory; }
 VKAPI_ATTR VkResult VKAPI_CALL G_vkMapMemory2(VkDevice device, const VkMemoryMapInfo *i, void **ppData) { return G_vkMapMemory(device, i->memory, i->offset, i->size, i->flags, ppData); }
 VKAPI_ATTR VkResult VKAPI_CALL G_vkUnmapMemory2(VkDevice device, const VkMemoryUnmapInfo *i) { (void)device; (void)i; return VK_SUCCESS; }
+
+/* GPU waits off ntgpu's replay loop (gpu/vkb_wire.h VKB_WAIT_OFF): a blocking wait sent as an ordinary call would hold cs and the host
+   loop for its whole duration, stalling every other thread's Vulkan calls (DXVK records and submits while its queue thread waits).
+   The queued records go first (a queued vkResetFences / the submit must precede the wait), then the wait runs on a slot of its own
+   without cs. Polls (timeout 0), pNext chains, large counts, no free slot or an ntgpu/ntlayer without the channel: the ordinary call. */
+static volatile LONG wslot[VKB_WAIT_N];
+static int gw_slot(uint32_t n, uint64_t timeout)
+{
+    if (!timeout || !n || n > VKB_WAIT_MAXN || !(((volatile struct vkb_ctl *)shm)->pad & VKB_CTLF_WAIT)) return -1;
+    for (int k = 0; k < VKB_WAIT_N; k++) if (!InterlockedCompareExchange(&wslot[k], 1, 0)) return k;
+    return -1;
+}
+static int gw_run(int k, VkResult *res)   /* slot k is filled: 0 = done (*res), -1 = no channel (fall back) */
+{
+    /* the wait must see every command sent before it (a queued vkResetFences, the submit): hand the queue over, then wait until ntgpu
+       replayed it, without cs (the other threads go on recording meanwhile); not done within a second: a synchronous drain under cs */
+    EnterCriticalSection(&cs);
+    vkb_kick(); uint32_t tgt = as_head;
+    LeaveCriticalSection(&cs);
+    volatile struct vkb_async *a = as_ring();
+    if (a->done != tgt) {
+        struct { uint64_t addr; uint32_t expect, ms; } fw = { (uint64_t)(uintptr_t)&a->done, 0, 1000 };
+        for (int idle = 0; idle < 2 && (int32_t)(a->done - tgt) < 0; ) {
+            fw.expect = a->done; if (nt_gpu(2, &fw)) break;
+            if (a->done == fw.expect) idle++;   /* a second without progress twice: drain instead */
+        }
+        if ((int32_t)(a->done - tgt) < 0) { EnterCriticalSection(&cs); vkb_send(qlen, ST_NH - 1); LeaveCriticalSection(&cs); }
+    }
+    struct vkb_wait *h = (struct vkb_wait *)(shm + VKB_WAIT_OFF + (size_t)k * VKB_WAIT_STRIDE);
+    long st = nt_gpu(3, h);
+    int r = 0;
+    if (st == (long)0xC000000D) r = -1;                      /* an ntlayer without op 3 */
+    else *res = st ? VK_ERROR_DEVICE_LOST : (VkResult)(int32_t)h->result;
+    InterlockedExchange(&wslot[k], 0);
+    return r;
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences, VkBool32 waitAll, uint64_t timeout)
+{
+    int k = gw_slot(fenceCount, timeout); VkResult res;
+    if (k >= 0) {
+        struct vkb_wait *h = (struct vkb_wait *)(shm + VKB_WAIT_OFF + (size_t)k * VKB_WAIT_STRIDE);
+        h->cmd = VKB_WAIT_FENCES; h->n = fenceCount; h->device = dh2u(device); h->timeout = timeout; h->flags = waitAll;
+        _Static_assert(sizeof(VkFence) == 8, "VkFence");
+        memcpy((uint8_t *)h + sizeof *h, pFences, (size_t)fenceCount * 8);
+        if (!gw_run(k, &res)) return res;
+    }
+    return G_vkWaitForFences(device, fenceCount, pFences, waitAll, timeout);
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_vkWaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo *wi, uint64_t timeout)
+{
+    int k = wi && !wi->pNext ? gw_slot(wi->semaphoreCount, timeout) : -1; VkResult res;
+    if (k >= 0) {
+        struct vkb_wait *h = (struct vkb_wait *)(shm + VKB_WAIT_OFF + (size_t)k * VKB_WAIT_STRIDE); uint32_t n = wi->semaphoreCount;
+        h->cmd = VKB_WAIT_SEMS; h->n = n; h->device = dh2u(device); h->timeout = timeout; h->flags = wi->flags;
+        _Static_assert(sizeof(VkSemaphore) == 8, "VkSemaphore");
+        memcpy((uint8_t *)h + sizeof *h, wi->pSemaphores, (size_t)n * 8); memcpy((uint8_t *)h + sizeof *h + (size_t)n * 8, wi->pValues, (size_t)n * 8);
+        if (!gw_run(k, &res)) return res;
+    }
+    return G_vkWaitSemaphores(device, wi, timeout);
+}
 
 /* extension lists: only extensions the bridge can marshal (vkb_exts, generated) are reported */
 static int is_ext(const char *n, const char *x) { return !strcmp(n, x); }
@@ -197,8 +293,9 @@ VKAPI_ATTR void VKAPI_CALL W_vkFreeCommandBuffers(VkDevice d, VkCommandPool p, u
    allocation needs no reply when it cannot fail. The spec guarantees that: an allocation within the pool's maxSets and per-type counts
    does not fail with OUT_OF_POOL_MEMORY / FRAGMENTED_POOL if no set was freed from the pool since its creation or last reset. So the
    guest mirrors each pool's usage (core descriptor types, per-type counts from each layout) and queues such allocations (VKB_CMD_ALLOCDS
-   with queued = 1); anything else (unknown pool/layout, a pNext, variable counts, non-core types, a freed-from pool, over the limits:
-   DXVK finds out a pool is full that way) is a synchronous call with the host's result. A queued allocation that still fails (out of
+   with queued = 1). Over the limits (DXVK finds out a pool is full that way) with an exact mirror the guest fails it itself
+   (Session 8r); anything else (unknown pool/layout, a pNext, variable counts, non-core types, a freed-from pool) is a synchronous call
+   with the host's result. A queued allocation that still fails (out of
    host/device memory) is logged by ntgpu and its ids map to VK_NULL_HANDLE. Everything under cs (one order with the queue). ---- */
 #define DS_SCALE 4
 #define DS_PERSET 16   /* host pools hold at least maxSets x this many of each type the app lists (see W_vkCreateDescriptorPool) */
@@ -293,6 +390,15 @@ VKAPI_ATTR VkResult VKAPI_CALL W_vkAllocateDescriptorSets(VkDevice d, const VkDe
         if (!l || !l->ok) fits = 0; else for (int t = 0; t < DS_NT; t++) need[t] += l->cnt[t];
     }
     for (int t = 0; t < DS_NT && fits; t++) if (p->use[t] + need[t] > p->cap[t]) fits = 0;
+    int lays = 1;   /* every layout known: need[] is exact */
+    for (uint32_t i = 0; i < n && lays; i++) { struct dslay *l = ds_lay((uint64_t)ai->pSetLayouts[i]); if (!l || !l->ok) lays = 0; }
+    if (!fits && lays && p && !p->freed && !ai->pNext) {
+        /* the mirror is exact and the pool is out of sets or of a type's descriptors: the allocation "may fail" (VK_ERROR_OUT_OF_POOL_MEMORY),
+           so fail it here instead of a synchronous round trip (DXVK fills each pool until that, then takes the next: ~4 a frame) */
+        LeaveCriticalSection(&cs); free(ids);
+        for (uint32_t i = 0; i < n; i++) out[i] = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_POOL_MEMORY;
+    }
     for (uint32_t i = 0; i < n; i++) ids[i] = ds_nfree ? ds_free[--ds_nfree] : ds_next++;
     W *w = vkb_begin(VKB_CMD_ALLOCDS);
     w_u64(w, VKB_DH2U(d)); w_u32(w, (uint32_t)fits); EF_VkDescriptorSetAllocateInfo(w, ai, 0); w_put(w, ids, (size_t)n * 4);
@@ -531,9 +637,20 @@ static DWORD WINAPI sc_thread(void *arg)
             if (WaitForSingleObject(s->work, s->dma && s->gdi_ms ? s->gdi_ms : INFINITE) == WAIT_TIMEOUT) sc_trail(s);
             continue;
         }
-        /* poll, not a blocking wait: the host replays one call at a time, a blocked wait would stall the app's calls */
+        /* a wait on ntgpu's wait channel (off its replay loop); without it a poll: the host replays one call at a time, a blocked wait
+           there would stall the app's calls (the poll was ~4 round trips a frame) */
         VkResult r; int spins = 0;
-        while ((r = G_vkGetFenceStatus(s->dev, s->fence[k])) == VK_NOT_READY) Sleep(++spins < 4 ? 0 : 1);
+        for (;;) {
+            int w = gw_slot(1, 1000000000ull);
+            if (w >= 0) {
+                struct vkb_wait *h = (struct vkb_wait *)(shm + VKB_WAIT_OFF + (size_t)w * VKB_WAIT_STRIDE);
+                h->cmd = VKB_WAIT_FENCES; h->n = 1; h->device = dh2u(s->dev); h->timeout = 1000000000ull; h->flags = 1;
+                memcpy((uint8_t *)h + sizeof *h, &s->fence[k], 8);
+                if (!gw_run(w, &r)) { if (r == VK_TIMEOUT) continue; break; }
+            }
+            if ((r = G_vkGetFenceStatus(s->dev, s->fence[k])) != VK_NOT_READY) break;   /* no channel or no free slot: poll */
+            Sleep(++spins < 4 ? 0 : 1);
+        }
         uint64_t t0 = stats_on() ? __rdtsc() : 0;
         if (r == VK_SUCCESS) {
             /* memcpy into the swapchain's DIB section + BitBlt, not SetDIBitsToDevice(s->map): win32k's SetDIBitsToDevice wraps the caller's
@@ -719,13 +836,13 @@ static void stats_frame(uint64_t t0, uint64_t t1, uint64_t t2)
 {
     (void)t2; uint64_t now = t1; st_frames++; st_copy_tsc += t1 - t0;
     LARGE_INTEGER q, f; QueryPerformanceCounter(&q);
-    if (!st_q0) { st_q0 = q.QuadPart; st_t0 = now; st_frames = st_calls = st_call_tsc = st_copy_tsc = st_blit_tsc = 0; memset(st_hist, 0, sizeof st_hist); return; }
+    if (!st_q0) { st_q0 = q.QuadPart; st_t0 = now; st_frames = st_calls = st_call_tsc = st_copy_tsc = st_blit_tsc = st_kicks = 0; memset(st_hist, 0, sizeof st_hist); return; }
     QueryPerformanceFrequency(&f);
     double sec = (double)(q.QuadPart - st_q0) / (double)f.QuadPart; if (sec < 2.0) return;
     uint64_t tpus = (now - st_t0) / (uint64_t)(sec * 1e6) + 1, fr = st_frames;   /* tsc ticks per us */
     char b[1024];   /* wsprintfA (user32): no float formatting, so fps in tenths and times in us */
-    wsprintfA(b, "[nekovk] fps x10 %u | per frame: %u round trips %u us, present submit %u us, blit (present thread) %u us, frame %u us\n",
-              (unsigned)(fr * 10 / sec), (unsigned)(st_calls / fr), (unsigned)(st_call_tsc / tpus / fr), (unsigned)(st_copy_tsc / tpus / fr),
+    wsprintfA(b, "[nekovk] fps x10 %u | per frame: %u round trips %u us, %u async batches x10, present submit %u us, blit (present thread) %u us, frame %u us\n",
+              (unsigned)(fr * 10 / sec), (unsigned)(st_calls / fr), (unsigned)(st_call_tsc / tpus / fr), (unsigned)(st_kicks * 10 / fr), (unsigned)(st_copy_tsc / tpus / fr),
               (unsigned)(st_blit_tsc / tpus / fr), (unsigned)(sec * 1e6 / fr));
     OutputDebugStringA(b);
     /* the top round-trip causes (per frame, x10) */
@@ -739,7 +856,7 @@ static void stats_frame(uint64_t t0, uint64_t t1, uint64_t t2)
         st_hist[bi] = 0;
     }
     lstrcatA(b + n, "\n"); OutputDebugStringA(b); memset(st_hist, 0, sizeof st_hist);
-    st_q0 = q.QuadPart; st_t0 = now; st_frames = st_calls = st_call_tsc = st_copy_tsc = st_blit_tsc = 0;
+    st_q0 = q.QuadPart; st_t0 = now; st_frames = st_calls = st_call_tsc = st_copy_tsc = st_blit_tsc = st_kicks = 0;
 }
 static VkResult present_dma(VkQueue q, struct wswap *s, uint32_t i, const VkPresentInfoKHR *pi, uint64_t t0)
 {
@@ -811,7 +928,12 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkQueuePresentKHR(VkQueue q, const VkPresentInf
 /* ---- ICD interface (Khronos loader-ICD contract, as LiberNT's vulkan-1 loader implements it) ---- */
 __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pVersion)
 {
-    if (!shm) { uint64_t m = 0; if (nt_gpu(0, &m) != 0 || !m) return VK_ERROR_INCOMPATIBLE_DRIVER; shm = (uint8_t *)(uintptr_t)m; }
+    if (!shm) {
+        uint64_t m = 0; if (nt_gpu(0, &m) != 0 || !m) return VK_ERROR_INCOMPATIBLE_DRIVER; shm = (uint8_t *)(uintptr_t)m;
+#ifdef _WIN64
+        __atomic_or_fetch(&((struct vkb_ctl *)shm)->pad, VKB_CTLF_GBAR, __ATOMIC_SEQ_CST);   /* this nekovk maps VKB_MAPINFO_ABS (ReBAR) */
+#endif
+    }
     if (*pVersion > 5) *pVersion = 5;
     return VK_SUCCESS;
 }

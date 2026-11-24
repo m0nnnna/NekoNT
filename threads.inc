@@ -12,8 +12,11 @@ static u32 ut_next_tid;
 static i64 ut_slice_start;
 static u32 ut_cur_tid(void) { u64 t; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(t)); return (u32)t; }
 static struct uthread *ut_by_tid(u32 tid) { for (int i = 0, n = __atomic_load_n(&nuthreads, __ATOMIC_ACQUIRE); i < n; i++) if (uthreads[i]->tid == tid) return uthreads[i]; return NULL; }
+static struct nthread *ut_nth_by_ntid(u32 tid) { struct uthread *u = ut_by_tid(tid); return u && !u->exited ? u->nth : NULL; }
+static u32 ut_ntid_by_ethread(void *et, struct nthread **nth) { for (int i = 0, n = __atomic_load_n(&nuthreads, __ATOMIC_ACQUIRE); i < n; i++) { struct uthread *u = uthreads[i]; if (u->nth && u->nth->ethread == et) { if (nth) *nth = u->nth; return u->tid; } } return 0; }
 static struct uthread *ut_cur(void) { return ut_by_tid(ut_cur_tid()); }
 static struct uthread *ut_of_handle(struct handle *h) { return h && h->type == H_THREAD && h->attrs == 0x55544852 ? (struct uthread *)h->base : NULL; }
+static u32 ut_tid_of_handle(u64 hv) { struct uthread *u = ut_of_handle(h_get(hv)); return u ? u->tid : 0; }
 /* guest register snapshot of each thread's current syscall (for the SIGUSR2 thread dump) */
 static void ut_note_regs(greg_t *r) { static __thread struct uthread *me; if (!me) me = ut_cur(); if (me) me->regs = r; }
 /* SIGUSR2: dump every NT thread's current syscall and the module addresses on its guest stack. Installed directly (not via nt_sig_entry, so fs/gs stay
@@ -79,10 +82,16 @@ static void ut_register_main(void)
 }
 void ut_exit(u32 status);
 static int ut_multi(void) { return ut_alive > 1; }
-/* give the baton away for one slice; returns with the baton again (and acts on a pending kill request) */
+/* give the baton away for one slice; returns with the baton again (and acts on a pending kill request). Parallel mode (NtYieldExecution, Sleep(0)):
+   guest code already runs without the baton, so there is no slice to hand over; Windows/Wine just yield the CPU and return in ~1 us. The old
+   usleep(200) (~260 us) sat on the critical path of spin-waits (WoW's main thread: ~80/s, 2% of its wall time, plus the late reaction). */
 static void ut_yield(void)
 {
-    ntk_yield(); ut_slice_start = ntk_now100();
+    static int ys = -1; if (ys < 0) ys = getenv("NT_YIELDSLEEP") != NULL;   /* NT_YIELDSLEEP=1: old behaviour */
+    struct nthread *me = ntk_tls_me;
+    if (ntk_par() && ntk_held && me && ntk_nthreads > 1 && !ys) { ntk_timers_poll(); ntk_baton_release(me); sched_yield(); ntk_baton_acquire(me); }
+    else ntk_yield();
+    ut_slice_start = ntk_now100();
     struct uthread *u = ut_cur(); if (u && u->kill_req && !u->is_main) ut_exit(0xC000013A);
 }
 /* time slice: called from every syscall; hands the baton over after ~2 ms so busy threads do not starve their neighbours */
@@ -182,7 +191,7 @@ struct ut_start { struct uthread *ut; struct nthread *nth; };
 static void *ut_tramp(void *a)
 {
     struct ut_start *st = a; struct uthread *ut = st->ut; struct nthread *me = st->nth; free(st); ntk_tls_me = me; me->tid = (u32)syscall(SYS_gettid);
-    size_t asz = 8 << 20; void *as = mmap(0, asz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); stack_t ss = { as, SS_AUTODISARM, asz }; sigaltstack(&ss, NULL); alt_lo = (unsigned long)as; alt_hi = alt_lo + asz;
+    size_t asz = 8 << 20; void *as = mmap(0, asz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); stack_t ss = { as, SS_AUTODISARM, asz }; sigaltstack(&ss, NULL); alt_lo = (unsigned long)as; alt_hi = alt_lo + asz; nt_dtop = (alt_lo + 0x10000) & ~0xfull;
     u8 *t = ut->teb; me->teb = t; me->ethread = (u8 *)(*(u64 *)(t + 0x188));
     syscall(SYS_arch_prctl, ARCH_SET_GS, t); syscall(SYS_arch_prctl, ARCH_GET_FS, &me->fs_base); teb = t; sud_selector = ALLOW; nt_tmap_self((u64)t, 0);
     if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)&__executable_start, (unsigned long)((char *)&etext - (char *)&__executable_start), &sud_selector)) fprintf(stderr, "[ut] SUD enable failed: %s\n", strerror(errno));
@@ -205,11 +214,13 @@ static NTSTATUS ut_create(u64 *phandle, u64 *cid, const u8 *ctx, const u8 *itcb,
 {
     ut_register_main(); if (nuthreads >= UT_MAX) return ST_NO_MEMORY;
     struct uthread *ut = calloc(1, sizeof *ut); memcpy(ut->ctx, ctx, 0x4d0); memcpy(ut->itcb, itcb, 0x28); ut->tid = ut_next_tid; ut_next_tid += 4; ut->suspended = susp; ut->nth = calloc(1, sizeof(struct nthread));
+    if (getenv("NT_UTLOG")) fprintf(stderr, "[utlog] tid %u itcb %#llx %#llx %#llx %#llx %#llx rip=%#llx rcx=%#llx rsp=%#llx susp=%d\n", ut->tid, *(unsigned long long *)itcb, *(unsigned long long *)(itcb + 8), *(unsigned long long *)(itcb + 0x10), *(unsigned long long *)(itcb + 0x18), *(unsigned long long *)(itcb + 0x20), *(unsigned long long *)(ctx + 0xf8), *(unsigned long long *)(ctx + 0x80), *(unsigned long long *)(ctx + 0x98), susp);
     /* the TEB is created here, not in the new thread: kernel32's CreateRemoteThread reads TebBaseAddress right away and stores the activation-context stack pointer into it */
     u8 *tb; if (wow64) tb = wow_low(0x4000); else { tb = mmap(0, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); resv_add((u64)tb, 0x4000); } ut->teb = tb;
     *(u64 *)(tb + 0x30) = (u64)tb; *(u64 *)(tb + 0x60) = (u64)peb; *(u64 *)(tb + 0x40) = NTID(getpid()); *(u64 *)(tb + 0x48) = ut->tid;
     *(u64 *)(tb + 0x08) = *(u64 *)(ut->itcb + 0x10); *(u64 *)(tb + 0x10) = *(u64 *)(ut->itcb + (*(u64 *)(ut->itcb + 0x20) ? 0x20 : 0x18));   /* StackLimit = the whole reservation: stacks are mapped readable/writable up front and no guard page ever moves StackLimit down, so the committed limit would make SEH reject every frame once the stack grows past it */ *(u64 *)(tb + 0x1478) = *(u64 *)(ut->itcb + 0x20);
     *(u16 *)(tb + 0x1258) = 0; *(u16 *)(tb + 0x125a) = 522; *(u64 *)(tb + 0x1260) = (u64)(tb + 0x1268);
+    if (!wow64) stkz_arm(*(u64 *)(tb + 0x10), *(u64 *)(tb + 0x08));   /* ntlayer.c: inaccessible bottom page + STATUS_STACK_OVERFLOW zone */
     { u8 *et = calloc(1, 0x2000); *(u64 *)(tb + 0x188) = (u64)et; }
     if (wow64) {   /* TEB32 always; the CPU area (32-bit RtlUserThreadStart(eax = start, ebx = arg)) only for a 32-bit start address (psthread.c:640) */
         u8 *s32 = ut_wow_stk; u64 ssz = ut_wow_ssz;
@@ -235,7 +246,9 @@ struct ktmr { int sync, signaled, armed; i64 due, period; };
 static struct ktmr *ktmr_of(struct handle *h) { return h && h->type == H_OTHER && !strcmp(h->path, "timer") ? (struct ktmr *)h->base : NULL; }
 static int ktmr_poll(struct ktmr *t)
 {
-    if (t->armed && ntk_now100() >= t->due) { t->signaled = 1; if (t->period) { while (t->due <= ntk_now100()) t->due += t->period; } else t->armed = 0; }
+    /* periodic catch-up in one step: stepping period by period (a clock read each) from a due time far in the past (absolute DueTime 0 or
+       any past FILETIME lands ~4e17 behind the monotonic clock) kept a Battle.net thread in this loop, baton held, for the whole startup */
+    i64 now; if (t->armed && (now = ntk_now100()) >= t->due) { t->signaled = 1; if (t->period) t->due += ((now - t->due) / t->period + 1) * t->period; else t->armed = 0; }
     return t->signaled;
 }
 /* mutants (struct mstate in ntlayer.c) */
@@ -281,6 +294,7 @@ static int tmo_deadline(i64p tmo, i64 *deadline)
     i64 delta = *tmo - (i64)filetime_now(); if (delta > (i64)315360000000000000LL) return 0;
     *deadline = now + (delta > 0 ? delta : 0); return 1;
 }
+static int pio_file_busy(struct handle *h);
 static int ut_obj_signaled(struct handle *h, i64p tmo)
 {
     { struct ktmr *t = ktmr_of(h); if (t) return ktmr_poll(t); }
@@ -290,6 +304,7 @@ static int ut_obj_signaled(struct handle *h, i64p tmo)
     if (h->type == H_THREAD) { struct uthread *u = ut_of_handle(h); return u ? u->exited : 1; }
     if (h->type == H_EVENT) return *ev_sig(h);
     if (h->type == H_PROCESS && h != &htab[MAXH-1]) { i64 z = 0; return ctl_fd_parent_wait(h, &z); }
+    if (h->type == H_FILE) return !pio_file_busy(h);
     return 1;
 }
 /* returns 0 if a mutant was taken by another process since ut_obj_signaled saw it free, 2 if the mutant was acquired abandoned, else 1 */
@@ -319,10 +334,11 @@ static NTSTATUS ut_wait(u32 cnt, u64 *hs, int any, i64p tmo)
             if (!lost) { NTSTATUS rs = ab >= 0 ? (NTSTATUS)(0x80 + ab) : any ? (NTSTATUS)first : 0; static int wt = -1, wn; if (wt < 0) wt = getenv("NT_WAITTRACE") != NULL;
                 if (wt && wn++ < 200000) { fprintf(stderr, "[wt] tid=%u ->%#x", ut_cur_tid(), rs); for (u32 k = 0; k < cnt && k < 8; k++) { struct handle *h = h_get(hs[k]); fprintf(stderr, " %#llx:%d/%x%s%s", (unsigned long long)hs[k], h ? h->type : -1, h ? h->attrs : 0, h && h->path[0] ? ":" : "", h ? h->path : ""); } fputc('\n', stderr); }
                 return rs; } }
+        if (apc_alertable && apc_pending(ut_cur_tid())) return (NTSTATUS)0xC0;   /* STATUS_USER_APC: sigsys_handler delivers it */
         if ((tmo && *tmo == 0) || (timed && ntk_now100() >= deadline)) { if (getenv("NT_WAITTRACE")) fprintf(stderr, "[wt] tid=%u TIMEOUT %#llx tmo=%lld\n", ut_cur_tid(), (unsigned long long)hs[0], (long long)*tmo); return (NTSTATUS)0x102; }
         if (++spin == 3000 && getenv("NT_WAITDBG")) { fprintf(stderr, "[wait] tid=%u cnt=%u any=%d tmo=%lld hs:", ut_cur_tid(), cnt, any, tmo ? (long long)*tmo : 0LL); for (u32 k = 0; k < cnt; k++) fprintf(stderr, " %#llx", (unsigned long long)hs[k]); fputc('\n', stderr); }
         /* register the signal words of what we wait on and sleep; objects another process can signal get a short cap */
-        ntk_watch_reset(); i64 cap = 0, dl = timed ? deadline : 0; int dtimed = timed;
+        ntk_watch_reset(); i64 cap = 0, dl = timed ? deadline : 0; int dtimed = timed; if (apc_alertable) ntk_watch(&apc_kick_word);
         for (u32 k = 0; k < cnt; k++) { struct handle *h = h_get(hs[k]); if (!h) continue;
             struct ktmr *t = ktmr_of(h); if (t) { if (t->armed && (!dtimed || t->due < dl)) { dl = t->due; dtimed = 1; } ntk_watch(t); continue; }
             if (h->type == H_MUTANT) { ntk_watch(h->ms); cap = 2000; continue; }
@@ -366,6 +382,11 @@ static void ut_terminate_others(u32 status)
 static void ut_fw_wait(struct uthread *u, int seq, int timed, i64 deadline, i64 *bo)
 {
     if (ntk_held) { if (!ut_multi()) { usleep(1000); return; } ntk_watch_reset(); ntk_watch((const void *)&u->fw); ut_sleep_bo_nx(bo, timed, deadline, 0); return; }
+    /* spin briefly first (NT_FWSPIN=us, default 5; NT_FWSPIN=0 = off): a pairing release / alert that lands within the window skips the futex sleep and
+       its wake-up latency. Only with more than one CPU. */
+    static int spin = -1; if (spin < 0) { const char *e = getenv("NT_FWSPIN"); spin = sysconf(_SC_NPROCESSORS_ONLN) > 1 ? (e ? atoi(e) : 5) * 10 : 0; }
+    if (spin) { i64 t0 = ntk_now100(); for (;;) { for (int i = 0; i < 32; i++) { if (__atomic_load_n(&u->fw, __ATOMIC_ACQUIRE) != seq) return; __builtin_ia32_pause(); }
+        i64 t = ntk_now100(); if (t - t0 >= spin || (timed && t >= deadline)) break; } }
     struct timespec ts, *tp = NULL;
     if (timed) { i64 left = deadline - ntk_now100(); if (left <= 0) return; ts.tv_sec = left / 10000000; ts.tv_nsec = (left % 10000000) * 100; tp = &ts; }
     syscall(SYS_futex, &u->fw, FUTEX_WAIT_PRIVATE, seq, tp, NULL, 0);
@@ -482,10 +503,19 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
         else for (int i = 0; i < nuthreads; i++) if (!uthreads[i]->exited) { tids[nt] = uthreads[i]->tid; starts[nt++] = 0; }
         u8 *pp = *(u8 **)(peb + 0x20); u16 il = pp ? *(u16 *)(pp + 0x60) : 0; u16 *iw = pp ? *(u16 **)(pp + 0x68) : NULL; u16 bo = 0;
         for (u16 k = 0; k < il / 2; k++) if (iw[k] == '\\' || iw[k] == '/') bo = k + 1;
-        u32 nlen = iw ? il - bo * 2 : 0, need = 0x100 + 0x50 * nt + nlen + 2; need = (need + 7) & ~7u;
+        u32 nlen = iw ? il - bo * 2 : 0, need = 0x100 + 0x50 * nt + nlen + 2; need = (need + 7) & ~7u; u32 self_sz = need;
+        /* then one thread-less entry per peer ntlayer process (pid, parent, image basename): toolhelp-based lookups of other NT pids */
+        static int ppids[64], pparent[64]; static char pname[64][128]; int np = peer_procs(ppids, 64);
+        for (int i = 0; i < np; i++) { char img[600] = ""; pparent[i] = 0; peer_proc_image(ppids[i], img, sizeof img, &pparent[i]); const char *b = img; for (const char *q = img; *q; q++) if (*q == '\\' || *q == '/') b = q + 1;
+            snprintf(pname[i], sizeof pname[i], "%s", b); need += (0x100 + strlen(pname[i]) * 2 + 2 + 7) & ~7u;
+            if (getenv("NT_PROCLOG")) fprintf(stderr, "[proclist] self=%llu peer %llu (ppid %llu) '%s'\n", (unsigned long long)NTID(getpid()), (unsigned long long)NTID(ppids[i]), (unsigned long long)NTID(pparent[i]), pname[i]); }
         if (ret) *ret = need;
         if (len < need) return ST_INFO_LEN;
         memset(buf, 0, need);
+        { u8 *e = buf + self_sz, *prev = buf;
+          for (int i = 0; i < np; i++) { u32 l2 = strlen(pname[i]) * 2, esz = (0x100 + l2 + 2 + 7) & ~7u; *(u32 *)prev = (u32)(e - prev); u16 *w = (u16 *)(e + 0x100);
+              for (u32 k = 0; k < l2 / 2; k++) w[k] = (u8)pname[i][k]; *(u16 *)(e + 0x38) = l2; *(u16 *)(e + 0x3a) = l2 + 2; *(u64 *)(e + 0x40) = (u64)w;
+              *(i32 *)(e + 0x48) = 8; *(u64 *)(e + 0x50) = NTID(ppids[i]); *(u64 *)(e + 0x58) = NTID(pparent[i]); *(u32 *)(e + 0x64) = 1; prev = e; e += esz; } }
         *(u32 *)(buf + 4) = nt; *(u32 *)(buf + 0x14) = nt;
         u8 *nm = buf + 0x100 + 0x50 * nt; if (nlen) memcpy(nm, iw + bo, nlen);
         *(u16 *)(buf + 0x38) = nlen; *(u16 *)(buf + 0x3a) = nlen + 2; *(u64 *)(buf + 0x40) = (u64)nm;
@@ -508,7 +538,15 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
                 *(u32 *)(ctx + 0x30) = 0x10000f; *(u32 *)(ctx + 0x34) = 0x1f80; *(u64 *)(ctx + 0x80) = ut_wow_eax; *(u64 *)(ctx + 0x88) = ut_wow_ebx; *(u64 *)(ctx + 0xf8) = (u64)find_export(ntdll_img, "RtlUserThreadStart"); *(u64 *)(ctx + 0x98) = sp;
                 if (trace) fprintf(stderr, "[ut] 32-bit NtCreateThread eip=%#x eax=%#x ebx=%#x esp=%#x stack32 %#x..%#x\n", ut_wow_eip, ut_wow_eax, ut_wow_ebx, ut_wow_esp, ut_wow_lo, ut_wow_hi); } }
         else {   /* NtCreateThreadEx(Handle, Access, OA, Process, StartRoutine, Argument, CreateFlags, ZeroBits, StackSize, MaxStackSize, AttrList): build the context and stack here */
-            u64 start = UA(4), arg = UA(5); u32 flags = (u32)UA(6); susp = flags & 1; u64 ssz = UA(9) ? UA(9) : (1 << 20); if (ssz < (64 << 10)) ssz = 64 << 10; ssz = (ssz + 0xfff) & ~0xfffull;
+            u64 start = UA(4), arg = UA(5); u32 flags = (u32)UA(6); susp = flags & 1; u64 ssz = UA(9);
+            if (!ssz) { ssz = 1 << 20;   /* as RtlpCreateUserStack: MaximumStackSize 0 means the image's SizeOfStackReserve, not a fixed 1 MB */
+                const u8 *ib = peb ? *(const u8 * const *)(peb + 0x10) : NULL;
+                if (ib && *(const u16 *)ib == 0x5a4d) { const u8 *nt = ib + *(const u32 *)(ib + 0x3c); u16 mg = *(const u16 *)(nt + 0x18);
+                    u64 r = mg == 0x20b ? *(const u64 *)(nt + 0x18 + 0x48) : mg == 0x10b ? *(const u32 *)(nt + 0x18 + 0x48) : 0;
+                    if (r >= (64 << 10) && r <= (256ull << 20)) ssz = r; } }
+            if (ssz < (64 << 10)) ssz = 64 << 10;
+            if (getenv("NT_STKLOG")) fprintf(stderr, "[stk] NtCreateThreadEx start=%#llx commit=%#llx max=%#llx -> reserve %#llx\n", (unsigned long long)start, (unsigned long long)UA(8), (unsigned long long)UA(9), (unsigned long long)ssz);
+            if (UA(8) >= ssz) ssz = (UA(8) + 0xfffff) & ~0xfffffull;   /* as RtlpCreateUserStack: a commit size (CreateThread's dwStackSize without STACK_SIZE_PARAM_IS_A_RESERVATION) >= the reserve grows the reserve to it, rounded to 1 MB */ ssz = (ssz + 0xfff) & ~0xfffull;
             u8 *stk = mmap(0, ssz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (stk == MAP_FAILED) return ST_NO_MEMORY; resv_add((u64)stk, ssz);
             *(u64 *)(itcb + 0x10) = (u64)stk + ssz; *(u64 *)(itcb + 0x18) = (u64)stk; *(u64 *)(itcb + 0x20) = (u64)stk;
             u64 *ustart = find_export(ntdll_img, "RtlUserThreadStart"); u64 sp = ((u64)stk + ssz - 0x1000) & ~0xfull; sp -= 0x28; *(u64 *)sp = 0;
@@ -517,6 +555,7 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
         u64 h = 0; NTSTATUS st = ut_create(&h, cid, ctx, itcb, susp); if (st) return st; *(u64 *)UA(0) = h; if (ex && 0) {} return ST_OK; }
     if (!strcmp(name, "NtTerminateThread")) {
         struct handle *h = h_get(UA(0)); u32 status = (u32)UA(1);
+        if (getenv("NT_EXITTRACE")) { struct uthread *cu = ut_cur(); fprintf(stderr, "[exit] NtTerminateThread h=%#llx status=%#x cur=%u%s\n", (unsigned long long)UA(0), status, cu ? cu->tid : 0, cu ? (cu->is_main ? " main" : "") : " NOT-UTHREAD"); }
         if (UA(0) == 0 || (h && h == &htab[MAXH-2])) { ut_register_main(); ut_exit(status); return 0; }     /* NULL and the -2 pseudo handle both mean the calling thread */
         struct uthread *u = ut_of_handle(h);
         if (u) { if (u->tid == ut_cur_tid()) ut_exit(status); u->status = status; u->kill_req = 1; u->suspended = 0; ntk_kick((const void *)&u->kill_req); ut_poke(u); return ST_OK; }
@@ -524,7 +563,13 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
         return ST_INVALID_HANDLE; }
     if (!strcmp(name, "NtResumeThread") || !strcmp(name, "NtSuspendThread")) {
         struct uthread *u = ut_of_handle(h_get(UA(0))); if (!u) { *handled = 0; return 0; }
-        if (UA(1)) *(u32 *)UA(1) = u->suspended ? 1 : 0; u->suspended = !strcmp(name, "NtSuspendThread"); ntk_kick((const void *)&u->suspended); return ST_OK; }
+        /* NT keeps a suspend COUNT and returns the previous one. A boolean let Wow_loader's anti-debug sweep (suspend all, GetContext,
+           resume all) release worker threads that were created suspended (1 -> 2 -> 1 must stay suspended): they ran ahead of the
+           main thread's init and AV'd on a not-yet-written global (Wow_loader+0xb1dbaa reading [Wow.exe+0x4bf2358]). */
+        int prev = u->suspended, sus = !strcmp(name, "NtSuspendThread");
+        if (sus && prev >= 127) return 0xC000004A;                          /* STATUS_SUSPEND_COUNT_EXCEEDED */
+        if (UA(1)) *(u32 *)UA(1) = (u32)prev;
+        u->suspended = sus ? prev + 1 : (prev > 0 ? prev - 1 : 0); ntk_kick((const void *)&u->suspended); return ST_OK; }
     if (!strcmp(name, "NtDuplicateObject") && UA(3) && h_get(UA(1)) == &htab[MAXH-2] && h_get(UA(2)) == &htab[MAXH-1]) {
         /* DuplicateHandle(GetCurrentThread()) -> a real handle to the CALLING thread. The generic path made a bare H_THREAD that no uthread backs,
            so a later wait on it returned at once ("thread exited") while the thread still ran: its owner freed what the thread was using
@@ -532,6 +577,60 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
         ut_register_main(); struct uthread *u = ut_cur(); if (!u) { *handled = 0; return 0; }
         int hi = h_alloc(H_THREAD); if (!hi) return (NTSTATUS)0xC000009A; htab[hi].attrs = 0x55544852; htab[hi].base = (u8 *)u; htab[hi].ctl = -1; htab[hi].fd = -1;
         htab[hi].inherit = ((u32)UA(5) & 2) ? 1 : 0; *(u64 *)UA(3) = I2H(hi); return ST_OK; }
+    if (!strcmp(name, "NtQueueApcThread") || !strcmp(name, "NtQueueApcThreadEx")) {
+        /* NtQueueApcThread(Thread, ApcRoutine, Arg1, Arg2, Arg3); ...Ex(Thread, ReserveHandle|UserApcFlags, ApcRoutine, Arg1, Arg2, Arg3).
+           x64 QueueUserAPC passes kernel32's dispatch wrapper as ApcRoutine; KiUserApcDispatcher calls it as Routine(Arg1, Arg2, Arg3, Context). */
+        int ex = name[16] == 'E'; struct handle *h = h_get(UA(0)); u32 tid;
+        if (UA(0) == (u64)-2 || h == &htab[MAXH-2]) tid = ut_cur_tid();
+        else { struct uthread *u = ut_of_handle(h); if (!h || h->type != H_THREAD) return ST_INVALID_HANDLE;
+            if (!u) { if (nuthreads) return (NTSTATUS)0xC0000008; tid = ut_cur_tid(); }   /* single-threaded: a bare thread handle is this thread */
+            else { if (u->exited) return (NTSTATUS)0xC000004B; tid = u->tid; } }
+        u64 rt = ex ? UA(2) : UA(1); if (!rt) return ST_INVALID_PARAM;
+        apc_queue(tid, rt, ex ? UA(3) : UA(2), ex ? UA(4) : UA(3), ex ? UA(5) : UA(4));
+        if (trace) fprintf(stderr, "[apc] queued %#llx for tid %u (caller %u)\n", (unsigned long long)rt, tid, ut_cur_tid());
+        return ST_OK; }
+    if (!strcmp(name, "NtGetNextThread")) {
+        /* NtGetNextThread(Process, Thread, Access, HandleAttributes, Flags, *NewThread): this process's threads in creation order */
+        struct handle *ph = h_get(UA(0)); if (UA(0) != (u64)-1 && ph != &htab[MAXH-1]) return (NTSTATUS)0x8000001A;
+        ut_register_main(); int start = 0;
+        if (UA(1)) { struct handle *th = h_get(UA(1)); struct uthread *cu = th == &htab[MAXH-2] ? ut_cur() : ut_of_handle(th); if (!cu) return ST_INVALID_HANDLE;
+            int i = 0; while (i < nuthreads && uthreads[i] != cu) i++; start = i + 1; }
+        for (int i = start; i < nuthreads; i++) { struct uthread *u = uthreads[i]; if (u->exited) continue;
+            int hi = h_alloc(H_THREAD); if (!hi) return (NTSTATUS)0xC000009A; htab[hi].attrs = 0x55544852; htab[hi].base = (u8 *)u; htab[hi].ctl = -1; htab[hi].fd = -1;
+            htab[hi].inherit = ((u32)UA(3) & 2) ? 1 : 0; *(u64 *)UA(5) = I2H(hi); return ST_OK; }
+        return (NTSTATUS)0x8000001A; }
+    if (!strcmp(name, "NtGetContextThread") || !strcmp(name, "NtSetContextThread")) {
+        /* NtGetContextThread(Thread, CONTEXT*). It used to return success without touching the buffer, so the caller read its own stack
+           garbage back: Dr0-Dr3 non-zero (= hardware breakpoints set by a debugger) and a Rip/Rsp in no module. Wow's anti-tamper sweep
+           (suspend each thread, GetContext, check) then raised Security Crash 0xC00000E5 / 0x906 from its watchdog thread.
+           Fill what ContextFlags asks for from the target's last syscall frame (self: this one), and report no debug registers. */
+        struct handle *h = h_get(UA(0)); u8 *cx = (u8 *)UA(1); if (!cx) return (NTSTATUS)0xC0000005;
+        struct uthread *u = ut_of_handle(h); greg_t *r = NULL;
+        if (UA(0) == (u64)-2 || h == &htab[MAXH-2] || (u && u->tid == ut_cur_tid())) r = c->r;
+        else if (u) { if (u->exited) return (NTSTATUS)0xC000004B; r = u->regs; }
+        else if (!h || h->type != H_THREAD) return ST_INVALID_HANDLE;
+        else r = c->r;                                                                   /* a bare thread handle no uthread backs: this thread */
+        u32 fl = *(u32 *)(cx + 0x30);
+        if (name[2] == 'S') return ST_OK;                                                /* debug-register / context writes are accepted and dropped */
+        if (!r && u) {                                                                   /* never entered the kernel yet (created suspended): its initial CONTEXT */
+            u8 *ic = u->ctx;
+            if ((fl & 0x100001) == 0x100001) { memcpy(cx + 0x38, ic + 0x38, 2); memcpy(cx + 0x42, ic + 0x42, 6); memcpy(cx + 0x98, ic + 0x98, 16); memcpy(cx + 0xf8, ic + 0xf8, 8);
+                if (!*(u16 *)(cx + 0x38)) *(u16 *)(cx + 0x38) = 0x33; if (!*(u16 *)(cx + 0x42)) *(u16 *)(cx + 0x42) = 0x2b; if (!*(u32 *)(cx + 0x44)) *(u32 *)(cx + 0x44) = 0x200; }
+            if ((fl & 0x100002) == 0x100002) { memcpy(cx + 0x78, ic + 0x78, 0x20); memcpy(cx + 0xa8, ic + 0xa8, 0x50); }
+            fl &= ~3u; }
+        if ((fl & 0x100001) == 0x100001) {                                                /* CONTEXT_CONTROL */
+            *(u16 *)(cx + 0x38) = 0x33; *(u16 *)(cx + 0x42) = 0x2b;
+            if (r) { *(u32 *)(cx + 0x44) = (u32)r[REG_EFL] & ~0x100u; *(u64 *)(cx + 0x98) = r[REG_RSP]; *(u64 *)(cx + 0xa0) = r[REG_RBP]; *(u64 *)(cx + 0xf8) = r[REG_RIP]; } }
+        if ((fl & 0x100002) == 0x100002 && r) {                                           /* CONTEXT_INTEGER */
+            *(u64 *)(cx + 0x78) = r[REG_RAX]; *(u64 *)(cx + 0x80) = r[REG_RCX]; *(u64 *)(cx + 0x88) = r[REG_RDX]; *(u64 *)(cx + 0x90) = r[REG_RBX];
+            *(u64 *)(cx + 0xa8) = r[REG_RSI]; *(u64 *)(cx + 0xb0) = r[REG_RDI];
+            *(u64 *)(cx + 0xb8) = r[REG_R8]; *(u64 *)(cx + 0xc0) = r[REG_R9]; *(u64 *)(cx + 0xc8) = r[REG_R10]; *(u64 *)(cx + 0xd0) = r[REG_R11];
+            *(u64 *)(cx + 0xd8) = r[REG_R12]; *(u64 *)(cx + 0xe0) = r[REG_R13]; *(u64 *)(cx + 0xe8) = r[REG_R14]; *(u64 *)(cx + 0xf0) = r[REG_R15]; }
+        if ((fl & 0x100004) == 0x100004) { *(u16 *)(cx + 0x3a) = 0x2b; *(u16 *)(cx + 0x3c) = 0x2b; *(u16 *)(cx + 0x3e) = 0x53; *(u16 *)(cx + 0x40) = 0x2b; }   /* CONTEXT_SEGMENTS */
+        if ((fl & 0x100008) == 0x100008) { *(u32 *)(cx + 0x34) = 0x1f80; *(u16 *)(cx + 0x100) = 0x27f; *(u32 *)(cx + 0x118) = 0x1f80; *(u32 *)(cx + 0x11c) = 0xffff; }   /* CONTEXT_FLOATING_POINT: MxCsr + the XSAVE legacy header */
+        if ((fl & 0x100010) == 0x100010) memset(cx + 0x48, 0, 0x30);                         /* CONTEXT_DEBUG_REGISTERS: Dr0-3, Dr6, Dr7 all clear */
+        if (getenv("NT_CTXTRACE")) fprintf(stderr, "[ctx] GetContext h=%#llx tgt=%u flags=%#x rip=%#llx rsp=%#llx\n", (unsigned long long)UA(0), u ? u->tid : ut_cur_tid(), fl, r ? (unsigned long long)r[REG_RIP] : 0ULL, r ? (unsigned long long)r[REG_RSP] : 0ULL);
+        return ST_OK; }
     if (!strcmp(name, "NtOpenThread")) {
         struct objattr *dummy = (struct objattr *)UA(2); (void)dummy; u64 *cid = (u64 *)UA(3); if (!cid || !nuthreads) { *handled = 0; return 0; }
         struct uthread *u = ut_by_tid((u32)cid[1]); if (!u) return (NTSTATUS)0xC000000B; int hi = h_alloc(H_THREAD); htab[hi].attrs = 0x55544852; htab[hi].base = (u8 *)u; htab[hi].ctl = -1; htab[hi].fd = -1; *(u64 *)UA(0) = I2H(hi); return ST_OK; }
@@ -562,11 +661,17 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
     if (!strcmp(name, "NtDelayExecution")) {
         if (!ut_multi()) { *handled = 0; return 0; }
         i64p tmo = (i64p)UA(1); i64 deadline; int timed = tmo_deadline(tmo, &deadline);
+        static int nl = -1; if (nl < 0) nl = getenv("NT_NANOLOG") != NULL;
+        if (nl && tmo && *tmo != 0) { i64 t0 = ntk_now100(); NTSTATUS rs = ST_OK; if (timed && deadline <= t0) ut_yield();
+            else for (i64 bo = 0; !timed || ntk_now100() < deadline; ) { if (apc_alertable && apc_pending(ut_cur_tid())) { rs = (NTSTATUS)0xC0; break; }
+                aud_poll(); ntk_watch_reset(); if (apc_alertable) ntk_watch(&apc_kick_word); bo = 1000000; ut_sleep_bo(&bo, timed, deadline, 0); }
+            fprintf(stderr, "[nano] delay tid=%ld req=%lld elapsed=%lld st=%#x\n", (long)syscall(SYS_gettid), (long long)*tmo, (long long)(ntk_now100() - t0), rs); return rs; }
         if (timed && deadline <= ntk_now100()) { ut_yield(); return ST_OK; }           /* Sleep(0) */
-        for (i64 bo = 0; !timed || ntk_now100() < deadline; ) { aud_poll(); ntk_watch_reset(); bo = 1000000; ut_sleep_bo(&bo, timed, deadline, 0); } return ST_OK; }
+        for (i64 bo = 0; !timed || ntk_now100() < deadline; ) { if (apc_alertable && apc_pending(ut_cur_tid())) return (NTSTATUS)0xC0;
+            aud_poll(); ntk_watch_reset(); if (apc_alertable) ntk_watch(&apc_kick_word); bo = 1000000; ut_sleep_bo(&bo, timed, deadline, 0); } return ST_OK; }
     if (!strcmp(name, "NtWaitForSingleObject") || !strcmp(name, "NtWaitForMultipleObjects")) {
         int multi = !strcmp(name, "NtWaitForMultipleObjects");
-        if (!ut_multi()) { u32 n = multi ? (u32)UA(0) : 1; u64 *hs = multi ? (u64 *)UA(1) : &UA(0); int need = 0; for (u32 k = 0; k < n; k++) { struct handle *h = h_get(hs[k]); if (h && (h->type == H_MUTANT || (h->type == H_THREAD && h->attrs == 0x55544852) || ktmr_of(h))) need = 1; } if (afd_pending()) need = 1; if (!need) { *handled = 0; return 0; } }
+        if (!ut_multi()) { u32 n = multi ? (u32)UA(0) : 1; u64 *hs = multi ? (u64 *)UA(1) : &UA(0); int need = 0; for (u32 k = 0; k < n; k++) { struct handle *h = h_get(hs[k]); if (h && (h->type == H_MUTANT || (h->type == H_THREAD && h->attrs == 0x55544852) || ktmr_of(h) || (h->type == H_FILE && pio_file_busy(h)))) need = 1; } if (afd_pending()) need = 1; if (!need) { *handled = 0; return 0; } }
         u32 cnt = multi ? (u32)UA(0) : 1; u64 *hs = multi ? (u64 *)UA(1) : &UA(0); int any = multi ? ((u32)UA(2) == 1) : 1; i64p tmo = (i64p)(multi ? UA(4) : UA(2));
         return ut_wait(cnt, hs, any, tmo); }
     if (!strcmp(name, "NtCreateTimer")) {   /* NtCreateTimer(PHANDLE, Access, OA, TimerType 0=notification 1=synchronization); NtCreateTimer2 stays unimplemented (kernelbase falls back to this) */
@@ -578,7 +683,7 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
         struct ktmr *t = ktmr_of(h_get(UA(0))); if (!t) return ST_INVALID_HANDLE; i64 due; i64 per;
         if (!strcmp(name, "NtSetTimerEx")) { if ((u32)UA(1) != 0) return ST_INVALID_PARAM; u8 *in = (u8 *)UA(2); due = *(i64 *)in; per = (i64)*(u32 *)(in + 0x20) * 10000; if (*(u64 *)(in + 0x28)) *(u8 *)*(u64 *)(in + 0x28) = (u8)t->signaled; }
         else { due = *(i64 *)UA(1); per = (i64)(i32)UA(5) * 10000; if (UA(6)) *(u8 *)UA(6) = (u8)t->signaled; }
-        i64 now = ntk_now100(); t->due = due < 0 ? now - due : now + (due - (i64)filetime_now()); t->period = per > 0 ? per : 0; t->signaled = 0; t->armed = 1; ktmr_poll(t); ntk_kick(t); return ST_OK; }
+        i64 now = ntk_now100(); t->due = due < 0 ? now - due : now + (due - (i64)filetime_now()); if (t->due < now) t->due = now; t->period = per > 0 ? per : 0; t->signaled = 0; t->armed = 1; ktmr_poll(t); ntk_kick(t); return ST_OK; }
     if (!strcmp(name, "NtCancelTimer")) {
         struct ktmr *t = ktmr_of(h_get(UA(0))); if (!t) return ST_INVALID_HANDLE; if (UA(1)) *(u8 *)UA(1) = (u8)ktmr_poll(t); t->armed = 0; return ST_OK; }
     if (!strcmp(name, "NtQueryTimer")) {   /* TimerBasicInformation {LARGE_INTEGER RemainingTime; BOOLEAN TimerState} */
@@ -606,20 +711,44 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
 
 /* Asynchronous named-pipe I/O: reads on overlapped pipe handles with no data pending are queued and completed from pio_poll (called in every wait loop);
    completions signal the OVERLAPPED event and post a packet to the handle's linked I/O completion port. */
-struct pio { int used, fd; struct handle *h; u64 evt, ctx, iosb; u8 *buf; u32 len; };
+struct pio { int used, fd; struct handle *h; u64 evt, ctx, iosb; u8 *buf; u32 len; int accept; };   /* accept: a pending FSCTL_PIPE_LISTEN on a cross-process instance (xpl) */
 static struct pio pios[64];
+/* A file object is unsignaled while an I/O issued on it without an event is pending (NT resets it at I/O start, sets it on completion).
+   kernel32 ReadFile on an overlapped handle with lpOverlapped = NULL gets STATUS_PENDING and then waits on the file handle before reading
+   the IOSB; returning at once left the IOSB holding garbage (under WoW64 the 32-bit block is untouched until completion): Chromium's mojo
+   broker read in the CEF children got a bogus byte count -> "Invalid broker message" CHECK (libcef+0x35b4bd). */
+static int pio_file_busy(struct handle *h)
+{
+    for (int i = 0; i < 64; i++) if (pios[i].used && !pios[i].evt && pios[i].fd == h->fd && pios[i].h->fd == pios[i].fd) return 1;
+    return 0;
+}
 static void pio_complete(struct handle *h, u64 evt, u64 ctx, NTSTATUS st, u64 info)
 {
     struct handle *e = evt ? h_get(evt) : NULL; if (e && e->type == H_EVENT) { *ev_sig(e) = 1; ntk_kick(ev_sig(e)); }
     if (h->iocp && h->async && !(evt & 1)) { struct iocp *p = iocp_of(h_get(h->iocp)); if (p) iocp_push(p, h->iocp_key, ctx, (u32)st, info); }
 }
+static int pio_mkaccept;
 static int pio_queue(struct handle *h, u64 evt, u64 ctx, u64 iosb, u8 *buf, u32 len)
 {
     for (int i = 0; i < 64; i++) if (!pios[i].used) {
-        iosb = iosb_async(iosb); pios[i] = (struct pio){ 1, h->fd, h, evt, ctx, iosb, buf, len };
+        iosb = iosb_async(iosb); pios[i] = (struct pio){ 1, h->fd, h, evt, ctx, iosb, buf, len, pio_mkaccept };
         struct handle *e = evt ? h_get(evt) : NULL; if (e && e->type == H_EVENT) *ev_sig(e) = 0;
         put_iosb(iosb, 0x103, 0); pio_dirty = 1; ntk_kick_poller(); return 0x103; }
     return ST_NO_MEMORY;
+}
+static int pio_queue_accept(struct handle *h, u64 evt, u64 ctx, u64 iosb)
+{
+    pio_mkaccept = 1; int r = pio_queue(h, evt, ctx, iosb, NULL, 0); pio_mkaccept = 0; return r;
+}
+static void pio_accept_done(struct pio *p)
+{
+    PTR("pio listen done %s iocp=%#llx evt=%#llx\n", p->h->path, (unsigned long long)p->h->iocp, (unsigned long long)p->evt);
+    put_iosb(p->iosb, 0, 0); p->used = 0; pio_complete(p->h, p->evt, p->ctx, 0, 0);
+}
+/* a local client took instance h's in-process end: its pending listen completes */
+static void pio_listen_done(struct handle *h)
+{
+    for (int i = 0; i < 64; i++) if (pios[i].used && pios[i].accept && pios[i].h == h) pio_accept_done(&pios[i]);
 }
 /* NtClose / NtCancelIoFile[Ex]: like Windows, every pending read on the handle (or just the one whose IO_STATUS_BLOCK is iosb) completes with STATUS_CANCELLED,
    signalling its event and posting its packet. Chromium's ChannelWin::Close closes the pipe and then blocks in GetQueuedCompletionStatus until the pending
@@ -636,7 +765,7 @@ static int pio_cancel(struct handle *h, u64 iosb)
 /* the fds of the queued reads, for ntk_sleep's poller */
 static int pio_pollfds(struct pollfd *pf, int max)
 {
-    int n = 0; for (int i = 0; i < 64 && n < max; i++) if (pios[i].used) pf[n++] = (struct pollfd){ pios[i].fd, POLLIN, 0 };
+    int n = 0; for (int i = 0; i < 64 && n < max; i++) if (pios[i].used) pf[n++] = (struct pollfd){ pios[i].accept && pios[i].h->xpl > 0 && pios[i].h->xpl <= 64 ? xpls[pios[i].h->xpl - 1].lfd : pios[i].fd, POLLIN, 0 };
     return n;
 }
 /* with a poller watching the queued reads' fds (ntk_sleep), only poll them when it saw one ready, a read was queued, or on a coarse tick */
@@ -648,10 +777,14 @@ static void pio_poll(void)
     for (int i = 0; i < 64; i++) if (pios[i].used) {
         struct pio *p = &pios[i];
         if (p->h->type != H_FILE || p->h->fd != p->fd) { p->used = 0; continue; }
+        if (p->accept) { if (p->h->xpl <= 0 || p->h->xpl > 64 || !xpls[p->h->xpl - 1].used) { p->used = 0; continue; }
+            if (xpl_slot((int)(p->h - htab)) < 0 || xpl_take(p->h)) { pio_accept_done(p); continue; }
+            pf[n] = (struct pollfd){ xpls[p->h->xpl - 1].lfd, POLLIN, 0 }; idx[n++] = i; continue; }
         pf[n] = (struct pollfd){ p->fd, POLLIN, 0 }; idx[n++] = i; }
     if (!n || poll(pf, n, 0) <= 0) return;
     for (int k = 0; k < n; k++) if (pf[k].revents) {
         struct pio *p = &pios[idx[k]]; if (!p->used || p->h->type != H_FILE || p->h->fd != p->fd) continue;
+        if (p->accept) { if (xpl_take(p->h)) pio_accept_done(p); continue; }
         ssize_t n = read(p->fd, p->buf, p->len); NTSTATUS st = n > 0 ? 0 : (NTSTATUS)0xC000014B;
         PTR("pio done fd=%d len=%u n=%zd async=%d iocp=%#llx evt=%#llx\n", p->fd, p->len, n, p->h->async, (unsigned long long)p->h->iocp, (unsigned long long)p->evt);
         put_iosb(p->iosb, st, n > 0 ? n : 0); p->used = 0; pio_complete(p->h, p->evt, p->ctx, st, n > 0 ? n : 0);

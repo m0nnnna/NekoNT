@@ -1,0 +1,374 @@
+#include "backend.h"
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QDirIterator>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QStandardPaths>
+#include <QDateTime>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QUuid>
+#include <QThread>
+#include <QTimer>
+#include <QPointer>
+#include <QtEndian>
+
+static QString dataHome() { return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/nekont"; }
+static QString stateHome() { return QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) + "/nekont"; }
+
+Backend::Backend(QObject *p) : QObject(p) {
+    m_settings = {{"gpu", true}, {"dxvk", false}, {"audio", true}, {"seamless", true},
+                  {"relmouse", true}, {"debug", false}, {"hostDrives", true}, {"extraEnv", QString()}};
+    load();
+    m_scanTimer = new QTimer(this); m_scanTimer->setInterval(3000);
+    connect(m_scanTimer, &QTimer::timeout, this, [this] { scanShortcuts(); });
+    scanShortcuts();
+    if (!runtimeReady()) setStatus(tr("Runtime not found next to the manager. Reinstall nekoNT."));
+}
+
+QString Backend::binDir() const {
+    QString e = qEnvironmentVariable("NEKONT_BIN");
+    return e.isEmpty() ? QCoreApplication::applicationDirPath() : e;
+}
+QString Backend::runtimeDir() const {
+    QString e = qEnvironmentVariable("NEKONT_RUNTIME");
+    if (!e.isEmpty()) return e;
+    return QDir(binDir() + "/../share/nekont/runtime").absolutePath();
+}
+QString Backend::prefixDir() const { return dataHome() + "/prefix"; }
+QString Backend::logDir() const { return stateHome() + "/logs"; }
+bool Backend::runtimeReady() const {
+    return QFileInfo::exists(binDir() + "/ntlayer") && QFileInfo(runtimeDir() + "/c").isDir();
+}
+
+void Backend::setStatus(const QString &s) { m_status = s; emit statusChanged(); }
+
+void Backend::load() {
+    QFile f(dataHome() + "/library.json");
+    if (f.open(QIODevice::ReadOnly)) {
+        auto o = QJsonDocument::fromJson(f.readAll()).object();
+        m_apps = o["apps"].toArray().toVariantList();
+        for (const auto &v : o["dismissed"].toArray()) m_dismissed << v.toString();
+        const QJsonObject st = o["settings"].toObject();
+        for (auto it = st.begin(); it != st.end(); ++it)
+            m_settings[it.key()] = it.value().toVariant();
+    }
+    QFile c(QDir(binDir() + "/../share/nekont").absoluteFilePath("catalog.json"));
+    if (!c.exists()) c.setFileName(QCoreApplication::applicationDirPath() + "/catalog.json");
+    if (c.open(QIODevice::ReadOnly)) m_catalog = QJsonDocument::fromJson(c.readAll()).array().toVariantList();
+}
+void Backend::save() {
+    QDir().mkpath(dataHome());
+    QFile f(dataHome() + "/library.json");
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+    f.write(QJsonDocument(QJsonObject{{"apps", QJsonArray::fromVariantList(m_apps)},
+                                      {"settings", QJsonObject::fromVariantMap(m_settings)},
+                                      {"dismissed", QJsonArray::fromStringList(m_dismissed)}}).toJson());
+}
+
+QVariantMap *Backend::find(const QString &id) { return nullptr; }
+
+// "C:\a\b" -> host path under prefix/c, matching each component case-insensitively (NT paths are). Empty if missing.
+static QString resolveCI(const QString &root, QString nt) {
+    nt.replace('/', '\\');
+    if (nt.size() < 2 || nt[1] != ':' || nt[0].toUpper() != 'C') return QString();
+    QString cur = root;
+    for (const QString &c : nt.mid(2).split('\\', Qt::SkipEmptyParts)) {
+        if (QFileInfo::exists(cur + "/" + c)) { cur += "/" + c; continue; }
+        bool hit = false;
+        for (const QString &e : QDir(cur).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System))
+            if (!e.compare(c, Qt::CaseInsensitive)) { cur += "/" + e; hit = true; break; }
+        if (!hit) return QString();
+    }
+    return cur;
+}
+
+// Copy the shipped runtime into the user's prefix on first use (reflink/hardlink where possible).
+bool Backend::ensurePrefix() {
+    if (QFileInfo(prefixDir() + "/c").isDir()) { topUpPrefix(); return true; }
+    if (!runtimeReady()) { setStatus(tr("Runtime missing.")); return false; }
+    setStatus(tr("Creating your Windows environment (first run only)..."));
+    QDir().mkpath(dataHome());
+    QProcess cp;
+    cp.start("cp", {"-a", "--reflink=auto", runtimeDir(), prefixDir()});
+    if (!cp.waitForFinished(-1) || cp.exitCode() != 0) {
+        setStatus(tr("Could not create the environment: %1").arg(QString::fromLocal8Bit(cp.readAllStandardError())));
+        return false;
+    }
+    return true;
+}
+// Files the release provisions into the runtime after the fact (runtime/provisioned.txt, e.g. the VC++ runtime from
+// manager/tools/vcrt-provision.sh) are copied into prefixes created by older releases. Never overwrites: a file the user or an
+// installer put there wins.
+void Backend::topUpPrefix() {
+    QFile m(runtimeDir() + "/provisioned.txt");
+    if (!m.open(QIODevice::ReadOnly)) return;
+    const QString pc = prefixDir() + "/c";
+    int n = 0;
+    for (const QByteArray &ln : m.readAll().split('\n')) {
+        const QString rel = QString::fromUtf8(ln).trimmed();
+        if (!rel.startsWith("c/") || rel.contains("..")) continue;
+        const QString src = runtimeDir() + "/" + rel;
+        if (!QFileInfo(src).isFile()) continue;
+        const QString win = "C:" + rel.mid(1).replace('/', '\\');
+        if (!resolveCI(pc, win).isEmpty()) continue;                    // already there (any case)
+        const QString dirWin = win.left(win.lastIndexOf('\\'));
+        const QString dir = resolveCI(pc, dirWin);
+        if (dir.isEmpty()) continue;                                    // the prefix lacks the folder; leave it alone
+        if (QFile::copy(src, dir + "/" + QFileInfo(rel).fileName())) n++;
+    }
+    if (n) setStatus(tr("Added %1 runtime files to your Windows environment.").arg(n));
+}
+void Backend::resetPrefix() {
+    if (!m_procs.isEmpty()) { setStatus(tr("Close running apps first.")); return; }
+    QDir(prefixDir()).removeRecursively();
+    m_apps.erase(std::remove_if(m_apps.begin(), m_apps.end(), [](const QVariant &v) { return v.toMap()["kind"] == "installed"; }), m_apps.end());
+    m_dismissed.clear();
+    save(); emit appsChanged(); setStatus(tr("Environment reset."));
+}
+
+QProcessEnvironment Backend::buildEnv(const QVariantMap &app) const {
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert("NT_WIN32K", "1"); env.insert("NT_W32K_SESSION", "1");
+    env.insert("NT_PRESENT", "1"); env.insert("NT_VIEWER", binDir());
+    if (!m_settings["debug"].toBool()) env.insert("NT_QUIET", "1");
+    else env.insert("NT_SLOWCALL", "500");
+    auto opt = [&](const char *k) { return app.contains(k) ? app[k].toBool() : m_settings[k].toBool(); };
+    if (opt("gpu")) env.insert("NT_GPU", "1");
+    if (opt("gpu") && opt("dxvk")) env.insert("NT_DXVK", "1");
+    if (!m_settings["audio"].toBool()) env.insert("NT_AUDIO", "none");
+    if (!m_settings["relmouse"].toBool()) env.insert("NT_RELMOUSE", "0");
+    if (!m_settings["seamless"].toBool()) env.insert("NT_VIEW_DESKTOP", "1");
+    if (app["kind"] == "portable") env.insert("NT_DRIVE_D", app["hostDir"].toString());
+    if (!m_settings["hostDrives"].toBool()) env.insert("NT_HOSTDRIVES", "0");   // else Z: = host / plus E:.. for mounted disks (prefix/dosdevices)
+    if (app.contains("cwd") && !app["cwd"].toString().isEmpty()) env.insert("NT_CWD", app["cwd"].toString());
+    // "KEY=VALUE" lines, global then per-app
+    for (const QString &blk : {m_settings["extraEnv"].toString(), app["env"].toString()})
+        for (const QString &l : blk.split('\n', Qt::SkipEmptyParts)) {
+            int i = l.indexOf('=');
+            if (i > 0 && l.startsWith("NT")) env.insert(l.left(i).trimmed(), l.mid(i + 1).trimmed());
+        }
+    return env;
+}
+
+QSet<QString> Backend::scanExes() const {
+    QSet<QString> r; QString root = prefixDir() + "/c";
+    QDirIterator it(root, {"*.exe", "*.EXE"}, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        QString p = it.next();
+        if (p.mid(root.size()).startsWith("/windows/", Qt::CaseInsensitive)) continue;
+        r.insert("C:" + p.mid(root.size()).replace('/', '\\'));
+    }
+    return r;
+}
+
+// Minimal [MS-SHLLINK] reader: target path (LinkInfo local base path + suffix, else the env-var block), working dir, arguments.
+struct Lnk { QString target, workDir, args; };
+static bool parseLnk(const QString &file, Lnk &out) {
+    QFile f(file); if (!f.open(QIODevice::ReadOnly) || f.size() > (1 << 20)) return false;
+    const QByteArray b = f.readAll(); const int n = b.size();
+    const uchar *d = reinterpret_cast<const uchar *>(b.constData());
+    auto u16 = [&](int o) -> quint32 { return o >= 0 && o + 2 <= n ? qFromLittleEndian<quint16>(d + o) : 0; };
+    auto u32 = [&](int o) -> quint32 { return o >= 0 && o + 4 <= n ? qFromLittleEndian<quint32>(d + o) : 0; };
+    auto cstrA = [&](int o) { QByteArray r; while (o >= 0 && o < n && d[o]) r += char(d[o++]); return QString::fromLocal8Bit(r); };
+    auto cstrW = [&](int o) { QString r; while (o >= 0 && o + 2 <= n && u16(o)) { r += QChar(char16_t(u16(o))); o += 2; } return r; };
+    if (n < 0x4C || u32(0) != 0x4C) return false;
+    const quint32 fl = u32(0x14); int off = 0x4C;
+    if (fl & 0x1) off += 2 + int(u16(off));                             // LinkTargetIDList
+    if (fl & 0x2) {                                                       // LinkInfo
+        const int li = off; const quint32 sz = u32(li), hs = u32(li + 4), lf = u32(li + 8);
+        if (lf & 1) {
+            if (hs >= 0x24 && u32(li + 0x1C)) out.target = cstrW(li + int(u32(li + 0x1C))) + cstrW(li + int(u32(li + 0x20)));
+            else out.target = cstrA(li + int(u32(li + 0x10))) + cstrA(li + int(u32(li + 0x18)));
+        }
+        off += int(sz);
+    }
+    const bool uni = fl & 0x80;
+    auto sdata = [&]() { const int cnt = int(u16(off)); off += 2; QString r;
+        for (int i = 0; i < cnt && off < n; i++) { r += uni ? QChar(char16_t(u16(off))) : QChar(d[off]); off += uni ? 2 : 1; }
+        return r; };
+    QString relPath;
+    if (fl & 0x04) sdata();                                               // Name
+    if (fl & 0x08) relPath = sdata();
+    if (fl & 0x10) out.workDir = sdata();
+    if (fl & 0x20) out.args = sdata();
+    if (fl & 0x40) sdata();                                               // IconLocation
+    if (out.target.isEmpty() && (fl & 0x200))                             // EnvironmentVariableDataBlock
+        for (int o = off; o + 8 <= n; ) { const quint32 sz = u32(o); if (sz < 8) break;
+            if (u32(o + 4) == 0xA0000001 && sz >= 0x314) { out.target = cstrW(o + 0x10C); if (out.target.isEmpty()) out.target = cstrA(o + 8); break; }
+            o += int(sz); }
+    static const QList<QPair<QString, QString>> env{{"%ProgramFiles(x86)%", "C:\\Program Files (x86)"}, {"%ProgramFiles%", "C:\\Program Files"},
+        {"%ProgramData%", "C:\\ProgramData"}, {"%SystemDrive%", "C:"}, {"%SystemRoot%", "C:\\Windows"}, {"%windir%", "C:\\Windows"}};
+    for (QString *s : {&out.target, &out.workDir})
+        for (const auto &e : env) s->replace(e.first, e.second, Qt::CaseInsensitive);
+    out.target.replace('/', '\\'); out.workDir.replace('/', '\\');
+    if (out.target.isEmpty() && !relPath.isEmpty()) out.target = relPath; // resolved against the .lnk folder by the caller
+    return !out.target.isEmpty();
+}
+
+// Installers announce what they installed with shortcuts. Every shortcut in the prefix's Start Menu / Desktop folders that is not
+// one the runtime shipped, and points at an existing non-system .exe, becomes an "installed" app (once; removing it sticks).
+int Backend::scanShortcuts() {
+    const QString root = prefixDir() + "/c", rt = runtimeDir() + "/c";
+    if (!QFileInfo(root).isDir() || !QFileInfo(rt).isDir()) return 0;   // need the runtime to tell shipped shortcuts apart
+    QStringList dirs;
+    if (QString p = resolveCI(root, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"); !p.isEmpty()) dirs << p;
+    if (QString u = resolveCI(root, "C:\\Users"); !u.isEmpty())
+        for (const QString &usr : QDir(u).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden)) {
+            const QString un = "C:\\Users\\" + usr;
+            for (const char *sub : {"\\Desktop", "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"})
+                if (QString p = resolveCI(root, un + sub); !p.isEmpty()) dirs << p;
+        }
+    QSet<QString> have(m_dismissed.begin(), m_dismissed.end());
+    for (const auto &e : m_apps) have.insert(e.toMap()["exe"].toString().toLower());
+    int added = 0; QStringList names;
+    for (const QString &dir : dirs) {
+        QDirIterator it(dir, {"*.lnk", "*.LNK"}, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString lp = it.next(), rel = lp.mid(root.size());
+            if (QFileInfo::exists(rt + rel)) continue;                      // shipped with the runtime (LiberNT tools)
+            const QString name = QFileInfo(lp).completeBaseName();
+            if (name.contains("uninst", Qt::CaseInsensitive)) continue;
+            Lnk l; if (!parseLnk(lp, l)) continue;
+            if (l.target.size() < 2 || l.target[1] != ':') {               // relative target: against the .lnk's folder
+                QString ntDir = "C:" + QFileInfo(rel).path(); ntDir.replace('/', '\\');
+                l.target = ntDir + "\\" + l.target;
+            }
+            QString exe = QDir::cleanPath(l.target.replace('\\', '/')).replace('/', '\\');
+            if (!exe.endsWith(".exe", Qt::CaseInsensitive) || exe.startsWith("C:\\Windows\\", Qt::CaseInsensitive)) continue;
+            if (exe.mid(exe.lastIndexOf(QChar(0x5c)) + 1).contains("uninst", Qt::CaseInsensitive)) continue;
+            const QString host = resolveCI(root, exe); if (host.isEmpty()) continue;
+            exe = "C:" + host.mid(root.size()).replace('/', '\\');           // on-disk spelling
+            if (have.contains(exe.toLower())) continue;
+            have.insert(exe.toLower());
+            QString cwd = l.workDir; while (cwd.endsWith('\\') && cwd.size() > 3) cwd.chop(1);
+            if (cwd.isEmpty() || resolveCI(root, cwd).isEmpty()) cwd = exe.left(exe.lastIndexOf('\\'));
+            QVariantMap a{{"id", QUuid::createUuid().toString(QUuid::Id128).left(8)}, {"name", name},
+                          {"kind", "installed"}, {"exe", exe}, {"cwd", cwd}, {"auto", true}};
+            if (!l.args.trimmed().isEmpty()) a["args"] = l.args.trimmed();
+            m_apps << a; names << name; added++;
+        }
+    }
+    if (added) { save(); emit appsChanged(); setStatus(tr("Added to Your apps: %1").arg(names.join(", "))); }
+    return added;
+}
+
+void Backend::runNt(const QString &id, const QString &ntExe, const QString &args, const QVariantMap &app, bool installer) {
+    if (!ensurePrefix()) return;
+    if (m_procs.contains(id)) { setStatus(tr("Already running.")); return; }
+    QDir().mkpath(logDir());
+    auto *p = new QProcess(this);
+    p->setProcessEnvironment(buildEnv(app));
+    p->setWorkingDirectory(binDir());               // ntlayer looks for ntgpu beside itself
+    QString log = logDir() + "/" + id + ".log";
+    p->setStandardOutputFile(log); p->setStandardErrorFile(log, QIODevice::Append);
+    QStringList a{prefixDir(), ntExe}; if (!args.isEmpty()) a << args.split(' ', Qt::SkipEmptyParts);
+    m_procs[id] = p;
+    if (installer) { m_before = scanExes(); m_busy = true; emit busyChanged(); m_scanTimer->start(); }
+    connect(p, &QProcess::finished, this, [=](int code, QProcess::ExitStatus) {
+        m_procs.remove(id); p->deleteLater();
+        if (installer) m_scanTimer->stop();
+        const int found = scanShortcuts();
+        if (installer) {
+            m_newExes = (scanExes() - m_before).values();
+            m_newExes.sort(); m_busy = false; emit busyChanged();
+            emit installFinished(m_newExes);
+            if (!found) setStatus(tr("Installer finished (%1 new programs found).").arg(m_newExes.size()));
+        } else if (!found) setStatus(code == 0 ? tr("Closed.") : tr("Exited with code %1. See Diagnostics for the log.").arg(code));
+        emit appExited(id, code); emit appsChanged();
+    });
+    p->start(binDir() + "/ntlayer", a);
+    setStatus(tr("Running..."));
+    emit appsChanged();
+}
+
+void Backend::installExe(const QString &setupPath) {
+    // The installer sees the host folder as D: so it can read sibling files (.msi, data cabs).
+    QFileInfo fi(setupPath);
+    QVariantMap app{{"kind", "portable"}, {"hostDir", fi.absolutePath()}, {"cwd", "D:\\"}};
+    runNt("installer", "D:\\" + fi.fileName(), "", app, true);
+}
+void Backend::addPortable(const QString &exePath, const QString &name) {
+    QFileInfo fi(exePath);
+    QVariantMap a{{"id", QUuid::createUuid().toString(QUuid::Id128).left(8)}, {"name", name.isEmpty() ? fi.completeBaseName() : name},
+                  {"kind", "portable"}, {"hostDir", fi.absolutePath()}, {"exe", "D:\\" + fi.fileName()}, {"cwd", "D:\\"}};
+    m_apps << a; save(); emit appsChanged();
+}
+void Backend::addInstalled(const QString &ntPath, const QString &name) {
+    QString base = ntPath.mid(ntPath.lastIndexOf('\\') + 1); base.chop(4);
+    int i = ntPath.lastIndexOf('\\');
+    QVariantMap a{{"id", QUuid::createUuid().toString(QUuid::Id128).left(8)}, {"name", name.isEmpty() ? base : name},
+                  {"kind", "installed"}, {"exe", ntPath}, {"cwd", ntPath.left(i)}};
+    m_dismissed.removeAll(ntPath.toLower());
+    m_apps << a; save(); emit appsChanged();
+}
+void Backend::removeApp(const QString &id) {
+    for (int i = 0; i < m_apps.size(); ++i) if (m_apps[i].toMap()["id"] == id) {
+        const auto m = m_apps[i].toMap();
+        if (m["kind"] == "installed") m_dismissed << m["exe"].toString().toLower();   // don't re-add it from its shortcut
+        m_apps.removeAt(i); break; }
+    save(); emit appsChanged();
+}
+void Backend::setAppOption(const QString &id, const QString &key, const QVariant &v) {
+    for (auto &e : m_apps) { auto m = e.toMap(); if (m["id"] == id) { m[key] = v; e = m; } }
+    save(); emit appsChanged();
+}
+void Backend::launch(const QString &id) {
+    for (const auto &e : m_apps) { auto m = e.toMap();
+        if (m["id"] == id) { runNt(id, m["exe"].toString(), m["args"].toString(), m, false); return; } }
+}
+// SIGTERM is graceful: ntlayer posts WM_CLOSE to the app's top-level windows so it can flush its settings (CEF profile,
+// registry), and exits hard itself after NT_TERM_GRACE (8 s). Kill only if it is still around well after that.
+void Backend::stop(const QString &id) {
+    auto *p = m_procs.value(id); if (!p) return;
+    p->terminate();
+    QPointer<QProcess> w(p);
+    QTimer::singleShot(15000, this, [w] { if (w && w->state() != QProcess::NotRunning) w->kill(); });
+}
+
+QString Backend::logTail(const QString &id, int lines) const {
+    QFile f(logDir() + "/" + id + ".log");
+    if (!f.open(QIODevice::ReadOnly)) return QString();
+    f.seek(qMax<qint64>(0, f.size() - 64 * 1024));
+    auto l = QString::fromUtf8(f.readAll()).split('\n');
+    return l.mid(qMax(0, l.size() - lines)).join('\n');
+}
+void Backend::openLogs() const { QDir().mkpath(logDir()); QDesktopServices::openUrl(QUrl::fromLocalFile(logDir())); }
+// Drive letters are symlinks prefix/dosdevices/<l>: -> host dir (z: -> / by default); add, retarget or delete them there.
+void Backend::openDrives() const {
+    QString d = prefixDir() + "/dosdevices";
+    if (!QFileInfo(d).isDir()) { QDir().mkpath(d); QFile::link("/", d + "/z:"); }   // what ntlayer seeds a new dosdevices with
+    QDesktopServices::openUrl(QUrl::fromLocalFile(d));
+}
+QString Backend::localPath(const QString &u) const { return QUrl(u).toLocalFile(); }
+
+void Backend::setSetting(const QString &k, const QVariant &v) { m_settings[k] = v; save(); emit settingsChanged(); }
+
+QVariantList Backend::runChecks() const {
+    QVariantList r;
+    auto add = [&](const QString &n, bool ok, const QString &d) { r << QVariantMap{{"name", n}, {"ok", ok}, {"detail", d}}; };
+    for (const char *b : {"ntlayer", "ntview-wl", "ntgpu"})
+        add(QString("Component: %1").arg(b), QFileInfo(binDir() + "/" + b).isExecutable(), binDir());
+    add("Windows runtime files", QFileInfo(runtimeDir() + "/c").isDir(), runtimeDir());
+    QFile v("/proc/version"); v.open(QIODevice::ReadOnly);
+    add("Linux kernel", true, QString::fromUtf8(v.readAll()).section(' ', 2, 2));
+    add("Wayland session", !qEnvironmentVariable("WAYLAND_DISPLAY").isEmpty(), qEnvironmentVariable("WAYLAND_DISPLAY"));
+    add("Vulkan GPU driver", QFileInfo::exists("/usr/share/vulkan/icd.d") && !QDir("/usr/share/vulkan/icd.d").isEmpty(), "needed for the GPU option");
+    add("Audio (pw-cat / aplay)", !QStandardPaths::findExecutable("pw-cat").isEmpty() || !QStandardPaths::findExecutable("aplay").isEmpty(), "");
+    return r;
+}
+
+void Backend::exportReport() {
+    QString out = QDir::homePath() + "/nekont-report-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss") + ".tar.gz";
+    QString tmp = stateHome() + "/report"; QDir(tmp).removeRecursively(); QDir().mkpath(tmp);
+    QFile f(tmp + "/checks.txt"); f.open(QIODevice::WriteOnly);
+    for (const auto &c : runChecks()) { auto m = c.toMap(); f.write(QString("%1 %2 %3\n").arg(m["ok"].toBool() ? "OK  " : "FAIL", m["name"].toString(), m["detail"].toString()).toUtf8()); }
+    f.write(QString("version %1\n").arg(NEKONT_VERSION).toUtf8()); f.close();
+    QProcess::execute("cp", {"-r", logDir(), tmp + "/logs"});
+    QProcess::execute("tar", {"-czf", out, "-C", tmp, "."});
+    emit reportReady(out); setStatus(tr("Report saved: %1").arg(out));
+}
