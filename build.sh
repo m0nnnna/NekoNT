@@ -22,7 +22,8 @@ for a in "$@"; do
 done
 cd "$ROOT"
 . ./third_party/libernt.lock
-STAMP="$LIBERNT_SHA256 ${OVERLAY_SHA256:-none}"
+# the last word changes when the tree itself needs something new (tree2: the network entries in registry.db)
+STAMP="$LIBERNT_SHA256 ${OVERLAY_SHA256:-none} tree2"
 say() { printf '== %s\n' "$*"; }   # not echo: sh's echo would cut a Windows path at \c
 
 fetch() {
@@ -34,7 +35,7 @@ fetch() {
 tree_matches() { [ -f sysroot/.nekont-image ] && [ "$(cat sysroot/.nekont-image)" = "$STAMP" ]; }
 check_tree() {
     if [ -d sysroot/c ] && [ -z "$fresh" ] && ! tree_matches; then
-        echo "build.sh: sysroot/ was not made from the image in third_party/libernt.lock (or its making did not finish)." >&2
+        echo "build.sh: sysroot/ was not made from the image in third_party/libernt.lock, an older build.sh made it, or its making did not finish." >&2
         echo "  Run ./build.sh --fresh-sysroot to make it again. That ERASES sysroot/c, with any programs installed there:" >&2
         echo "  copy what you want to keep first." >&2
         exit 1

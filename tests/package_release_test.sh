@@ -24,13 +24,14 @@ python3 - "$R" "$C/.cache/libernt/$LIBERNT_SHA256/fs" <<'PY' || exit 1
 import os, sys
 R, fs = sys.argv[1:]
 sys.path.insert(0, os.path.join(R, 'tests'))
-from win32k_syms_test import GOOD, make_pe
+from win32k_syms_test import FAKE_NET_INF, GOOD, make_pe
 def put(rel, data):
     p = os.path.join(fs, rel); os.makedirs(os.path.dirname(p), exist_ok=True); open(p, 'wb').write(data)
 for l in open(os.path.join(R, 'third_party', 'sysroot-required.txt')):
     if l.startswith('c/'): put(l.strip()[2:], b'stock')
 for h in ('system', 'software', 'default', 'sam', 'security'): put('Windows/system32/config/' + h, b'hive')
 put('Windows/system32/win32k.sys', make_pe(GOOD))
+put('Windows/inf/nettcpip.inf', FAKE_NET_INF)
 PY
 echo 'PRIVATE browser cookie' > "$C/sysroot/c/Users/Default/AppData/cookies"
 echo 'PRIVATE app' > "$C/apps/devapp/app.txt"

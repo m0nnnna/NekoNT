@@ -4,7 +4,7 @@ import os, re, subprocess, sys, tempfile, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from win32k_syms_test import GOOD, make_pe
+from win32k_syms_test import FAKE_NET_INF, GOOD, make_pe
 
 HIVES = ('system', 'software', 'default', 'sam', 'security')
 
@@ -27,6 +27,7 @@ class ImageModeTest(unittest.TestCase):
             self.put('Windows/system32/config/' + h, b'hive ' + h.encode())
         self.put('Windows/system32/ntdll.dll', b'image ntdll')
         self.put('Windows/system32/win32k.sys', make_pe(GOOD))
+        self.put('Windows/inf/nettcpip.inf', FAKE_NET_INF)
         os.makedirs(os.path.join(self.image, 'Windows', 'TEMP'))
         self.put('[SYSTEM]/metadata', b'x')
 
@@ -92,6 +93,27 @@ class ImageModeTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('c/Windows/system32/cmd.exe', r.stderr)
         self.assertTrue(os.path.exists(keep))
+
+    def test_network_providers_come_from_the_images_inf(self):
+        self.assertEqual(self.run_it().returncode, 0)
+        lines = self.read('registry.db').decode().splitlines()
+        base = '\\Registry\\Machine\\SYSTEM\\ControlSet001\\Services\\'
+        self.assertIn(base + 'Winsock2\\Parameters\\Protocol_Catalog9\t=Num_Catalog_Entries\t4\t04000000', lines)
+        self.assertIn(base + 'Winsock2\\Parameters\\Protocol_Catalog9\\Catalog_Entries\\000000000001\t=PackedCatalogItem\t3\t0102ff', lines)
+        self.assertIn(base + 'Tcpip\\Parameters\\WinSock\t=HelperDllName\t1\t' + '%SystemRoot%\\System32\\wshtcpip.dll\0'.encode('utf-16-le').hex(), lines)
+        self.assertEqual(len(lines), 3)
+
+    def test_missing_network_inf_fails(self):
+        os.remove(os.path.join(self.image, 'Windows/inf/nettcpip.inf'))
+        r = self.run_it()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('nettcpip.inf', r.stderr)
+
+    def test_inf_without_a_provider_list_fails(self):
+        self.put('Windows/inf/nettcpip.inf', '[TCPIP_AddReg_Global.NT]\r\nHKLM,"SOFTWARE\\x","y",0,"z"\r\n'.encode('utf-16'))
+        r = self.run_it()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('Catalog_Entries', r.stderr)
 
     def test_gpu_bridge_driver_is_registered_for_both_loaders(self):
         self.assertEqual(self.run_it().returncode, 0)

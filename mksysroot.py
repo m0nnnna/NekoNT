@@ -12,6 +12,7 @@ repo = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(repo, 'tools'))
 from win32k_syms import SymsError, write_syms
 import nekovk_reg
+import infreg
 
 def ci_path(base, rel):
     """base/rel, reusing whatever spelling of each part already exists (the tree is looked up without regard to case)."""
@@ -160,6 +161,17 @@ for h in ('system', 'software', 'default', 'sam', 'security'):
     if os.path.isfile(s): shutil.copyfile(s, d)
 
 nekovk_reg.write(out)   # registry entries for the GPU bridge driver
+
+# networking: Windows' setup enters the Winsock providers from nettcpip.inf, which an unconfigured image has not done, so without them
+# socket() fails. As mkreg.py did, they go in registry.db, which fills only what the hives lack. (A LiberNT build form tree gets
+# registry.db from mkreg.py.)
+if image:
+    inf = ci_path(root, 'Windows/inf/nettcpip.inf')
+    if not os.path.isfile(inf): sys.exit(f'{inf}: missing; networking cannot be set up without it')
+    net, _ = infreg.entries(inf)
+    if not any('\\Catalog_Entries\\' in e[0] for e in net): sys.exit(f'{inf}: no Winsock Catalog_Entries in it; its format may have changed')
+    with open(os.path.join(out, 'registry.db'), 'w') as f:
+        f.writelines(infreg.lines(net))
 
 # the win32k.sys addresses ntlayer calls directly, read from this tree's own copy (tools/win32k_syms.py)
 syms = os.path.join(out, 'win32k.syms')

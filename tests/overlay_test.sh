@@ -13,7 +13,7 @@ python3 - "$R" "$T" <<'EOF' || exit 1
 import os, sys, zipfile
 R, T = sys.argv[1:]
 sys.path.insert(0, os.path.join(R, 'tests'))
-from win32k_syms_test import GOOD, make_pe
+from win32k_syms_test import FAKE_NET_INF, GOOD, make_pe
 def put(rel, data):
     p = os.path.join(T, 'image', rel)
     os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -22,6 +22,7 @@ for l in open(os.path.join(R, 'third_party', 'sysroot-required.txt')):
     if l.startswith('c/'): put(l.strip()[2:], b'stock')
 for h in ('system', 'software', 'default', 'sam', 'security'): put('Windows/system32/config/' + h, b'hive')
 put('Windows/system32/win32k.sys', make_pe(GOOD))
+put('Windows/inf/nettcpip.inf', FAKE_NET_INF)
 with zipfile.ZipFile(os.path.join(T, 'overlay.zip'), 'w') as z:
     z.writestr('Windows/system32/ntdll.dll', 'patched 64')
     z.writestr('Windows/SysWOW64/kernel32.dll', 'patched 32')

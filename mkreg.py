@@ -7,99 +7,18 @@ CurrentControlSet is written as ControlSet001 (ntlayer aliases the two at run ti
 import re, sys, os
 bd = sys.argv[1] if len(sys.argv) > 1 else '/home/mino/src/LiberNT/boot/bootdata'
 out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sysroot', 'registry.db')
-ROOT = {'HKLM': '\\Registry\\Machine', 'HKEY_LOCAL_MACHINE': '\\Registry\\Machine', 'HKCU': '\\Registry\\User\\.Default', 'HKEY_CURRENT_USER': '\\Registry\\User\\.Default',
-        'HKCR': '\\Registry\\Machine\\Software\\Classes', 'HKEY_CLASSES_ROOT': '\\Registry\\Machine\\Software\\Classes', 'HKU': '\\Registry\\User', 'HKEY_USERS': '\\Registry\\User'}
-def split_csv(s):
-    f, cur, q, i = [], '', False, 0
-    while i < len(s):
-        c = s[i]
-        if q:
-            if c == '"':
-                if i + 1 < len(s) and s[i + 1] == '"': cur += '"'; i += 1
-                else: q = False
-            else: cur += c
-        elif c == '"': q = True
-        elif c == ',': f.append(cur); cur = ''
-        elif c == ';' : break
-        else: cur += c
-        i += 1
-    f.append(cur); return [x.strip() if not isinstance(x, tuple) else x for x in f]
-def split_csv_q(s):
-    """like split_csv but remembers whether a field was quoted: returns [(text, quoted)]"""
-    f, cur, q, i, wasq = [], '', False, 0, False
-    while i < len(s):
-        c = s[i]
-        if q:
-            if c == '"':
-                if i + 1 < len(s) and s[i + 1] == '"': cur += '"'; i += 1
-                else: q = False
-            else: cur += c
-        elif c == '"': q = True; wasq = True
-        elif c == ',': f.append((cur if wasq else cur.strip(), wasq)); cur = ''; wasq = False
-        elif c == ';': break
-        else: cur += c
-        i += 1
-    f.append((cur if wasq else cur.strip(), wasq)); return f
-def load(path, allsecs=False):
-    """returns (addreg lines, strings dict) for [AddReg] and [Strings] sections"""
-    sec, add, strs, cont = None, [], {}, ''
-    for raw in open(path, encoding='utf-8-sig', errors='replace'):
-        line = raw.rstrip('\r\n')
-        if cont: line = cont + line.lstrip(); cont = ''
-        if line.endswith('\\') and not line.startswith(';') and (sec in ('AddReg', 'TCPIP_AddReg_Global.NT') or allsecs): cont = line[:-1]; continue
-        m = re.match(r'\[(.+)\]', line.strip())
-        if m: sec = m.group(1); continue
-        st = line.strip()
-        if not st or st.startswith(';'): continue
-        if sec in ('AddReg', 'TCPIP_AddReg_Global.NT'): add.append(st)
-        elif allsecs and sec not in ('Strings', 'Version'): add.append(st.replace('%MODULE%', sec))   # comreg_code.inf: [dll] sections, %MODULE% is that dll
-        elif sec == 'Strings':
-            m = re.match(r'(\S+)\s*=\s*"?(.*?)"?\s*$', st)
-            if m: strs[m.group(1)] = m.group(2).replace('""', '"')
-    return add, strs
-def sub(s, strs): return re.sub(r'%([^%\s]+)%', lambda m: strs.get(m.group(1), m.group(0)), s)
-def num(s):
-    s = s.strip()
-    try: return int(s, 0)
-    except ValueError: return int(s, 16) if re.fullmatch(r'[0-9a-fA-F]+', s) else 0
-def hexb(t):
-    t = t.strip()
-    try: return int(t, 16)
-    except ValueError: return 0
-def u16(s): return s.encode('utf-16-le')
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools'))
+import infreg
+from infreg import u16
 ents = []; nbad = 0
 for fn in ['hivesys.inf', 'hivesys_amd64.inf', 'hivesft.inf', 'hivecls.inf', 'hivedef.inf', 'hivent10.inf', 'comreg_code.inf', '/home/mino/src/LiberNT/media/inf/nettcpip.inf']:
     p = os.path.join(bd, fn)
     if not os.path.exists(p): continue
-    add, strs = load(p, fn == 'comreg_code.inf')
-    for line in add:
-        f = split_csv_q(line)
-        if len(f) < 3: continue
-        root = f[0][0].upper()
-        if root not in ROOT: nbad += 1; continue
-        sub_key = sub(f[1][0], strs).strip('\\')
-        path = ROOT[root] + ('\\' + sub_key if sub_key else '')
-        path = re.sub(r'\\CurrentControlSet(\\|$)', r'\\ControlSet001\1', path, flags=re.I)
-        name = sub(f[2][0], strs) if len(f) > 2 else ''
-        flags = num(f[3][0]) if len(f) > 3 and f[3][0] != '' else 0
-        if flags & 0x4: continue                              # DELVAL
-        if (flags & 0x10) or len(f) <= 3:                     # KEYONLY or just a key
-            ents.append((path, '-', 1, b'')); continue
-        data = [(sub(t, strs) if q else t, q) for t, q in f[4:]]
-        base = (flags & 0xFFFF0000) | (flags & 1)
-        if base == 0x10001: typ = 4; blob = (num(data[0][0]) & 0xFFFFFFFF).to_bytes(4, 'little') if data else b'\0\0\0\0'
-        elif base == 0x20001: typ = 0; blob = b''.join(bytes([hexb(t) & 0xff]) for t, q in data)
-        elif base == 0x1: typ = 3; blob = b''.join(bytes([hexb(t) & 0xff]) for t, q in data)
-        elif base == 0x10000: typ = 7; blob = b''.join(u16(t) + b'\0\0' for t, q in data if t != '' or q) + b'\0\0'
-        elif base == 0x20000: typ = 2; blob = u16(data[0][0] if data else '') + b'\0\0'
-        else: typ = 1; blob = u16(data[0][0] if data else '') + b'\0\0'
-        ents.append((path, name if name else '', typ, blob))
-        ents.append((path, '-', 1, b'')) if False else None
+    more, bad = infreg.entries(p, fn == 'comreg_code.inf')
+    ents += more; nbad += bad
 os.makedirs(os.path.dirname(out), exist_ok=True)
 with open(out, 'w') as o:
-    for path, name, typ, blob in ents:
-        if name == '-': o.write('%s\t-\t1\t\n' % path)
-        else: o.write('%s\t=%s\t%d\t%s\n' % (path, name, typ, blob.hex()))
+    o.writelines(infreg.lines(ents))
 print('%d entries (%d with unknown root skipped) -> %s' % (len(ents), nbad, out))
 
 # registrations that the software GL/Vulkan payload's installer would write (submodules/mesa-llvmpipe.inf, with the LLVMpipe ICD DLL name)
@@ -116,7 +35,6 @@ with open(os.path.join(os.path.dirname(out), 'registry.d', '10-mesa.db'), 'w') a
     o.write('%s\t-\t1\t\n%s\t=C:\\windows\\system32\\lvp_icd.json\t4\t00000000\n' % (vk, vk))
 
 # GPU bridge ICD (gpu/nekovk.dll): see tools/nekovk_reg.py (mksysroot.py writes the same file)
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools'))
 import nekovk_reg
 nekovk_reg.write(os.path.dirname(out))
 

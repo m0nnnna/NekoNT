@@ -8,6 +8,17 @@ NAMES = ['SynchronizeDriver', 'UserEnterShared', 'UserEnterExclusive', 'UserLeav
 GOOD = [(0x2000 + 0x100 * i, n) for i, n in enumerate(NAMES)]
 
 
+# a cut-down stand-in for the image's Windows/inf/nettcpip.inf, which is UTF-16 with a byte order mark
+FAKE_NET_INF = '\r\n'.join([
+    '; comment', '[Version]', 'Signature="$Windows NT$"', '[TCPIP_AddReg_Global.NT]',
+    'HKLM,"SYSTEM\\CurrentControlSet\\Services\\Winsock2\\Parameters\\Protocol_Catalog9","Num_Catalog_Entries",0x00010001,0x00000004',
+    'HKLM,"SYSTEM\\CurrentControlSet\\Services\\Winsock2\\Parameters\\Protocol_Catalog9\\Catalog_Entries\\000000000001","PackedCatalogItem",0x00000001,\\',
+    '  01,02,\\', '  ff',
+    'HKLM,"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\WinSock","HelperDllName",0x00000000,"%SystemRoot%\\System32\\wshtcpip.dll"',
+    '[tcpip_Service_Inst]', 'DisplayName="not a registry line"',
+    '[Strings]', 'MS_TCPIP="x"', '']).encode('utf-16')
+
+
 def _leb(v):
     out = bytearray()
     while True:

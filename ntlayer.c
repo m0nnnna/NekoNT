@@ -1963,8 +1963,9 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (code != 0x120003) { if (getenv("NT_UNIMPL")) fprintf(stderr, "[unimpl] \\Device\\Tcp ioctl %#x\n", code); return (NTSTATUS)0xC0000010; }
         u32 need = 0; int n = tdi_query((u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &need);
         if (n < 0) { if (getenv("NT_UNIMPL") && A(7) >= 20) { u32 *q = (u32 *)A(6); fprintf(stderr, "[unimpl] tdi_query ent=%#x inst=%u cls=%#x id=%#x\n", q[0], q[1], q[2], q[4]); } if (iosb) { iosb[0] = 0xC000000D; iosb[1] = 0; } return (NTSTATUS)0xC000000D; }
-        NTSTATUS st = need > (u32)n ? (NTSTATUS)0x80000005 : ST_OK;
-        if (iosb) { iosb[0] = (u32)st; iosb[1] = st ? need : (u32)n; } return st; }
+        /* Too small a buffer is still success, with the size needed, as LiberNT's tcpip.sys answers (info.c InfoCopyOut): the pinned
+           release's tdilib asks the size with no buffer and gives up on any failure status (wshtcpip then failed every bind). */
+        if (iosb) { iosb[0] = ST_OK; iosb[1] = need > (u32)n ? need : (u32)n; } return ST_OK; }
     if (IS("NtDeviceIoControlFile")) { u64 *iosb = (u64 *)A(4); u64 info = 0; NTSTATUS st; if (aud_kind_of(h_get(A(0)))) st = aud_ioctl(h_get(A(0)), A(1), A(4), (u32)A(5), (u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &info); else if (!idev_ioctl(h_get(A(0)), (u32)A(5), (u8 *)A(8), (u32)A(9), &info, &st)) st = console_ioctl(A(0), (u32)A(5), (u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &info);
         if (st != ST_NOTIMPL && iosb) { *(i32 *)iosb = (i32)st; iosb[1] = info; } return st; }
     if (IS("NtFsControlFile") && (u32)A(5) == 0x900a8) { put_iosb(A(4),0xC0000275,0); return 0xC0000275; }
