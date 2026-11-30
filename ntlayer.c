@@ -4054,6 +4054,11 @@ static void wow_main_setup(u8 *ctx)
     for (int i = 0; i < 9; i++) *(u32 *)(p32 + 0x4c + 4 * i) = *(u32 *)(pp + 0x88 + 4 * i);
     wow_ustr(pp, 0xb0, p32, 0x70, pool, &poff); wow_ustr(pp, 0xc0, p32, 0x78, pool, &poff); wow_ustr(pp, 0xd0, p32, 0x80, pool, &poff); wow_ustr(pp, 0xe0, p32, 0x88, pool, &poff);
     *(u32 *)(p32 + 0x10) = (u32)*(u64 *)(pp + 0x10);
+    /* The environment (Environment +0x48, EnvironmentSize +0x290; native size at +0x3f0): a copy of the native one below 4 GB. Older
+       wow64.dll builds only edit the one they find here (without it msvcrt faults in _env_init); builds from LiberNT 25b26debdda on
+       clear both fields and make their own from the native one. */
+    { u64 envsz = *(u64 *)(pp + 0x3f0); u8 *envp = (u8 *)*(u64 *)(pp + 0x80);
+      if (envp && envsz) { *(u32 *)(p32 + 0x48) = (u32)(u64)wow_low_copy(envp, envsz); *(u32 *)(p32 + 0x290) = (u32)envsz; } }
     if (!*(u32 *)(peb32 + 0x10)) *(u32 *)(peb32 + 0x10) = (u32)(u64)p32;   /* keep the parameters a 32-bit parent already pushed (NtCreateProcessEx path) */
 
     /* 32-bit stack, TEB32, CPU area (main thread: 32-bit RtlUserThreadStart(eax = exe entry, ebx = PEB32)) */

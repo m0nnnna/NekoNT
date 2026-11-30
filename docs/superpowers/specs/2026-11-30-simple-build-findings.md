@@ -41,7 +41,10 @@ A scratch copy of `ntlayer.c` set both fields from the 64-bit environment before
 From the newer source, the newer `wow64.dll` discards these fields and rebuilds them, so the change should be
 harmless with it. That has not been run.
 
-## What this means
+## Fix and rerun
 
-The plan's gate says to stop on an uncovered failure. Tasks 4 to 9 have not been started. There may be other places
-where NekoNT depends on LiberNT changes newer than Oct 14; the console tests cannot show that.
+The owner approved the fix. `ntlayer.c` now fills both fields. `tests/wow64_env_run.sh <ntlayer> <sysroot>` covers
+32-bit programs run directly and started by 64-bit and 32-bit parents. Before the fix its four 32-bit checks failed;
+after it all five pass, and both `cmd /c ver` runs of the smoke test exit 0. The gate is passed.
+
+There may be other places where NekoNT depends on LiberNT changes newer than Oct 14; the console tests cannot show that.
