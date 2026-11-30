@@ -1,5 +1,5 @@
 """Host tests for mksysroot.py's image mode, against a fake image tree."""
-import os, subprocess, sys, tempfile, unittest
+import os, re, subprocess, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -101,6 +101,18 @@ class ImageModeTest(unittest.TestCase):
         self.assertEqual(lines, [
             key + '\t-\t1\t', key + '\t=C:\\windows\\system32\\nekovk_icd.json\t4\t00000000',
             wow + '\t-\t1\t', wow + '\t=C:\\windows\\SysWOW64\\nekovk_icd.json\t4\t00000000'])
+
+
+class CallersTest(unittest.TestCase):
+    def test_no_script_calls_mksysroot_without_a_source(self):
+        """Without --image, --verify or a build folder it only fails."""
+        bad = []
+        for d, _, files in os.walk(HERE):
+            for f in files:
+                if f.endswith('.sh'):
+                    with open(os.path.join(d, f)) as script:
+                        bad += [f'{f}: {l.strip()}' for l in script if re.search(r'mksysroot\.py\s*(>|&|;|\||$)', l.split('#')[0])]
+        self.assertEqual(bad, [])
 
 
 if __name__ == '__main__':
