@@ -42,3 +42,4 @@ tools/wowbench/build/
 !tools/**/*.def
 !third_party/libernt-patches/*.patch
 !manager/tools/nekont
+!gpu/vkd_wire.h
