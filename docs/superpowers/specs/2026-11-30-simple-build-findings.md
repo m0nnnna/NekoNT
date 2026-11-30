@@ -77,3 +77,44 @@ failed with the crash above before the fix; after it, 64-bit and 32-bit `notepad
 scripted typing on NekoNT's virtual screen. **A real Wayland window has not been confirmed by a person.**
 
 **Pin-move checklist:** recheck the +0x2e0 `EPROCESS.Peb` offset, the `PD_*` offsets and the six function declarations.
+
+## Task 7: GPU drivers with MinGW
+
+i686 MinGW-w64 (GCC 13) builds the 32-bit driver. Its two exports match the 64-bit driver's, undecorated, and its imports
+are all in `SysWOW64`. The nine cast warnings are on the driver's own surface and swapchain pointers held in 64-bit
+handles. Two further problems in built trees were found and fixed:
+
+1. Only `mkreg.py` wrote the registry entries for NekoNT's driver, so a built tree had none. `mksysroot.py` now writes them.
+2. The image's hive lists its software driver, and LiberNT's `vulkan-1` uses the first driver that negotiates. So
+   `ntlayer` now moves the other entries behind NekoNT's, in memory.
+
+On Intel Iris Xe with `NT_GPU=1`, `vkfill` and `vkpresent` pass 64- and 32-bit (`vkpresent` checks window pixels,
+before and after a resize; no host window). With `NT_GPU` unset the 64-bit tests use the image's software driver. The
+32-bit tests then find no driver, because the image has no 32-bit software driver. `d3d12.exe` was not built (no
+MinGW g++). The `--direct` variant builds but was not run.
+
+## Task 9: acceptance
+
+Fresh clone, in a folder with a space in its path, real MinGW compilers.
+
+| Spec check | Result |
+|---|---|
+| 1. Missing packages are all named | Pass (`tests/build_sh_test.sh`; the real run named exactly the two missing compilers) |
+| 2. Build finishes; second run does not download | Pass |
+| 3. `cmd /c ver`, window with input, 32-bit program, Vulkan 64 and 32 | Pass on NekoNT's virtual screen. No person has checked a real Wayland window |
+| 4. `tests/w11` against its baseline | **67 pass, 5 fail** (below). No `results/win11.txt` in the repository, so no per-check comparison; the development log records all 72 matching Windows 11 |
+| 5. Corrupted download; removed required file | Both stop the build |
+| 6. `package-release.sh` | Pass, with the fix for the host-file leak |
+
+`--manager` and `--direct` build. `run_ntlayer.sh` saves no results file when a check fails, because the test program's
+exit status stops its `&&` chain; the results were read from `sysroot/c/w11_out.txt`.
+
+### Open: overlapped windows are misplaced
+
+Failing: `user.GetWindowRect.left/top/width/height` and `user.GetClientRect.smaller_than_window`. A window asked for at
+50,60 300x200 is created at 0,0 658x498 and `GetSystemMetrics` reports a 640x480 screen, with `NT_SCREEN=1024x768`.
+`SetWindowPos` afterwards and `WS_POPUP` windows work.
+
+Probable cause, **not proven**: the release's `win32k` resets such a window to 0,0 800x600 when no monitor is attached
+(`IntFixWindowCoordinates`), and during start-up `EngpPnPTargetRelationRequest` fails (0xc000009a) because NekoNT lacks
+`IoBuildSynchronousFsdRequest`. No change was made.

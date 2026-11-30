@@ -63,8 +63,7 @@ For GPU work there are two paths:
 Windows system tree. You do not build LiberNT.
 
 > [!NOTE]
-> This build is new. It has been developed on one Ubuntu 26.04 machine and the full run has not yet been checked with the real
-> MinGW-w64 compilers.
+> This build is new and has only been run on one Ubuntu 26.04 machine.
 
 You need x86-64 Linux with Syscall User Dispatch (kernel 5.11 or later), a Wayland desktop, a Vulkan driver for GPU use, and
 about 4 GB of free disk space. On Ubuntu:
@@ -96,6 +95,9 @@ NT_QUIET=1 ./ntlayer "$PWD/sysroot" 'C:\windows\system32\cmd.exe' /c ver
 
 Known limits:
 
+- **Window placement:** with the pinned image, ordinary (overlapped) windows ignore the position and size a program asks for.
+  They open at the top left, and Windows APIs report a 640x480 screen. See the
+  [findings](docs/superpowers/specs/2026-11-30-simple-build-findings.md).
 - **LiberNT fixes:** NekoNT's patched LiberNT DLLs ([`third_party/libernt-patches`](third_party/libernt-patches/README.md))
   are not published yet. The build uses the image's own `wininet`, `msafd`, `iphlpapi`, `comdlg32`, `kernel32`, `ntdll` and
   `cfgmgr32`, so programs that need those fixes may fail.
