@@ -289,7 +289,8 @@ writes `licenses/NOTICE.txt`, stops if the DLL archive lacks them, and tells the
 beside the package. `tests/package_release_test.sh` covers this (failed first, then passed), and a package made from the
 real archive held the files. The terms of the other payloads (DXVK, vkd3d-proton, VC++ runtime, Mesa) were not looked at.
 
-**2. Every process that loads `user32` now sets up and paints the display. Not changed; the owner decides.**
+**2. Every process that loads `user32` now sets up and paints the display. Kept for now (owner's decision, 2026-11-30);
+reducing the memory would be a separate change with its own window tests.**
 Resident memory of a 64-bit `user32` program that creates no window, three runs each, virtual screen. "Before" is the
 source just before "ntk: set up the display before the program's first window".
 
