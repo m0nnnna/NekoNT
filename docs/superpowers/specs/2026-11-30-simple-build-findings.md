@@ -184,3 +184,26 @@ never loaded; `ws2_32` finds no entry under `WinSock2\Parameters\Protocol_Catalo
 those entries come from `media/inf/nettcpip.inf`, which the old setup loaded with `mkreg.py`; `mksysroot.py` does not.
 The image has `Windows/inf/nettcpip.inf`. **Not proven:** that loading it fixes sockets. No earlier test opened one, so
 neither the acceptance run nor the review caught this. Other entries `mkreg.py` supplied have not been compared either.
+
+## Networking: sockets fixed, name lookup still broken
+
+**Sockets**, two causes, both fixed (owner approved):
+
+1. No Winsock providers (above). Confirmed by loading the image's `nettcpip.inf` entries into a scratch tree: `socket()`
+   then worked. In image mode `mksysroot.py` now writes them to `registry.db`, which fills only what the hives lack, as
+   `mkreg.py` did. The INF parser moved to `tools/infreg.py`; `mkreg.py`'s output is unchanged (byte-identical on the
+   pinned source's INFs). A tree used before this has an empty provider list that `ws2_32` saved in `registry.journal`,
+   so `build.sh` now treats older trees as stale; `--fresh-sysroot` sets the journal aside.
+2. `bind()` then failed. The release's `tdilib` asks `\Device\Tcp` for a size with no buffer and fails on any error
+   status; LiberNT's `tcpip.sys` returns success with the size (`info.c`, `InfoCopyOut`); `ntlayer` returned
+   `STATUS_BUFFER_OVERFLOW`. It now answers as the driver does. The newer client accepts either (read, not run).
+
+`tests/net_run.sh` (loopback only), 64- and 32-bit: TCP, `bind`/`listen`, UDP and the TCP table pass.
+With `--patched` it also checks patch 0002: **wrong with the image's `msafd` (1.0.0.127 port 24580), correct with the
+patched one.** It is the only patched behavior tested so far.
+
+**Open: name lookup.** `tests/net_run.sh` fails at `resolve-localhost`; `github.com` and the host's own name fail too
+(11001), numeric addresses work. The release's `DnsQuery_W` only calls `R_ResolverQuery` (the DNS Client service). At
+`ec233ba`, `DnsQuery_W` falls back to a direct query when that service is unavailable, which `ntlayer.c` relies on (see
+its networking comment). Not established: the upstream commit that added the fallback, and whether the fallback alone
+resolves `localhost`.
