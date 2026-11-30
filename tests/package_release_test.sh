@@ -19,6 +19,9 @@ cp "$R/third_party/libernt.lock" "$R/third_party/sysroot-required.txt" "$C/third
 cp "$R"/tools/*.sh "$R"/tools/*.py "$C/tools/"
 for b in ntlayer ntview-wl ntgpu; do printf '#!/bin/sh\n' > "$C/$b"; chmod +x "$C/$b"; done
 printf '#!/bin/sh\nif [ "$1" = --build ]; then mkdir -p "$2"; : > "$2/nekont-manager"; fi\n' > "$T/bin/cmake"; chmod +x "$T/bin/cmake"
+# a stand-in patched-DLL archive, already "downloaded" in the cache, so nothing is fetched
+sed -i "s|^OVERLAY_URL=.*|OVERLAY_URL='file:///nonexistent/overlay.zip'|; s|^OVERLAY_SHA256=.*|OVERLAY_SHA256='fakeoverlay'|" "$C/third_party/libernt.lock"
+mkdir -p "$C/.cache/libernt/fakeoverlay/fs/Windows/system32"; echo 'patched ntdll' > "$C/.cache/libernt/fakeoverlay/fs/Windows/system32/ntdll.dll"
 . "$C/third_party/libernt.lock"
 python3 - "$R" "$C/.cache/libernt/$LIBERNT_SHA256/fs" <<'PY' || exit 1
 import os, sys
@@ -43,6 +46,7 @@ if (PATH="$T/bin:$PATH" "$C/manager/tools/package-release.sh" 9.9) > "$T/log" 2>
 mkdir "$T/x"; tar -C "$T/x" -xzf "$C/dist/nekont-9.9-linux-x86_64.tar.gz" 2>> "$T/log"
 RT="$T/x/nekont-9.9/share/nekont/runtime"
 if [ -f "$RT/c/Windows/system32/ntdll.dll" ] && [ -z "$(grep -rl PRIVATE "$T/x")" ]; then ok nothing-from-the-developers-trees; else bad nothing-from-the-developers-trees; fi
+if [ "$(cat "$RT/c/Windows/system32/ntdll.dll" 2>/dev/null)" = 'patched ntdll' ]; then ok release-carries-the-patched-dlls; else bad release-carries-the-patched-dlls; fi
 if [ -f "$RT/registry.d/regsvr.db" ] && [ -f "$RT/win32k.syms" ] && [ -f "$RT/hives/system" ]; then ok runtime-complete; else bad runtime-complete; fi
 if [ "$(cat "$C/sysroot/c/Users/Default/AppData/cookies")" = 'PRIVATE browser cookie' ] && [ -z "$(ls -d "$C"/dist/tree* 2>/dev/null)" ]; then ok developers-tree-untouched-no-leftovers; else bad developers-tree-untouched-no-leftovers; fi
 exit $fails

@@ -4,6 +4,6 @@ LIBERNT_URL='https://github.com/LiberNT/LiberNT/releases/download/nt10.0-043-255
 LIBERNT_ASSET='LiberNT-img-clang-amd64-Debug-target0xA00-8e478a22a1e.zip'
 LIBERNT_SHA256='059d153ae68415503461fe171725b32c62b5bd6e1da68ce7142240c7f348fba0'
 LIBERNT_COMMIT='8e478a22a1e8f8a22bab17131f3184a7b4548c3d'
-# NekoNT's patched DLLs, laid over the image (tools/build-libernt-overlay.sh). Not published yet.
-OVERLAY_URL=''
-OVERLAY_SHA256=''
+# NekoNT's patched DLLs, laid over the image: its release made with tools/build-libernt-overlay.sh.
+OVERLAY_URL='https://github.com/m0nnnna/NekoNT/releases/download/libernt-overlay-8e478a2-1/nekont-libernt-overlay-8e478a2.zip'
+OVERLAY_SHA256='67156915281b5b18f7083b94aec295f0d24e7bb7f6b59e7455f070eb7151ef40'

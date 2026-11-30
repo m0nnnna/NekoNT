@@ -27,6 +27,8 @@ mkdir -p "$C/third_party" "$C/tools" "$C/tests" "$C/sysroot/c/Windows/system32"
 cp "$R/build.sh" "$R/mksysroot.py" "$C/"
 cp "$R/third_party/libernt.lock" "$R/third_party/sysroot-required.txt" "$C/third_party/"
 cp "$R"/tools/*.sh "$R"/tools/*.py "$C/tools/"
+# the copy names no patched-DLL archive, so nothing is ever downloaded (the cases below that need one set their own)
+sed -i "s|^OVERLAY_URL=.*|OVERLAY_URL=''|; s|^OVERLAY_SHA256=.*|OVERLAY_SHA256=''|" "$C/third_party/libernt.lock"
 . "$R/third_party/libernt.lock"
 echo "$LIBERNT_SHA256 none tree3" > "$C/sysroot/.nekont-image"
 echo installed > "$C/sysroot/c/keep.txt"
@@ -73,5 +75,10 @@ if only && cmp -s "$L" "$T/list.before"; then ok replaced-win32k-not-accepted; e
 # a tree an older build.sh made (no network entries; programs may have saved an empty provider list over it) is not kept
 echo "$LIBERNT_SHA256 none" > "$C/sysroot/.nekont-image"
 if ! only && grep -q -- '--fresh-sysroot' "$T/out" && grep -qi 'older' "$T/out"; then ok older-tree-format-stops; else bad older-tree-format-stops; fi
+
+# a tree made without the patched DLLs is not quietly kept once the lock file names an archive of them
+echo "$LIBERNT_SHA256 none tree3" > "$C/sysroot/.nekont-image"
+sed -i "s|^OVERLAY_URL=.*|OVERLAY_URL='file:///nonexistent'|; s|^OVERLAY_SHA256=.*|OVERLAY_SHA256='abc123'|" "$C/third_party/libernt.lock"
+if ! only && grep -q -- '--fresh-sysroot' "$T/out" && [ -f "$C/sysroot/c/Windows/system32/win32k.sys" ]; then ok tree-without-the-patched-dlls-stops; else bad tree-without-the-patched-dlls-stops; fi
 
 exit $fails

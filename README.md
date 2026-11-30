@@ -59,7 +59,8 @@ For GPU work there are two paths:
 
 ## Building from source
 
-`build.sh` downloads one pinned, prebuilt [LiberNT](https://github.com/LiberNT/LiberNT) image, compiles NekoNT and makes the
+`build.sh` downloads one pinned, prebuilt [LiberNT](https://github.com/LiberNT/LiberNT) image and NekoNT's
+[patched LiberNT DLLs](https://github.com/m0nnnna/NekoNT/releases/tag/libernt-overlay-8e478a2-1), compiles NekoNT and makes the
 Windows system tree. You do not build LiberNT.
 
 > [!NOTE]
@@ -96,14 +97,11 @@ NT_QUIET=1 ./ntlayer "$PWD/sysroot" 'C:\windows\system32\cmd.exe' /c ver
 
 Known limits:
 
-- **Name lookup needs the patched DLLs:** the pinned image's `dnsapi` only asks Windows' DNS Client service, which NekoNT does
-  not run. With the stock DLLs, sockets work with numeric addresses but no name resolves, `localhost` included. NekoNT's
-  patch 0008 fixes this, but the archive holding it is not published yet. With it, lookups go to your DNS server;
-  `localhost` and this computer's name are answered directly. From the code, other entries you add to the tree's `hosts`
-  file are not read.
-- **LiberNT fixes:** NekoNT's patched LiberNT DLLs ([`third_party/libernt-patches`](third_party/libernt-patches/README.md))
-  are not published yet. The build uses the image's own `wininet`, `msafd`, `iphlpapi`, `comdlg32`, `kernel32`, `ntdll`,
-  `cfgmgr32` and `dnsapi`, so programs that need those fixes may fail.
+- **LiberNT fixes:** the patched DLLs replace the image's `ntdll`, `kernel32`, `wininet`, `msafd`, `iphlpapi`, `comdlg32`,
+  `cfgmgr32` and `dnsapi` ([what each patch does](third_party/libernt-patches/README.md)). They are an experimental
+  pre-release: only the `msafd` address fix and name lookup (`dnsapi`) have been tested directly.
+- **Name lookup:** lookups go to your DNS server; `localhost` and this computer's name are answered directly. From the code,
+  other entries you add to the tree's `hosts` file are not read, and only address lookups work.
 - **Optional, for DXVK and vkd3d-proton:** a Proton-GE install named `Proton-GE Latest` in Steam's `compatibilitytools.d`,
   present when the system tree is made.
 - **32-bit Vulkan needs the GPU bridge:** the image has no 32-bit software Vulkan driver, so a 32-bit Vulkan program finds a
