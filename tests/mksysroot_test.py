@@ -93,6 +93,15 @@ class ImageModeTest(unittest.TestCase):
         self.assertIn('c/Windows/system32/cmd.exe', r.stderr)
         self.assertTrue(os.path.exists(keep))
 
+    def test_gpu_bridge_driver_is_registered_for_both_loaders(self):
+        self.assertEqual(self.run_it().returncode, 0)
+        lines = self.read('registry.d/05-nekovk.db').decode().splitlines()
+        key = '\\Registry\\Machine\\SOFTWARE\\Khronos\\Vulkan\\Drivers'
+        wow = '\\Registry\\Machine\\SOFTWARE\\Wow6432Node\\Khronos\\Vulkan\\Drivers'
+        self.assertEqual(lines, [
+            key + '\t-\t1\t', key + '\t=C:\\windows\\system32\\nekovk_icd.json\t4\t00000000',
+            wow + '\t-\t1\t', wow + '\t=C:\\windows\\SysWOW64\\nekovk_icd.json\t4\t00000000'])
+
 
 if __name__ == '__main__':
     unittest.main()

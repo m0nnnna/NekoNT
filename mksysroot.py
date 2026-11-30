@@ -11,6 +11,7 @@ import argparse, os, sys, shutil
 repo = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(repo, 'tools'))
 from win32k_syms import SymsError, write_syms
+import nekovk_reg
 
 def ci_path(base, rel):
     """base/rel, reusing whatever spelling of each part already exists (the tree is looked up without regard to case)."""
@@ -156,6 +157,8 @@ for h in ('system', 'software', 'default', 'sam', 'security'):
     d = os.path.join(hd, h)
     if os.path.lexists(d): os.unlink(d)   # never leave an older tree's hive behind
     if os.path.isfile(s): shutil.copyfile(s, d)
+
+nekovk_reg.write(out)   # registry entries for the GPU bridge driver
 
 # the win32k.sys addresses ntlayer calls directly, read from this tree's own copy (tools/win32k_syms.py)
 syms = os.path.join(out, 'win32k.syms')
