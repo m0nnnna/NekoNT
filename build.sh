@@ -44,6 +44,11 @@ system_tree() {
     check_tree
     if [ -d sysroot/c ] && [ -z "$fresh" ]; then
         say "keeping the existing system tree (sysroot/)"
+        # a newer NekoNT may need more names from win32k.sys: rewrite the list, only while that is still the file it was read from
+        w=sysroot/c/Windows/system32/win32k.sys; l=sysroot/win32k.syms
+        if [ -f "$w" ] && [ -f "$l" ] && [ "$(head -n 1 "$l")" = "sha256 $(sha256sum "$w" | cut -d' ' -f1)" ]; then
+            python3 "$ROOT/tools/win32k_syms.py" "$w" "$l"
+        fi
         if [ -n "$tests" ]; then
             s32=sysroot/c/Windows/system32
             for f in tests/*.exe; do if [ -f "$f" ]; then cp "$f" "$s32/"; fi; done

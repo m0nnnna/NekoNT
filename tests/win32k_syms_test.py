@@ -4,7 +4,7 @@ import hashlib, lzma, os, struct, sys, tempfile, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))
 from win32k_syms import SymsError, read_symbols, write_syms
 
-NAMES = ['SynchronizeDriver', 'UserEnterShared', 'UserEnterExclusive', 'UserLeave', 'ProcessTimers', 'MasterTimer']
+NAMES = ['SynchronizeDriver', 'UserEnterShared', 'UserEnterExclusive', 'UserLeave', 'ProcessTimers', 'co_IntGraphicsCheck', 'MasterTimer']
 GOOD = [(0x2000 + 0x100 * i, n) for i, n in enumerate(NAMES)]
 
 

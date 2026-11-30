@@ -60,4 +60,13 @@ PY
 if only --fresh-sysroot && [ ! -e "$C/sysroot/registry.journal" ] && [ ! -e "$C/sysroot/c/keep.txt" ] &&
    [ "$(cat "$C"/sysroot/registry.journal.old-*)" = 'old registry writes' ] && grep -q 'registry.journal.old' "$T/out"; then ok fresh-tree-sets-registry-aside; else bad fresh-tree-sets-registry-aside; fi
 
+# a kept tree gets its address list rewritten (a newer NekoNT may need more names), but only while win32k.sys is the file it came from
+echo "$LIBERNT_SHA256 none" > "$C/sysroot/.nekont-image"
+W="$C/sysroot/c/Windows/system32/win32k.sys"; L="$C/sysroot/win32k.syms"
+[ "$(wc -l < "$L")" = 8 ] || bad address-list-setup
+grep -v co_IntGraphicsCheck "$L" > "$L.old" && mv "$L.old" "$L"
+if only && grep -q co_IntGraphicsCheck "$L"; then ok kept-tree-address-list-updated; else bad kept-tree-address-list-updated; fi
+printf x >> "$W"; cp "$L" "$T/list.before"
+if only && cmp -s "$L" "$T/list.before"; then ok replaced-win32k-not-accepted; else bad replaced-win32k-not-accepted; fi
+
 exit $fails

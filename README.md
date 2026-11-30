@@ -96,9 +96,6 @@ NT_QUIET=1 ./ntlayer "$PWD/sysroot" 'C:\windows\system32\cmd.exe' /c ver
 
 Known limits:
 
-- **Window placement:** with the pinned image, ordinary (overlapped) windows ignore the position and size a program asks for.
-  They open at the top left, and Windows APIs report a 640x480 screen. See the
-  [findings](docs/superpowers/specs/2026-11-30-simple-build-findings.md).
 - **LiberNT fixes:** NekoNT's patched LiberNT DLLs ([`third_party/libernt-patches`](third_party/libernt-patches/README.md))
   are not published yet. The build uses the image's own `wininet`, `msafd`, `iphlpapi`, `comdlg32`, `kernel32`, `ntdll` and
   `cfgmgr32`, so programs that need those fixes may fail.

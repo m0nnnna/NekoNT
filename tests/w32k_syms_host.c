@@ -8,7 +8,7 @@ static int fails;
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); fails++; } } while (0)
 
 static const char *GOOD = "SynchronizeDriver 0xfbc30\nUserEnterShared 0x905a0\nUserEnterExclusive 0x90100\n"
-                          "UserLeave 0x90290\nProcessTimers 0xa4cd0\nMasterTimer 0x23b8f8\n";
+                          "UserLeave 0x90290\nProcessTimers 0xa4cd0\nco_IntGraphicsCheck 0x5d250\nMasterTimer 0x23b8f8\n";
 static char dir[900], sys_path[1000], syms_path[1000];
 
 static void put(const char *path, const void *data, size_t n)
@@ -34,7 +34,7 @@ int main(int argc, char **argv)
     put(sys_path, "abc", 3); put_syms(ABC, GOOD);
     CHECK(load(&s) == 0);
     CHECK(s.sync_driver == 0xfbc30 && s.enter_shared == 0x905a0 && s.enter_excl == 0x90100);
-    CHECK(s.leave == 0x90290 && s.process_timers == 0xa4cd0 && s.master_timer == 0x23b8f8);
+    CHECK(s.leave == 0x90290 && s.process_timers == 0xa4cd0 && s.master_timer == 0x23b8f8 && s.graphics_check == 0x5d250);
 
     /* a file longer than one read buffer, hashed by the system's sha256sum; also every length around the SHA-256 padding boundary */
     static unsigned char big[200003];
@@ -59,7 +59,7 @@ int main(int argc, char **argv)
     remove(syms_path);
     CHECK(load(&s) == -1); CHECK(strstr(err, syms_path)); CHECK(strstr(err, "mksysroot"));
 
-    put_syms(ABC, "SynchronizeDriver 0xfbc30\nUserEnterShared 0x905a0\nUserEnterExclusive 0x90100\nUserLeave 0x90290\nProcessTimers 0xa4cd0\n");
+    put_syms(ABC, "SynchronizeDriver 0xfbc30\nUserEnterShared 0x905a0\nUserEnterExclusive 0x90100\nUserLeave 0x90290\nProcessTimers 0xa4cd0\nco_IntGraphicsCheck 0x5d250\n");
     CHECK(load(&s) == -1); CHECK(strstr(err, "MasterTimer"));
 
     const char *bad[] = { "MasterTimer 0x0\n", "MasterTimer zz\n", "MasterTimer 0x100000000\n", "MasterTimer 0x10junk\n" };

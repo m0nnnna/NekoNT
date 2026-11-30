@@ -109,7 +109,7 @@ Fresh clone, in a folder with a space in its path, real MinGW compilers.
 `--manager` and `--direct` build. `run_ntlayer.sh` saves no results file when a check fails, because the test program's
 exit status stops its `&&` chain; the results were read from `sysroot/c/w11_out.txt`.
 
-### Open: overlapped windows are misplaced
+### Overlapped windows were misplaced (fixed, see the last section)
 
 Failing: `user.GetWindowRect.left/top/width/height` and `user.GetClientRect.smaller_than_window`. A window asked for at
 50,60 300x200 is created at 0,0 658x498 and `GetSystemMetrics` reports a 640x480 screen, with `NT_SCREEN=1024x768`.
@@ -138,3 +138,19 @@ checked against the image size; the +0x2e0 offset is applied to any `win32k.sys`
 `tests/ottd.sh` keeps a machine path; disk space is checked only before unpacking; an interrupted first build asks for
 `--fresh-sysroot` with its data-loss warning; publishing the overlay will force `--fresh-sysroot`; `mksysroot.py` runs
 without `python3 -I`.
+
+## Window placement: cause and fix
+
+**The probable cause recorded above was wrong.** The failing `EngpPnPTargetRelationRequest` is harmless here: its caller
+ignores the result. Breakpoints on `win32k` showed the real order. It sets up the display on demand
+(`co_IntGraphicsCheck`), during the first window's creation but after `IntFixWindowCoordinates` has placed that window.
+No monitor is attached yet, so the window goes to 0,0 800x600. Screen metrics read 640x480 until then. Creating a
+throwaway popup first made the next window land correctly, which confirmed it.
+
+Fix: after session start, `ntlayer` calls `co_IntGraphicsCheck(TRUE)` by name (a seventh entry in `win32k.syms`; its
+declaration, `BOOL FASTCALL`, was checked at the pinned commit). Because every `win32k` process now publishes a desktop,
+the viewer is started only after the program itself asks for a window or a DC. `build.sh` rewrites a kept tree's
+`win32k.syms` when `win32k.sys` is unchanged.
+
+`tests/winpos_run.sh` (64- and 32-bit placement and metrics, viewer started only for a drawing program) failed before
+the fix. `w11_api` now passes **72 of 72**. No person has checked a real Wayland window.

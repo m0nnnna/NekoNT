@@ -754,7 +754,10 @@ static void ntk_scanout_publish(void)
     else for (i32 y = t; y < b; y++) memcpy(dst + (size_t)y * delta + bl, src + (size_t)y * delta + bl, br - bl);
     ntk_fb_seq_end();
 }
-/* Spawn the viewer lazily, once the driver has published something other than the initial fill (the Firefox launcher process never draws). */
+/* Spawn the viewer lazily, once the program itself has asked for a window or a DC and the driver has published something other than the
+   initial fill (the Firefox launcher process never draws). The session sets the display up for every process, so what is published
+   alone does not tell. */
+static int ntk_app_draws;
 static int ntk_viewer_up; static pid_t ntk_viewer_pid;
 /* The viewer's end of the input socket closed: it died (it SIGTERMs us when the user closes it). An EOF socket stays readable, so leaving
    it in the poller's set spins every sleeping thread through ppoll; drop it, reap the viewer, and let ntk_viewer_maybe start a new one. */
@@ -769,7 +772,7 @@ static void ntk_input_lost(void)
 }
 static void ntk_viewer_maybe(void)
 {
-    if (ntk_viewer_up || !ntk_fb || !getenv("NT_PRESENT")) return;
+    if (ntk_viewer_up || !ntk_app_draws || !ntk_fb || !getenv("NT_PRESENT")) return;
     u32 *p = (u32 *)ntk_fb; u32 base = getenv("NT_FBINIT") ? 0x90909090 : 0;
     /* a 32 px grid (8k samples at 3840x2160): the desktop paint or the first window covers it, and only every 32nd row's pages get
        touched (reading a memfd hole allocates the page) in processes that never draw */
@@ -1475,6 +1478,15 @@ static void ntk_session_setup(void)
       for (u32 id = 0x1000; id < 0x1000 + ntk_ssdt_limit && id < 8192; id++) if (sysnames[id] && !strcmp(sysnames[id], "NtUserLoadKeyboardLayoutEx")) {
           u64 r = ((kfn16_t)ntk_ssdt[id - 0x1000])(0, 0, 0, 0, (u64)&us, 0x04090409, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
           fprintf(stderr, "[ntk] NtUserLoadKeyboardLayoutEx(00000409) -> %#lx\n", r); break; } }
+    /* Set up the display now. win32k does it on demand, at the program's first window or screen DC (co_IntGraphicsCheck); on Windows
+       the session's own windows come first, so a program finds it done. Left to the program's first window, win32k placed that window
+       before it had attached a monitor (at 0,0, as 800x600), and GetSystemMetrics said 640x480 until then. win32k drops this
+       process's claim on the display again when the process exits. BOOL FASTCALL co_IntGraphicsCheck(BOOL Create), USER lock held. */
+    { u8 *w = NULL; for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, "win32k.sys")) w = kmods[i].base;
+      if (w) { void MS (*enter_excl)(void) = (void *)(w + ntk_syms.enter_excl), MS (*leave)(void) = (void *)(w + ntk_syms.leave);
+          u32 MS (*graphics_check)(u32) = (void *)(w + ntk_syms.graphics_check);
+          enter_excl(); u32 ready = graphics_check(1); leave(); fprintf(stderr, "[ntk] display set up -> %u\n", ready); } }
+    ntk_app_draws = 0;   /* DCs that user32's callbacks asked for during the setup are not the program drawing */
 }
 static int ntk_booted;
 static void ntk_boot(void)
@@ -1534,6 +1546,9 @@ static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
         if (ntk_hdesk) { u64 ok = ntk_call("NtUserSetThreadDesktop", 1, ntk_hdesk, 0, 0, 0, 0, 0); if (trace) fprintf(stderr, "[ntk] user thread attached to the desktop -> %#lx\n", ok); } }
     u32 idx = id - 0x1000; if (idx >= ntk_ssdt_limit) return (NTSTATUS)0xC000001C;
     kfn16 f = (kfn16)ntk_ssdt[idx];
+    if (!ntk_app_draws && id < 8192 && sysnames[id] && (!strcmp(sysnames[id], "NtUserCreateWindowEx") || !strcmp(sysnames[id], "NtUserGetDC") ||
+        !strcmp(sysnames[id], "NtUserGetDCEx") || !strcmp(sysnames[id], "NtUserGetWindowDC") || !strcmp(sysnames[id], "NtGdiOpenDCW")))
+        ntk_app_draws = 1;
     /* Mouse-look (see idev_relmode_update): record the app's SetCursorPos (NtUserCallTwoParam routine 0x6f TWOPARAM_ROUTINE_SETCURSORPOS)
        and ClipCursor in the cursor block. No input poll on the warp call itself: a move the raw input thread applied between the app's
        GetCursorPos and its SetCursorPos(centre) would be overwritten, losing camera motion (measured: 8 of 20 moves). The RIT is its own

@@ -5,7 +5,7 @@
 usage: win32k_syms.py <win32k.sys> <out>"""
 import hashlib, lzma, os, struct, sys
 
-NAMES = ('SynchronizeDriver', 'UserEnterShared', 'UserEnterExclusive', 'UserLeave', 'ProcessTimers', 'MasterTimer')
+NAMES = ('SynchronizeDriver', 'UserEnterShared', 'UserEnterExclusive', 'UserLeave', 'ProcessTimers', 'co_IntGraphicsCheck', 'MasterTimer')
 
 
 class SymsError(Exception):
