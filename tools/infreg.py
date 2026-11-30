@@ -35,7 +35,9 @@ def split_csv_q(s):
         else: cur += c
         i += 1
     f.append((cur if wasq else cur.strip(), wasq)); return f
-def load(path, allsecs=False):
+ADDREG = ('AddReg', 'TCPIP_AddReg_Global.NT')
+
+def load(path, allsecs=False, sections=ADDREG):
     """returns (addreg lines, strings dict) for [AddReg] and [Strings] sections"""
     sec, add, strs, cont = None, [], {}, ''
     with open(path, 'rb') as f:   # an installed Windows tree's INF files are UTF-16 with a byte order mark; LiberNT's sources are not
@@ -44,12 +46,12 @@ def load(path, allsecs=False):
     for raw in text.split('\n'):
         line = raw.rstrip('\r\n')
         if cont: line = cont + line.lstrip(); cont = ''
-        if line.endswith('\\') and not line.startswith(';') and (sec in ('AddReg', 'TCPIP_AddReg_Global.NT') or allsecs): cont = line[:-1]; continue
+        if line.endswith('\\') and not line.startswith(';') and (sec in sections or allsecs): cont = line[:-1]; continue
         m = re.match(r'\[(.+)\]', line.strip())
         if m: sec = m.group(1); continue
         st = line.strip()
         if not st or st.startswith(';'): continue
-        if sec in ('AddReg', 'TCPIP_AddReg_Global.NT'): add.append(st)
+        if sec in sections: add.append(st)
         elif allsecs and sec not in ('Strings', 'Version'): add.append(st.replace('%MODULE%', sec))   # comreg_code.inf: [dll] sections, %MODULE% is that dll
         elif sec == 'Strings':
             m = re.match(r'(\S+)\s*=\s*"?(.*?)"?\s*$', st)
@@ -66,17 +68,19 @@ def hexb(t):
     except ValueError: return 0
 def u16(s): return s.encode('utf-16-le')
 
-def entries(path, allsecs=False):
-    """([(key path, value name or '-' for the key only, REG type, data)], lines skipped for an unknown root)"""
+def entries(path, allsecs=False, sections=ADDREG, hkr=None):
+    """([(key path, value name or '-' for the key only, REG type, data)], lines skipped for an unknown root).
+    hkr: the key that HKR stands for in these sections (a service's own key); without it HKR lines are skipped."""
+    roots = dict(ROOT, HKR=hkr) if hkr else ROOT
     ents = []; nbad = 0
-    add, strs = load(path, allsecs)
+    add, strs = load(path, allsecs, sections)
     for line in add:
         f = split_csv_q(line)
         if len(f) < 3: continue
         root = f[0][0].upper()
-        if root not in ROOT: nbad += 1; continue
+        if root not in roots: nbad += 1; continue
         sub_key = sub(f[1][0], strs).strip('\\')
-        path = ROOT[root] + ('\\' + sub_key if sub_key else '')
+        path = roots[root] + ('\\' + sub_key if sub_key else '')
         path = re.sub(r'\\CurrentControlSet(\\|$)', r'\\ControlSet001\1', path, flags=re.I)
         name = sub(f[2][0], strs) if len(f) > 2 else ''
         flags = num(f[3][0]) if len(f) > 3 and f[3][0] != '' else 0

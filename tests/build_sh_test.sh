@@ -28,7 +28,7 @@ cp "$R/build.sh" "$R/mksysroot.py" "$C/"
 cp "$R/third_party/libernt.lock" "$R/third_party/sysroot-required.txt" "$C/third_party/"
 cp "$R"/tools/*.sh "$R"/tools/*.py "$C/tools/"
 . "$R/third_party/libernt.lock"
-echo "$LIBERNT_SHA256 none tree2" > "$C/sysroot/.nekont-image"
+echo "$LIBERNT_SHA256 none tree3" > "$C/sysroot/.nekont-image"
 echo installed > "$C/sysroot/c/keep.txt"
 echo new-test > "$C/tests/added.exe"
 only() { NEKONT_ONLY=sysroot "$C/build.sh" "$@" > "$T/out" 2>&1; }
@@ -42,7 +42,7 @@ rm "$C/sysroot/.nekont-image"
 if ! only && grep -q -- '--fresh-sysroot' "$T/out" && [ -f "$C/sysroot/c/keep.txt" ]; then ok unstamped-tree-stops; else bad unstamped-tree-stops; fi
 
 # --fresh-sysroot: what programs wrote to the registry belongs to the old tree and is set aside (kept), not replayed onto the new one
-echo "$LIBERNT_SHA256 none tree2" > "$C/sysroot/.nekont-image"
+echo "$LIBERNT_SHA256 none tree3" > "$C/sysroot/.nekont-image"
 echo 'old registry writes' > "$C/sysroot/registry.journal"
 if only && [ -f "$C/sysroot/registry.journal" ]; then ok kept-tree-keeps-registry; else bad kept-tree-keeps-registry; fi
 python3 - "$R" "$C/.cache/libernt/$LIBERNT_SHA256/fs" <<'PY'
@@ -62,7 +62,7 @@ if only --fresh-sysroot && [ ! -e "$C/sysroot/registry.journal" ] && [ ! -e "$C/
    [ "$(cat "$C"/sysroot/registry.journal.old-*)" = 'old registry writes' ] && grep -q 'registry.journal.old' "$T/out"; then ok fresh-tree-sets-registry-aside; else bad fresh-tree-sets-registry-aside; fi
 
 # a kept tree gets its address list rewritten (a newer NekoNT may need more names), but only while win32k.sys is the file it came from
-echo "$LIBERNT_SHA256 none tree2" > "$C/sysroot/.nekont-image"
+echo "$LIBERNT_SHA256 none tree3" > "$C/sysroot/.nekont-image"
 W="$C/sysroot/c/Windows/system32/win32k.sys"; L="$C/sysroot/win32k.syms"
 [ "$(wc -l < "$L")" = 8 ] || bad address-list-setup
 grep -v co_IntGraphicsCheck "$L" > "$L.old" && mv "$L.old" "$L"

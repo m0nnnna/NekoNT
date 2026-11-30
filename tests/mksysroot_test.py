@@ -101,7 +101,9 @@ class ImageModeTest(unittest.TestCase):
         self.assertIn(base + 'Winsock2\\Parameters\\Protocol_Catalog9\t=Num_Catalog_Entries\t4\t04000000', lines)
         self.assertIn(base + 'Winsock2\\Parameters\\Protocol_Catalog9\\Catalog_Entries\\000000000001\t=PackedCatalogItem\t3\t0102ff', lines)
         self.assertIn(base + 'Tcpip\\Parameters\\WinSock\t=HelperDllName\t1\t' + '%SystemRoot%\\System32\\wshtcpip.dll\0'.encode('utf-16-le').hex(), lines)
-        self.assertEqual(len(lines), 3)
+        # the TCP/IP service's own settings (HKR = its key): without DataBasePath ws2_32 builds the path of its databases from nothing
+        self.assertIn(base + 'Tcpip\\Parameters\t=DataBasePath\t2\t' + '%SystemRoot%\\System32\\drivers\\etc\0'.encode('utf-16-le').hex(), lines)
+        self.assertEqual(len(lines), 4)
 
     def test_missing_network_inf_fails(self):
         os.remove(os.path.join(self.image, 'Windows/inf/nettcpip.inf'))
@@ -114,6 +116,12 @@ class ImageModeTest(unittest.TestCase):
         r = self.run_it()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('Catalog_Entries', r.stderr)
+
+    def test_inf_without_the_database_path_fails(self):
+        self.put('Windows/inf/nettcpip.inf', FAKE_NET_INF.decode('utf-16').replace('DataBasePath', 'Other').encode('utf-16'))
+        r = self.run_it()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('DataBasePath', r.stderr)
 
     def test_gpu_bridge_driver_is_registered_for_both_loaders(self):
         self.assertEqual(self.run_it().returncode, 0)

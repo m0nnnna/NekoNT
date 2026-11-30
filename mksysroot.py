@@ -170,6 +170,11 @@ if image:
     if not os.path.isfile(inf): sys.exit(f'{inf}: missing; networking cannot be set up without it')
     net, _ = infreg.entries(inf)
     if not any('\\Catalog_Entries\\' in e[0] for e in net): sys.exit(f'{inf}: no Winsock Catalog_Entries in it; its format may have changed')
+    # and the settings installing the TCP/IP service writes under its own key (HKR): among them DataBasePath, without which ws2_32
+    # builds the path of drivers\etc from uninitialised memory (no protocol or service names; no DNS query either)
+    tcpip, _ = infreg.entries(inf, sections=('tcpip_AddReg',), hkr='\\Registry\\Machine\\SYSTEM\\ControlSet001\\Services\\Tcpip')
+    if not any(e[1] == 'DataBasePath' for e in tcpip): sys.exit(f'{inf}: no DataBasePath in [tcpip_AddReg]; its format may have changed')
+    net += tcpip
     with open(os.path.join(out, 'registry.db'), 'w') as f:
         f.writelines(infreg.lines(net))
 

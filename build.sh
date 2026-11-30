@@ -22,8 +22,8 @@ for a in "$@"; do
 done
 cd "$ROOT"
 . ./third_party/libernt.lock
-# the last word changes when the tree itself needs something new (tree2: the network entries in registry.db)
-STAMP="$LIBERNT_SHA256 ${OVERLAY_SHA256:-none} tree2"
+# the last word changes when the tree itself needs something new (tree3: the network entries and TCP/IP settings in registry.db)
+STAMP="$LIBERNT_SHA256 ${OVERLAY_SHA256:-none} tree3"
 say() { printf '== %s\n' "$*"; }   # not echo: sh's echo would cut a Windows path at \c
 
 fetch() {

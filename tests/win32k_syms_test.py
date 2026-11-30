@@ -16,6 +16,7 @@ FAKE_NET_INF = '\r\n'.join([
     '  01,02,\\', '  ff',
     'HKLM,"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\WinSock","HelperDllName",0x00000000,"%SystemRoot%\\System32\\wshtcpip.dll"',
     '[tcpip_Service_Inst]', 'DisplayName="not a registry line"',
+    '[tcpip_AddReg]', 'HKR,"Parameters","DataBasePath",0x00020000,"%SystemRoot%\\System32\\drivers\\etc"',
     '[Strings]', 'MS_TCPIP="x"', '']).encode('utf-16')
 
 
