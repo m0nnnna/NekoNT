@@ -526,16 +526,45 @@ K(MmIsAddressValid)(void *a) { int fd = open("/dev/null", O_WRONLY); int ok = wr
 K(ExQueueWorkItem)(void *w, u32 q) { return 0; }
 K(InbvCheckDisplayOwnership)(void) { return 0; }
 K(InbvQueryBootScreen)(void) { return 0; }
-K(ObfReferenceObject)(void *o) { return 1; }
-K(ObfDereferenceObject)(void *o) { return 1; }
+static void ntk_sec_ref(void *o, int by);   /* only sections are freed when their references run out */
+K(ObfReferenceObject)(void *o) { ntk_sec_ref(o, 1); return 1; }
+K(ObfDereferenceObject)(void *o) { ntk_sec_ref(o, -1); return 1; }
 K(ExSystemTimeToLocalTime)(u64 *s, u64 *l) { *l = *s; return 0; }
 
 
-/* ---- sections (memfd-backed so kernel and user views alias) ---- */
-struct ksec { u32 magic; int fd; u64 size; int filebacked; };
+/* ---- sections (memfd-backed so kernel and user views alias) ----
+   A section is freed when its last reference is dropped. A view stays mapped until it is unmapped, with or without the section.
+   win32k makes one for every large bitmap, so keeping either grows a drawing program without limit. */
+struct ksec { u32 magic; int fd; u64 size; int filebacked, refs; };
+static void ntk_sec_ref(void *o, int by)
+{
+    struct ksec *k = o;
+    if (!k || k->magic != 0x4B534543 || (k->refs += by) > 0) return;
+    k->magic = 0; close(k->fd); free(k);
+}
+/* the views mapped here, to know their sizes at unmap time; if the list cannot grow, a view just stays mapped */
+static struct kview { u64 base, size; } *ntk_views; static int ntk_nviews, ntk_views_cap;
+static void ntk_view_add(u64 base, u64 size)
+{
+    if (ntk_nviews == ntk_views_cap) {
+        int cap = ntk_views_cap ? ntk_views_cap * 2 : 256; struct kview *v = realloc(ntk_views, cap * sizeof *v);
+        if (!v) return;
+        ntk_views = v; ntk_views_cap = cap;
+    }
+    ntk_views[ntk_nviews].base = base; ntk_views[ntk_nviews++].size = size;
+}
+static u32 ntk_unmap_view(u64 base)
+{
+    for (int i = ntk_nviews - 1; i >= 0; i--) if (ntk_views[i].base == base) {
+        munmap((void *)base, ntk_views[i].size); ntk_views[i] = ntk_views[--ntk_nviews];
+        resv_del(base); if (base < 0x100000000ull) low_freed(base);
+        break;
+    }
+    return 0;
+}
 K(MmCreateSection)(struct ksec **out, u32 acc, void *oa, i64p maxsz, u32 prot, u32 attr, u64 filehandle, u8 *fobj)
 {
-    struct ksec *k = calloc(1, sizeof *k); k->magic = 0x4B534543;
+    struct ksec *k = calloc(1, sizeof *k); k->magic = 0x4B534543; k->refs = 1;
     int ffd = -1;
     if (fobj && *(u32 *)fobj == 0x4B46494C) ffd = *(int *)(fobj + 8);
     else if (filehandle) { struct handle *fh = h_get(filehandle); if (fh && fh->fd >= 0) ffd = fh->fd; }
@@ -553,12 +582,14 @@ static u64 ntk_map_sec(struct ksec *k, u64 *pbase, u64 *psize, u64 off)
     int fl = k->filebacked ? MAP_PRIVATE : MAP_SHARED;
     void *m = wow64 ? low_mmap(sz, 0x80000000ull, PROT_READ | PROT_WRITE, fl, k->fd, off) : mmap(NULL, sz, PROT_READ | PROT_WRITE, fl, k->fd, off);
     if (m == MAP_FAILED) return (u64)(u32)ST_NO_MEMORY;
-    resv_add((u64)m, sz); *pbase = (u64)m; if (psize) *psize = sz; return 0;
+    resv_add((u64)m, sz); ntk_view_add((u64)m, sz); *pbase = (u64)m; if (psize) *psize = sz; return 0;
 }
 K(MmMapViewInSessionSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0); }
 K(MmMapViewInSystemSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0); }
 K(MmMapViewOfSection)(struct ksec *k, void *proc, u64 *base, u64 zb, u64 commit, i64p off, u64 *size, u32 inh, u32 alloc, u32 prot) { u64 r = ntk_map_sec(k, base, size, off ? (u64)*off : 0); if (getenv("NT_MMLOG")) fprintf(stderr, "[ntk] MmMapViewOfSection k=%p size=%#lx -> %#lx\n", k, size ? *size : 0, r); return r; }
-K(MmUnmapViewOfSection)(void *proc, void *base) { return 0; }
+K(MmUnmapViewOfSection)(void *proc, void *base) { return ntk_unmap_view((u64)base); }
+K(MmUnmapViewInSessionSpace)(void *base) { return ntk_unmap_view((u64)base); }
+K(MmUnmapViewInSystemSpace)(void *base) { return ntk_unmap_view((u64)base); }
 K(MmSecureVirtualMemory)(void *a, u64 s, u32 p) { return (u64)a ? (u64)a : 1; }
 K(MmUnsecureVirtualMemory)(void *h) { return 0; }
 
@@ -595,11 +626,11 @@ K(ObReferenceObjectByHandle)(u64 handle, u32 acc, u64 type, u32 mode, u64 *obj, 
     if (hh == &htab[MAXH-2]) { *obj = (u64)ntk_ethread; return 0; }
     if (hh->type == H_FILE && hh->fd >= 0) { if (!hh->base) { hh->base = calloc(1, 0x100); *(u32 *)hh->base = 0x4B46494C; *(int *)(hh->base + 8) = dup(hh->fd); h_share(hh); } *obj = (u64)hh->base; return 0; }
     if (hh->type == H_EVENT) { if (!hh->base) { hh->base = calloc(1, 64); hh->base[0] = hh->attrs == 1; *(u32 *)(hh->base + 4) = hh->signaled; hh->base[2] = 6; } *obj = (u64)hh->base; return 0; }
-    if (hh->attrs == 0x4B4F && hh->base) { *obj = (u64)hh->base; return 0; }
+    if (hh->attrs == 0x4B4F && hh->base) { *obj = (u64)hh->base; ntk_sec_ref(hh->base, 1); return 0; }
     return ST_INVALID_HANDLE;
 }
-K(ObReferenceObjectByPointer)(u64 obj, u32 acc, u64 type, u32 mode) { return 0; }
-K(ObOpenObjectByPointer)(u64 obj, u32 attrs, void *state, u32 acc, u64 type, u32 mode, u64 *handle) { struct kobj *h = (struct kobj *)obj - 1; *handle = I2H(ntk_handle_for(h, obj)); return 0; }
+K(ObReferenceObjectByPointer)(u64 obj, u32 acc, u64 type, u32 mode) { ntk_sec_ref((void *)obj, 1); return 0; }
+K(ObOpenObjectByPointer)(u64 obj, u32 attrs, void *state, u32 acc, u64 type, u32 mode, u64 *handle) { struct kobj *h = (struct kobj *)obj - 1; *handle = I2H(ntk_handle_for(h, obj)); ntk_sec_ref((void *)obj, 1); /* closing the handle does not drop this: the section is kept */ return 0; }
 K(ObOpenObjectByName)(struct objattr *oa, u64 type, u32 mode, void *state, u32 acc, void *pc, u64 *handle)
 {
     char n[128]; get_objname(oa, n, sizeof n);
@@ -1197,13 +1228,13 @@ static const struct kfn kfns[] = {
     { "ExAcquireResourceExclusiveLite", (void *)k_LockXTry }, { "ExEnterCriticalRegionAndAcquireResourceExclusive", (void *)k_LockX },
     { "ExEnterCriticalRegionAndAcquireResourceShared", (void *)k_LockS }, { "ExIsResourceAcquiredExclusiveLite", (void *)k_IsOwnedX },
     { "ExAcquireRundownProtection", (void *)k_One }, { "KeIsAttachedProcess", (void *)k_Nop },
-    KF(MmCreateSection), KF(MmMapViewInSessionSpace), KF(MmMapViewInSystemSpace), KF(MmMapViewOfSection), KF(MmUnmapViewOfSection),
+    KF(MmCreateSection), KF(MmMapViewInSessionSpace), KF(MmMapViewInSystemSpace), KF(MmMapViewOfSection), KF(MmUnmapViewOfSection), KF(MmUnmapViewInSessionSpace), KF(MmUnmapViewInSystemSpace),
     KF(MmSecureVirtualMemory), KF(MmUnsecureVirtualMemory), KF(ObCreateObject), KF(ObInsertObject), KF(ObReferenceObjectByHandle),
     KF(ObReferenceObjectByPointer), KF(ObOpenObjectByPointer), KF(ObOpenObjectByName), KF(ObCloseHandle), KF(ObGetObjectType),
     KF(ObSetHandleAttributes), KF(ObFindHandleForObject), KF(PsLookupProcessByProcessId), KF(PsLookupThreadByThreadId),
     KF(PsReferencePrimaryToken), KF(PsReferenceImpersonationToken),
     KF(RtlGetDefaultCodePage), KF(RtlCreateUnicodeString), KF(RtlFreeUnicodeString), KF(RtlAnsiStringToUnicodeString), KF(RtlUnicodeStringToAnsiString), KF(RtlFormatCurrentUserKeyPath), KF(IoGetStackLimits), KF(RtlClearBit), KF(IoRegisterPlugPlayNotification), KF(IoGetDeviceInterfaces), KF(KeUserModeCallback), KF(ObGetObjectSecurity), { "LpcRequestPort", (void *)k_LpcCsrCall }, KF(LpcSendWaitReceivePort), { "ObReleaseObjectSecurity", (void *)k_Nop }, KF(IoGetDeviceObjectPointer), KF(IoGetDeviceProperty), KF(IoBuildDeviceIoControlRequest), KF(IofCallDriver), KF(IoGetRelatedDeviceObject),
-    { "MmUnmapViewInSessionSpace", (void *)k_Nop }, { "MmUnmapViewInSystemSpace", (void *)k_Nop }, { "KdSystemDebugControl", (void *)k_Nop },
+    { "KdSystemDebugControl", (void *)k_Nop },
     { "PsGetProcessWow64Process", (void *)k_PsGetProcessWow64Process }, { "PsGetCurrentProcessWow64Process", (void *)k_PsGetProcessWow64Process }, KF(PsGetProcessPeb32),
     { "PsIsSystemProcess", (void *)k_Nop }, { "PsIsSystemThread", (void *)k_Nop }, { "PsIsThreadTerminating", (void *)k_Nop },
     { "PsGetProcessExitProcessCalled", (void *)k_Nop }, { "InbvDiscardBootScreen", (void *)k_Nop }, { "InbvNotifyDisplayOwnershipLost", (void *)k_Nop },

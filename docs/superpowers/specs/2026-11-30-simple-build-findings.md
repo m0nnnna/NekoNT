@@ -320,3 +320,35 @@ source just before "ntk: set up the display before the program's first window".
 - The DLL build script does not require a clean source tree.
 - Existing app-manager prefixes get no updates, and the `win32k.syms` error names tools that releases do not include.
 - Test cleanup is incomplete in places, and the viewer-start rule is tested 64-bit only.
+
+## Section leak (branch `fix-win32k-section-leak`)
+
+**Found while looking at the display memory above, and fixed.** `ntlayer`'s `win32k` never gave back section memory:
+`MmUnmapViewOfSection`, `MmUnmapViewInSessionSpace` and `MmUnmapViewInSystemSpace` did nothing, and dropping the last
+reference to a section freed nothing. This dates from the first import (`b0a11d0`), so `main` has it. `win32k` makes a
+section for every large bitmap, including the temporary one it paints the desktop into. At 1920x1080, each 1000x1000
+compatible bitmap made and deleted kept 3.8 MB, and each desktop repaint 7.9 MB, plus an open file each time.
+`CreateDIBSection` did not leak.
+
+Now sections count their references and views are unmapped. That temporary desktop bitmap was also the third
+screen-sized buffer above. Idle `user32` program with no window, final build, three runs each:
+
+| Screen | Before the fix | After |
+|---|---|---|
+| 1920x1080 | 53 MB | 45 MB |
+| 2560x1440 | 72 MB | 58 MB |
+| 3840x2160 | 125 MB | 93 MB |
+
+It was 28 MB before the display change. The two buffers left are the screen and the display driver's shadow of it.
+Giving those back (for example with a black desktop, so that they hold only zeros) is not done or tested.
+
+**Tested**, in a tree built on this branch, on NekoNT's virtual screen: `tests/gdi_leak_run.sh` (new; failed first,
+64- and 32-bit: 60 more mappings and about 200 MB after 30 more rounds; passes now), 32-bit environment, window and
+viewer tests, typing, display mode switch 64- and 32-bit, Vulkan bridge, `vkpresent` 64- and 32-bit on Intel Iris Xe
+(same log as the old build when both have the same `ntgpu`), network (`netloop` 64- and 32-bit), `w11_api` 72 of 72 in
+five runs, `tests/w11/threads` 40 of 40 in three runs. **Not tested:** a real desktop window, long sessions, DXVK or
+vkd3d-proton games, the app manager. Code that used a view after unmapping it worked by accident before and would now
+fault. The change has had no independent review.
+
+**Open, separate: each new thread keeps about 0.19 MB** after it exits, even one that does nothing. The old build does
+the same. Not investigated.
