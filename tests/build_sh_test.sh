@@ -1,0 +1,44 @@
+#!/bin/sh
+# Host test for tools/check-deps.sh and build.sh (no compile, no download). The system tree cases run a copy of the scripts under a
+# folder whose name has spaces, with NEKONT_ONLY=sysroot (only build.sh's system tree step).
+cd "$(dirname "$0")/.." || exit 1
+R=$(pwd)
+T=$(mktemp -d) || exit 1
+trap 'rm -rf "${T:?}"' EXIT
+fails=0
+ok()  { echo "PASS $1"; }
+bad() { echo "FAIL $1"; sed 's/^/    /' "$T/out" 2>/dev/null | tail -6; fails=1; }
+
+# a PATH with the basic tools only: no gcc, no 7z
+mkdir "$T/bin"
+for t in sh dash bash dirname basename sed awk sort tr cat mktemp rm grep head printf env python3 git curl pkg-config wayland-scanner; do
+    p=$(command -v "$t") && ln -s "$p" "$T/bin/$t"
+done
+PATH="$T/bin" sh "$R/tools/check-deps.sh" > "$T/out" 2>&1; st=$?
+if [ $st = 1 ] && grep -q '7zip' "$T/out" && grep -q 'build-essential' "$T/out" && grep -q 'sudo apt install' "$T/out"; then ok missing-all-listed; else bad missing-all-listed; fi
+PATH="$T/bin" sh "$R/tools/check-deps.sh" --tests > "$T/out" 2>&1
+if grep -q 'g++-mingw-w64-x86-64' "$T/out" && ! grep -q 'glslang-tools\|qt6-base-dev' "$T/out"; then ok flags-add-requirements; else bad flags-add-requirements; fi
+
+"$R/build.sh" --bogus > "$T/out" 2>&1; st=$?
+if [ $st = 2 ] && grep -q -- '--bogus' "$T/out"; then ok unknown-flag; else bad unknown-flag; fi
+
+C="$T/neko nt"
+mkdir -p "$C/third_party" "$C/tools" "$C/tests" "$C/sysroot/c/Windows/system32"
+cp "$R/build.sh" "$R/mksysroot.py" "$C/"
+cp "$R/third_party/libernt.lock" "$R/third_party/sysroot-required.txt" "$C/third_party/"
+cp "$R"/tools/*.sh "$R"/tools/*.py "$C/tools/"
+. "$R/third_party/libernt.lock"
+echo "$LIBERNT_SHA256 none" > "$C/sysroot/.nekont-image"
+echo installed > "$C/sysroot/c/keep.txt"
+echo new-test > "$C/tests/added.exe"
+only() { NEKONT_ONLY=sysroot "$C/build.sh" "$@" > "$T/out" 2>&1; }
+
+if only && [ "$(cat "$C/sysroot/c/keep.txt")" = installed ] && [ ! -e "$C/sysroot/c/Windows/system32/added.exe" ]; then ok matching-tree-kept; else bad matching-tree-kept; fi
+if only --tests && [ -f "$C/sysroot/c/Windows/system32/added.exe" ] && [ -f "$C/sysroot/c/keep.txt" ]; then ok tests-copied-into-kept-tree; else bad tests-copied-into-kept-tree; fi
+
+echo "0000 none" > "$C/sysroot/.nekont-image"
+if ! only && grep -q -- '--fresh-sysroot' "$T/out" && [ -f "$C/sysroot/c/keep.txt" ]; then ok other-image-stops; else bad other-image-stops; fi
+rm "$C/sysroot/.nekont-image"
+if ! only && grep -q -- '--fresh-sysroot' "$T/out" && [ -f "$C/sysroot/c/keep.txt" ]; then ok unstamped-tree-stops; else bad unstamped-tree-stops; fi
+
+exit $fails

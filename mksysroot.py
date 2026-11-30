@@ -3,6 +3,7 @@
 
 usage: mksysroot.py --image <unpacked LiberNT image> [--out <sysroot>] [--stamp <text>]
        mksysroot.py <LiberNT build output folder> [--out <sysroot>] [--stamp <text>]
+       mksysroot.py --verify [--out <sysroot>]
 
 The image form copies the files of LiberNT's prebuilt image. The build form (for LiberNT development) links the files named in
 the build's own image file list. Both erase <sysroot>/c first."""
@@ -11,12 +12,34 @@ repo = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(repo, 'tools'))
 from win32k_syms import SymsError, write_syms
 
+def ci_path(base, rel):
+    """base/rel, reusing whatever spelling of each part already exists (the tree is looked up without regard to case)."""
+    for part in rel.split('/'):
+        if os.path.isdir(base):
+            part = next((e for e in sorted(os.listdir(base)) if e.lower() == part.lower()), part)
+        base = os.path.join(base, part)
+    return base
+
+def missing_files(tree):
+    with open(os.path.join(repo, 'third_party', 'sysroot-required.txt')) as f:
+        wanted = [l.strip() for l in f if l.strip() and not l.startswith('#')]
+    return [w for w in wanted if not os.path.isfile(ci_path(tree, w))]
+
+def report_missing(missing):
+    print('missing from the system tree:\n  ' + '\n  '.join(missing), file=sys.stderr)
+
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument('build', nargs='?')
 ap.add_argument('--image')
 ap.add_argument('--out', default=os.path.join(repo, 'sysroot'))
 ap.add_argument('--stamp')
+ap.add_argument('--verify', action='store_true', help='only check that <out> has every required file')
 args = ap.parse_args()
+if args.verify:
+    if args.build or args.image: ap.error('--verify checks an existing tree; give no source')
+    missing = missing_files(os.path.abspath(args.out))
+    if missing: report_missing(missing); sys.exit(1)
+    sys.exit(0)
 if bool(args.build) == bool(args.image):
     ap.error('give a LiberNT build folder or --image <dir>, not both')
 out = os.path.abspath(args.out)
@@ -29,14 +52,6 @@ else:
     hive_dir = os.path.join(build, 'boot', 'bootdata')
     if not os.path.isfile(os.path.join(build, 'boot', 'bootcd.effective.lst')):
         sys.exit(f'{build}: not a LiberNT build folder (no boot/bootcd.effective.lst)')
-
-def ci_path(base, rel):
-    """base/rel, reusing whatever spelling of each part already exists (the tree is looked up without regard to case)."""
-    for part in rel.split('/'):
-        if os.path.isdir(base):
-            part = next((e for e in sorted(os.listdir(base)) if e.lower() == part.lower()), part)
-        base = os.path.join(base, part)
-    return base
 
 # the stamp goes first and comes back last, so a run that fails never leaves a tree that looks complete
 stamp = os.path.join(out, '.nekont-image')
@@ -135,12 +150,10 @@ try:
 except (SymsError, OSError) as e:
     syms_error = str(e)
 
-with open(os.path.join(repo, 'third_party', 'sysroot-required.txt')) as f:
-    wanted = [l.strip() for l in f if l.strip() and not l.startswith('#')]
-missing = [w for w in wanted if not os.path.isfile(ci_path(out, w))]
+missing = missing_files(out)
 if missing or syms_error:
     if syms_error: print(syms_error, file=sys.stderr)
-    if missing: print('missing from the system tree:\n  ' + '\n  '.join(missing), file=sys.stderr)
+    if missing: report_missing(missing)
     sys.exit(1)
 if args.stamp is not None:
     with open(stamp, 'w') as f:

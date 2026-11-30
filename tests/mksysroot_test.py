@@ -80,6 +80,19 @@ class ImageModeTest(unittest.TestCase):
         self.assertNotEqual(self.run_it('--stamp', 'abc none').returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(self.out, '.nekont-image')))
 
+    def test_verify_checks_an_existing_tree_without_changing_it(self):
+        self.assertEqual(self.run_it().returncode, 0)
+        keep = os.path.join(self.out, 'c', 'keep.txt')
+        open(keep, 'w').close()
+        verify = lambda: subprocess.run([sys.executable, os.path.join(REPO, 'mksysroot.py'), '--verify', '--out', self.out],
+                                        capture_output=True, text=True)
+        self.assertEqual(verify().returncode, 0)
+        os.remove(os.path.join(self.out, 'c/Windows/system32/cmd.exe'))
+        r = verify()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('c/Windows/system32/cmd.exe', r.stderr)
+        self.assertTrue(os.path.exists(keep))
+
 
 if __name__ == '__main__':
     unittest.main()
