@@ -224,3 +224,12 @@ With it, `tests/net_run.sh --patched` passes 64- and 32-bit, including `tests/dn
 server, which was never asked for `localhost`). One real lookup of `github.com` returned an address. The other tests
 passed with the archive, `w11_api` 72 of 72. With the stock DLLs the socket tests pass and name lookup still fails.
 Still untested: patched behavior of 0001 and 0003 to 0007. The archive is not published.
+
+## Release preparation (nothing published)
+
+Audit of the archive before sharing it: no build-machine paths in the DLLs. Fixed: `SOURCE.txt` named the wrong NekoNT
+commit, no license texts, no build scripts or change date. The final archive (NekoNT `1a1594d`) is
+`nekont-libernt-overlay-8e478a2.zip`, SHA-256 `67156915281b5b18f7083b94aec295f0d24e7bb7f6b59e7455f070eb7151ef40`; its 15
+DLLs are byte-identical to the tested ones and its scripts to that commit. The build folder differs from a fresh copy of
+the pinned source only by the eight patches (and `configure.sh`'s `.rosconfig` folder). Release files and notes are in
+`.cache/libernt-release/` (not in git). `OVERLAY_URL` is still empty.
