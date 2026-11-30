@@ -17,6 +17,7 @@ x86_64-w64-mingw32-gcc -O2 -o ../tests/connto.exe ../tests/connto.c -lws2_32   #
 x86_64-w64-mingw32-gcc -O1 -mwindows -o ../tests/mlook.exe ../tests/mlook.c -luser32 -lgdi32   # mouse-look test, run with NT_INJECT_SCRIPT=tests/mlook.scr (not GPU, same reason)
 x86_64-w64-mingw32-gcc -O2 -o ../tests/d3dheavy.exe ../tests/d3dheavy.c -luser32 -lgdi32   # synthetic heavy D3D9 scene (bridge throughput under DXVK)
 x86_64-w64-mingw32-gcc -O1 -mwindows -o ../tests/modes.exe ../tests/modes.c -luser32 -lgdi32 -ld3d9   # display modes: EnumDisplaySettings / D3D9 adapter modes / ChangeDisplaySettings round trip -> C:\modes.txt
+x86_64-w64-mingw32-g++ -O2 -static -mwindows -o ../tests/d3d12.exe ../tests/w11/d3d12.cpp -luser32 -lgdi32   # D3D12 under vkd3d-proton: render, readback, swapchain -> argv[1]
 # 32-bit (WoW64) ICD + tests: same sources, LiberNT's i686 ReactOS SDK toolchain (rosbe clang, flags from LiberNT
 # submodules/reactos-sdk-flags.cmake, as payloads/mesa32/build-mesa.sh); no i686 mingw gcc on this host. Output out32/ -> SysWOW64.
 CC32=/home/mino/.local/opt/rosbe/llvm/bin/clang; L=/home/mino/src/LiberNT; B=$L/output-Clang-amd64-debug/_wow64_i386

@@ -893,6 +893,7 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
     vstats = getenv("NT_VIEWSTATS") && *getenv("NT_VIEWSTATS") != '0';
     evfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (cur) { pthread_t th; wcur = cur; pthread_create(&th, NULL, waiter, NULL); }
+    const char *why = "close requested";
     while (running) {
         while (wl_display_prepare_read(dp) != 0) wl_display_dispatch_pending(dp);
         wl_display_flush(dp);
@@ -901,16 +902,16 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
         struct pollfd pfd[2 + 1 + DCONN] = { { wl_display_get_fd(dp), POLLIN, 0 }, { evfd, POLLIN, 0 } }; int np = 2 + dma_pollfds(pfd + 2);
         if (poll(pfd, np, 8) > 0 && (pfd[0].revents & POLLIN)) wl_display_read_events(dp); else wl_display_cancel_read(dp);
         if (pfd[1].revents & POLLIN) { uint64_t v; (void)!read(evfd, &v, 8); st_wake++; }
-        if (wl_display_dispatch_pending(dp) < 0) { fprintf(stderr, "ntview-wl: wayland connection error %d\n", wl_display_get_error(dp)); break; }
+        if (wl_display_dispatch_pending(dp) < 0) { fprintf(stderr, "ntview-wl: wayland connection error %d\n", wl_display_get_error(dp)); why = "wayland connection error"; break; }
         if (win_commit_ready()) wl_display_flush(dp);   /* a callback just landed: show the ready buffers before any diffing or copying */
         flush_resize(); double w0 = vstats ? now_s() : 0;
-        if (getppid() != parent) break;
+        if (getppid() != parent) { why = "app process gone"; break; }
         relmode_tick(cur);
         if (read_winlist()) { sync_windows(); dma_recheck(); }
         fs_retry();
         dma_tick(dp, cur);
         int any = 0; for (int i = 0; i < WL_MAX; i++) if (wins[i].used) any = 1;
-        if (any) ever = 1, idle_t = 0; else if (ever) { if (!idle_t) idle_t = now_s(); else if (now_s() - idle_t > 30) break; }   /* all NT windows gone for 30 s */
+        if (any) ever = 1, idle_t = 0; else if (ever) { if (!idle_t) idle_t = now_s(); else if (now_s() - idle_t > 30) { why = "no windows for 30 s"; break; } }   /* all NT windows gone for 30 s */
         /* changed rows inside each shown window's crop since the last pass. Only the window rects are compared/copied (the NT screen is
            large, e.g. 3840x2160, and mostly empty desktop): all bands are found first, then copied into prev, so overlapping windows all
            see a change. A window that is (re)configured, moved or resized (dirty) re-copies its whole rect, since prev is stale outside
@@ -1012,7 +1013,7 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
         win_commit_ready();
         cser = ns; lcx = ncx; lcy = ncy; lcw = ncw; lch = nch;
     }
-    kill(parent, SIGTERM);
+    if (getppid() == parent) { fprintf(stderr, "ntview-wl: exiting (%s), terminating pid %d\n", why, (int)parent); kill(parent, SIGTERM); }
     return 0;
 }
 int main(int argc, char **argv)

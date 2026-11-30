@@ -46,6 +46,21 @@ void *vkb_alloc(size_t n)
 
 /* ---- dispatchable handles: the loader stores its dispatch pointer at offset 0, so each host handle gets a guest wrapper ---- */
 struct vkb_obj { void *loader_data; uint64_t host; struct vkb_obj *next; void *pd; uint32_t qfam; };   /* pd, qfam: devices only (WSI) */
+#ifdef _WIN64
+/* direct driver calls (ntlayer-direct, gpu/vkd_wire.h): the host driver runs in this process, the wrappers are made there with this layout */
+#include <stddef.h>
+#include "vkd_wire.h"
+_Static_assert(offsetof(struct vkb_obj, loader_data) == offsetof(struct vkd_obj, loader_data) && offsetof(struct vkb_obj, host) == offsetof(struct vkd_obj, host) &&
+               offsetof(struct vkb_obj, pd) == offsetof(struct vkd_obj, pd) && offsetof(struct vkb_obj, qfam) == offsetof(struct vkd_obj, qfam), "wrapper layout");
+static int vkd_on; static void *(*vkd_gipa)(const char *);   /* set once, as the driver loads */
+#else
+#include "vkd_wire.h"
+enum { vkd_on = 0 };   /* 32-bit programs always use the bridge */
+#endif
+static struct {   /* direct mode's zero-copy present (gpu/vkd_wire.h) */
+    int (*create)(void *, struct vkd_dma_create *); void (*destroy)(uint32_t);
+    int (*present)(void *, const struct vkd_dma_present *); void (*wait)(volatile uint32_t *, uint32_t, uint32_t);
+} nkd;
 #define NB 1024
 static struct vkb_obj *hb[NB];
 static uint64_t dh2u(const void *h) { return h ? ((const struct vkb_obj *)h)->host : 0; }
@@ -164,14 +179,140 @@ static R *vkb_postk(W *w)
 }
 static void vkb_end(R *r) { (void)r; LeaveCriticalSection(&cs); }
 
+/* ---- queued commands are encoded outside cs (docs/superpowers/specs/2026-11-29-nekovk-lock-design.md) ----
+   The generated thunks of queued commands (vkCmd*, vkUpdateDescriptorSets, the QUEUED set) write their record [u32 len][u32 cmd][params]
+   into a buffer of the calling thread and take cs only to append it, so the queue's append order is still the host's replay order: a thread's
+   records go in call order, and a call the program ordered before another one has already been appended when the other starts. A record that
+   does not fit the private buffer is encoded again on the locked path. NEKOVK_LOCKENC=1: encode under cs, as before. NEKOVK_PRIVBUF=<bytes>:
+   the private buffer's size (tests use a tiny one to exercise the locked path). */
+#define VKB_PRIVBUF (128u << 10)
+struct qbuf { W w; uint32_t size; uint8_t data[]; };
+/* a Win32 TLS slot, not __thread: mingw's emulated TLS is already torn down when DllMain sees DLL_THREAD_DETACH, and freeing the
+   pointer it handed back there corrupted the heap */
+static DWORD q_tls = TLS_OUT_OF_INDEXES;
+static int q_lockenc = -1; static uint32_t q_size = VKB_PRIVBUF;
+static void q_config(void)
+{
+    char b[16];
+    if (GetEnvironmentVariableA("NEKOVK_PRIVBUF", b, sizeof b) > 0 && atoi(b) >= 8) q_size = (uint32_t)atoi(b);
+    q_lockenc = GetEnvironmentVariableA("NEKOVK_LOCKENC", b, sizeof b) > 0 && b[0] == '1' && !b[1];
+}
+static W *vkb_begin_q(uint32_t id)
+{
+    if (q_lockenc < 0) q_config();
+    if (q_lockenc) return vkb_begin(id);
+    if (q_tls == TLS_OUT_OF_INDEXES) return vkb_begin(id);
+    struct qbuf *q = TlsGetValue(q_tls);
+    if (!q) {
+        q = malloc(sizeof *q + q_size); if (!q) return vkb_begin(id);
+        q->size = q_size; TlsSetValue(q_tls, q);
+    }
+    q->w.p = q->data + 4; q->w.end = q->data + q->size; q->w.err = 0;
+    w_u32(&q->w, id);
+    return &q->w;
+}
+/* 1: *w was a private writer the record did not fit in; *w is now the locked writer and the caller encodes the record again */
+static int vkb_retry_locked(W **w, uint32_t id)
+{
+    if (*w == &tw || !(*w)->err) return 0;
+    *w = vkb_begin(id);
+    return 1;
+}
+static R *vkb_post_q(W *w, int kick)
+{
+    if (w == &tw) return kick ? vkb_postk(w) : vkb_post(w);
+    tr.err = 0; tr.p = tr.end = shm + VKB_REP_OFF;   /* no outputs */
+    uint8_t *rec = ((struct qbuf *)w)->data; uint32_t n = (uint32_t)(w->p - (rec + 4)), len = n + 4;   /* w is the qbuf's first member */
+    memcpy(rec, &n, 4);
+    EnterCriticalSection(&cs);
+    if (qbase && !qlen && as_ring()->done == as_head) qbase = 0;   /* nothing in flight: start over (as vkb_begin) */
+    if (len <= VKB_REQ_SIZE - qbase - qlen) {   /* else dropped, as a record that does not fit the shared area is on the locked path */
+        memcpy(shm + VKB_REQ_OFF + qbase + qlen, rec, len);
+        qlen += len;
+        if (kick || qlen >= (as_on() ? VKB_QKICK : VKB_QFLUSH)) vkb_kick();
+    }
+    LeaveCriticalSection(&cs);
+    return &tr;
+}
+static void vkb_end_q(W *w, R *r) { if (w == &tw) vkb_end(r); }
+
 #include "vkb_gen.h"
 _Static_assert(VKB_NCMD < ST_NH - 3, "ST_NH");
 
 /* ---- guest-only commands ---- */
+/* The few driver functions the guest's own code (instance / device creation, extension lists) calls: the bridge thunks, or in direct mode
+   the host driver's (so that code is shared) */
+#define VKD_CALLS(X) \
+    X(GetDeviceQueue, G_) \
+    X(CreateImage, G_) \
+    X(DestroyImage, G_) \
+    X(GetImageMemoryRequirements, G_) \
+    X(AllocateMemory, G_) \
+    X(FreeMemory, G_) \
+    X(BindImageMemory, G_) \
+    X(CreateBuffer, G_) \
+    X(DestroyBuffer, G_) \
+    X(GetBufferMemoryRequirements, G_) \
+    X(BindBufferMemory, G_) \
+    X(MapMemory, G_) \
+    X(CreateCommandPool, G_) \
+    X(DestroyCommandPool, G_) \
+    X(AllocateCommandBuffers, G_) \
+    X(BeginCommandBuffer, G_) \
+    X(EndCommandBuffer, G_) \
+    X(CmdPipelineBarrier, G_) \
+    X(CmdCopyImageToBuffer, G_) \
+    X(CreateFence, G_) \
+    X(DestroyFence, G_) \
+    X(ResetFences, G_) \
+    X(GetFenceStatus, G_) \
+    X(QueueSubmit, G_) \
+    X(QueueWaitIdle, G_) \
+    X(DeviceWaitIdle, G_) \
+    X(GetPhysicalDeviceMemoryProperties, G_) \
+    X(GetPhysicalDeviceProperties2, G_) \
+    X(CreateInstance, G_) \
+    X(CreateDevice, G_) \
+    X(EnumerateInstanceExtensionProperties, G_) \
+    X(EnumerateDeviceExtensionProperties, G_) \
+    X(FreeCommandBuffers, W_) X(WaitForFences, G_)
+#define VKD_FIELD(n, b) PFN_vk##n n;
+#define VKD_BRIDGE(n, b) b##vk##n,
+static struct vkd_calls { VKD_CALLS(VKD_FIELD) } D = { VKD_CALLS(VKD_BRIDGE) };
+#ifdef _WIN64
+/* in direct mode these stay the guest's own functions (window system, and what wraps it); every other name is the host driver's */
+static int guest_own(const char *n)
+{
+    static const char *const own[] = { "vkGetInstanceProcAddr", "vkGetDeviceProcAddr", "vkEnumerateInstanceLayerProperties", "vkEnumerateDeviceLayerProperties",
+        "vkCreateInstance", "vkCreateDevice", "vkEnumerateInstanceExtensionProperties", "vkEnumerateDeviceExtensionProperties",
+        "vkCreateWin32SurfaceKHR", "vkDestroySurfaceKHR", "vkGetPhysicalDeviceWin32PresentationSupportKHR", "vkGetPhysicalDeviceSurfaceSupportKHR",
+        "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfaceFormatsKHR", "vkGetPhysicalDeviceSurfacePresentModesKHR",
+        "vkGetPhysicalDevicePresentRectanglesKHR", "vkGetDeviceGroupPresentCapabilitiesKHR", "vkGetDeviceGroupSurfacePresentModesKHR",
+        "vkGetPhysicalDeviceSurfaceCapabilities2KHR", "vkGetPhysicalDeviceSurfaceFormats2KHR", "vkCreateSwapchainKHR", "vkDestroySwapchainKHR",
+        "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR", "vkQueuePresentKHR", "vkQueueWaitIdle", "vkDeviceWaitIdle",
+        "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceProperties2KHR" };
+    for (size_t i = 0; i < sizeof own / sizeof *own; i++) if (!strcmp(n, own[i])) return 1;
+    return 0;
+}
+static int vkd_open_direct(void)   /* 1: this process goes direct. 0 (static ntlayer, not wanted, or the driver does not load): the bridge */
+{
+    struct vkd_open o = { VKD_OPEN_VERSION, 0, 0 };
+    if (nt_gpu(VKD_OP_OPEN, &o) != 0 || !o.gipa) return 0;
+    vkd_gipa = (void *(*)(const char *))(uintptr_t)o.gipa;
+#define VKD_DIRECT(n, b) D.n = (PFN_vk##n)vkd_gipa("vk" #n);
+    VKD_CALLS(VKD_DIRECT)
+    nkd.create = (int (*)(void *, struct vkd_dma_create *))vkd_gipa("nkd_dmaCreate"); nkd.destroy = (void (*)(uint32_t))vkd_gipa("nkd_dmaDestroy");
+    nkd.present = (int (*)(void *, const struct vkd_dma_present *))vkd_gipa("nkd_dmaPresent"); nkd.wait = (void (*)(volatile uint32_t *, uint32_t, uint32_t))vkd_gipa("nkd_dmaWait");
+    return vkd_on = 1;
+}
+#endif
 static int gcmp(const void *k, const void *e) { return strcmp((const char *)k, ((const struct vkb_gent *)e)->name); }
 static PFN_vkVoidFunction lookup(const char *n)
 {
     if (!n) return NULL;
+#ifdef _WIN64
+    if (vkd_on && !guest_own(n)) return (PFN_vkVoidFunction)vkd_gipa(n);
+#endif
     const struct vkb_gent *e = bsearch(n, vkb_gtab, sizeof vkb_gtab / sizeof *vkb_gtab, sizeof *vkb_gtab, gcmp);
     return e ? e->fn : NULL;
 }
@@ -263,7 +404,7 @@ static int is_ext(const char *n, const char *x) { return !strcmp(n, x); }
 static int ecmp(const void *k, const void *e) { return strcmp((const char *)k, *(const char *const *)e); }
 #define EXT_BODY(CALL) \
     uint32_t n = 0; VkResult res = CALL(&n, NULL); if (res != VK_SUCCESS) return res; \
-    VkExtensionProperties *all = calloc(n + 1, sizeof *all); res = CALL(&n, all); \
+    VkExtensionProperties *all = calloc(n + 2, sizeof *all); res = CALL(&n, all); \
     uint32_t k = 0, surf = 0; \
     if (res != VK_SUCCESS && res != VK_INCOMPLETE) { free(all); return res; } \
     for (uint32_t i = 0; i < n; i++) { /* WSI: the host's surface/swapchain names are passed through; win32_surface is the guest's own */ \
@@ -271,14 +412,57 @@ static int ecmp(const void *k, const void *e) { return strcmp((const char *)k, *
         if (s_ || is_ext(all[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) || \
             bsearch(all[i].extensionName, vkb_exts, sizeof vkb_exts / sizeof *vkb_exts - 1, sizeof *vkb_exts, ecmp)) all[k++] = all[i]; \
     } \
-    if (surf) { VkExtensionProperties w_ = { VK_KHR_WIN32_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_SPEC_VERSION }; all[k++] = w_; } \
+    if (surf) { VkExtensionProperties w_ = { VK_KHR_WIN32_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_SPEC_VERSION }; all[k++] = w_; \
+        VkExtensionProperties c_ = { VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, VK_KHR_GET_SURFACE_CAPABILITIES_2_SPEC_VERSION }; all[k++] = c_; } \
     if (!pProperties) { *pPropertyCount = k; free(all); return VK_SUCCESS; } \
     uint32_t c = *pPropertyCount < k ? *pPropertyCount : k; memcpy(pProperties, all, c * sizeof *all); *pPropertyCount = c; free(all); \
     return c < k ? VK_INCOMPLETE : VK_SUCCESS;
-#define I_CALL(pc, pp) G_vkEnumerateInstanceExtensionProperties(pLayerName, pc, pp)
-#define D_CALL(pc, pp) G_vkEnumerateDeviceExtensionProperties(physicalDevice, pLayerName, pc, pp)
+#define I_CALL(pc, pp) D.EnumerateInstanceExtensionProperties(pLayerName, pc, pp)
+#define D_CALL(pc, pp) D.EnumerateDeviceExtensionProperties(physicalDevice, pLayerName, pc, pp)
 VKAPI_ATTR VkResult VKAPI_CALL W_vkEnumerateInstanceExtensionProperties(const char *pLayerName, uint32_t *pPropertyCount, VkExtensionProperties *pProperties) { EXT_BODY(I_CALL) }
 VKAPI_ATTR VkResult VKAPI_CALL W_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice, const char *pLayerName, uint32_t *pPropertyCount, VkExtensionProperties *pProperties) { EXT_BODY(D_CALL) }
+
+/* A Windows driver gives every adapter a LUID; the Linux driver gives none (Proton's winevulkan adds one). Without it nvapi cannot say which
+   DXGI adapter a GPU is, so a game cannot identify its card. Derived from the device UUID: every process reports the same one per GPU */
+/* the Windows kernel's adapter for this GPU, as a Windows driver would know it: Direct3D (DXGI) takes its LUID from here, so a program can
+   open the same adapter through D3DKMT. Asked once; 0 when D3DKMT offers none with these PCI numbers (the LUID is then made up below). */
+static int kmt_adapter_luid(uint32_t vendor, uint32_t device, uint8_t *luid)
+{
+    static volatile LONG state; static uint32_t k_vendor, k_device; static LUID k_luid;
+    if (!state) {
+        struct { UINT h; LUID luid; ULONG sources; BOOL precise; } list[8]; struct { ULONG n; void *a; } en = { 8, list };
+        HMODULE g = LoadLibraryA("gdi32.dll");
+        LONG (WINAPI *Enum)(void *) = g ? (void *)GetProcAddress(g, "D3DKMTEnumAdapters2") : 0, (WINAPI *Query)(void *) = g ? (void *)GetProcAddress(g, "D3DKMTQueryAdapterInfo") : 0,
+             (WINAPI *Close)(void *) = g ? (void *)GetProcAddress(g, "D3DKMTCloseAdapter") : 0;
+        int found = 0;
+        memset(list, 0, sizeof list);
+        if (Enum && Query && Close && !Enum(&en))
+            for (ULONG i = 0; i < en.n && i < 8; i++) {
+                struct { UINT index, vendor, dev, subvendor, subsystem, revision, bus; } ids = { 0 };
+                struct { UINT h, type; void *data; UINT size; } q = { list[i].h, 31 /* KMTQAITYPE_PHYSICALADAPTERDEVICEIDS */, &ids, sizeof ids };
+                if (!found && !Query(&q)) { k_vendor = ids.vendor; k_device = ids.dev; k_luid = list[i].luid; found = 1; }
+                Close(&list[i].h);
+            }
+        InterlockedExchange(&state, found ? 1 : 2);
+    }
+    if (state != 1 || k_vendor != vendor || k_device != device) return 0;
+    memcpy(luid, &k_luid, VK_LUID_SIZE); return 1;
+}
+static void luid_fill(uint32_t vendor, uint32_t device, const uint8_t *uuid, VkBool32 *valid, uint8_t *luid, uint32_t *nodemask)
+{
+    if (*valid) return;
+    if (kmt_adapter_luid(vendor, device, luid)) { *nodemask = 1; *valid = VK_TRUE; return; }
+    uint32_t lo; memcpy(&lo, uuid, 4); lo |= 0x80000000u;   /* never zero, and apart from the small numbers DXVK invents */
+    memset(luid, 0, VK_LUID_SIZE); memcpy(luid, &lo, 4); *nodemask = 1; *valid = VK_TRUE;
+}
+VKAPI_ATTR void VKAPI_CALL W_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *pProperties)
+{
+    D.GetPhysicalDeviceProperties2(physicalDevice, pProperties);
+    for (VkBaseOutStructure *s = pProperties->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) { VkPhysicalDeviceIDProperties *i = (void *)s; luid_fill(pProperties->properties.vendorID, pProperties->properties.deviceID, i->deviceUUID, &i->deviceLUIDValid, i->deviceLUID, &i->deviceNodeMask); }
+        else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) { VkPhysicalDeviceVulkan11Properties *v = (void *)s; luid_fill(pProperties->properties.vendorID, pProperties->properties.deviceID, v->deviceUUID, &v->deviceLUIDValid, v->deviceLUID, &v->deviceNodeMask); }
+    }
+}
 
 /* wrapper lifetime (queues and command buffers freed with their pool or device keep their wrapper until the handle value is reused) */
 VKAPI_ATTR void VKAPI_CALL W_vkDestroyInstance(VkInstance i, const VkAllocationCallbacks *a) { G_vkDestroyInstance(i, a); dh_free(i); }
@@ -518,14 +702,15 @@ VKAPI_ATTR void VKAPI_CALL G_vkCmdPushDescriptorSetWithTemplate2(VkCommandBuffer
 VKAPI_ATTR VkResult VKAPI_CALL W_vkCreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *pi)
 {
     VkInstanceCreateInfo c = *ci; const char **en = calloc(ci->enabledExtensionCount + 1, sizeof *en); c.enabledExtensionCount = 0;
-    for (uint32_t i = 0; i < ci->enabledExtensionCount; i++)   /* the host has no win32 surface: guest-only */
-        if (!is_ext(ci->ppEnabledExtensionNames[i], VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) en[c.enabledExtensionCount++] = ci->ppEnabledExtensionNames[i];
+    for (uint32_t i = 0; i < ci->enabledExtensionCount; i++)   /* the host has no win32 surface: guest-only, as is caps2 (G_ below) */
+        if (!is_ext(ci->ppEnabledExtensionNames[i], VK_KHR_WIN32_SURFACE_EXTENSION_NAME) &&
+            !is_ext(ci->ppEnabledExtensionNames[i], VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) en[c.enabledExtensionCount++] = ci->ppEnabledExtensionNames[i];
     c.ppEnabledExtensionNames = en;
-    VkResult r = G_vkCreateInstance(&c, a, pi); free(en); return r;
+    VkResult r = D.CreateInstance(&c, a, pi); free(en); return r;
 }
 VKAPI_ATTR VkResult VKAPI_CALL W_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *pDevice)
 {
-    VkResult r = G_vkCreateDevice(pd, ci, a, pDevice);
+    VkResult r = D.CreateDevice(pd, ci, a, pDevice);
     if (r == VK_SUCCESS) { struct vkb_obj *o = (struct vkb_obj *)*pDevice; o->pd = pd; o->qfam = ci->queueCreateInfoCount ? ci->pQueueCreateInfos[0].queueFamilyIndex : 0; }
     return r;
 }
@@ -558,6 +743,18 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysical
 {   /* BGRA: the byte order of a 32 bpp BI_RGB DIB, so present needs no swizzle */
     (void)pd; (void)s; static const VkSurfaceFormatKHR fm[] = { { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR }, { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR } };
     WSI_LIST(VkSurfaceFormatKHR, fm, n, f);
+}
+/* caps2: vkd3d-proton calls these without looking for the extension. No extension structs are filled in. */
+VKAPI_ATTR VkResult VKAPI_CALL G_vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR *i, VkSurfaceCapabilities2KHR *c)
+{
+    return G_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, i->surface, &c->surfaceCapabilities);
+}
+VKAPI_ATTR VkResult VKAPI_CALL G_vkGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR *i, uint32_t *n, VkSurfaceFormat2KHR *f)
+{
+    VkSurfaceFormatKHR fm[8]; uint32_t k = 8; VkResult r = G_vkGetPhysicalDeviceSurfaceFormatsKHR(pd, i->surface, &k, fm); if (r) return r;
+    if (!f) { *n = k; return VK_SUCCESS; }
+    uint32_t c = *n < k ? *n : k; for (uint32_t j = 0; j < c; j++) f[j].surfaceFormat = fm[j];
+    *n = c; return c < k ? VK_INCOMPLETE : VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL G_vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *n, VkPresentModeKHR *m)
 {
@@ -604,9 +801,16 @@ static void sc_drain_all(VkDevice d)
     for (struct wswap *s = sclist; s; s = s->link) if (!d || s->dev == d) sc_drain(s);
     LeaveCriticalSection(&sccs);
 }
-VKAPI_ATTR VkResult VKAPI_CALL W_vkQueueWaitIdle(VkQueue q) { VkResult r = G_vkQueueWaitIdle(q); sc_drain_all(NULL); return r; }
-VKAPI_ATTR VkResult VKAPI_CALL W_vkDeviceWaitIdle(VkDevice d) { VkResult r = G_vkDeviceWaitIdle(d); sc_drain_all(d); return r; }
+VKAPI_ATTR VkResult VKAPI_CALL W_vkQueueWaitIdle(VkQueue q) { VkResult r = D.QueueWaitIdle(q); sc_drain_all(NULL); return r; }
+VKAPI_ATTR VkResult VKAPI_CALL W_vkDeviceWaitIdle(VkDevice d) { VkResult r = D.DeviceWaitIdle(d); sc_drain_all(d); return r; }
 static void stats_blit(uint64_t t);
+/* wait while a slot's control word equals expect: ntlayer's futex wait on the bridge's shared memory, or on direct mode's own words */
+static void slot_wait(volatile LONG *word, uint32_t expect, uint32_t ms)
+{
+    if (vkd_on) { nkd.wait((volatile uint32_t *)word, expect, ms); return; }
+    struct { uint64_t addr; uint32_t expect, ms; } wa = { (uintptr_t)word, expect, ms };
+    nt_gpu(2, &wa);
+}
 /* dma: the app stopped presenting (gdi_ms ago) and its last image was not mirrored: mirror it now, unless it was acquired again since. The copy
    goes on the presenting queue after that present's submit; ntgpu's own fence wait for it ordinarily ended long before gdi_ms */
 static void sc_trail(struct wswap *s)
@@ -618,7 +822,7 @@ static void sc_trail(struct wswap *s)
         if (WaitForSingleObject(s->idle[k], 0) == WAIT_OBJECT_0) {
             VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &s->cb[i], 0, NULL };
             ResetEvent(s->idle[k]);
-            if (G_vkQueueSubmit(s->pq, 1, &si, s->fence[k]) == VK_SUCCESS) { EnterCriticalSection(&s->qcs); s->fifo[s->qt++ % SC_MAX] = k; LeaveCriticalSection(&s->qcs); }
+            if (D.QueueSubmit(s->pq, 1, &si, s->fence[k]) == VK_SUCCESS) { EnterCriticalSection(&s->qcs); s->fifo[s->qt++ % SC_MAX] = k; LeaveCriticalSection(&s->qcs); }
             else SetEvent(s->idle[k]);
             s->trail = -1; s->lastmir = now;
         }
@@ -641,6 +845,7 @@ static DWORD WINAPI sc_thread(void *arg)
            there would stall the app's calls (the poll was ~4 round trips a frame) */
         VkResult r; int spins = 0;
         for (;;) {
+            if (vkd_on) { r = D.WaitForFences(s->dev, 1, &s->fence[k], VK_TRUE, 1000000000ull); if (r == VK_TIMEOUT) continue; break; }
             int w = gw_slot(1, 1000000000ull);
             if (w >= 0) {
                 struct vkb_wait *h = (struct vkb_wait *)(shm + VKB_WAIT_OFF + (size_t)w * VKB_WAIT_STRIDE);
@@ -648,7 +853,7 @@ static DWORD WINAPI sc_thread(void *arg)
                 memcpy((uint8_t *)h + sizeof *h, &s->fence[k], 8);
                 if (!gw_run(w, &r)) { if (r == VK_TIMEOUT) continue; break; }
             }
-            if ((r = G_vkGetFenceStatus(s->dev, s->fence[k])) != VK_NOT_READY) break;   /* no channel or no free slot: poll */
+            if ((r = D.GetFenceStatus(s->dev, s->fence[k])) != VK_NOT_READY) break;   /* no channel or no free slot: poll */
             Sleep(++spins < 4 ? 0 : 1);
         }
         uint64_t t0 = stats_on() ? __rdtsc() : 0;
@@ -659,7 +864,7 @@ static DWORD WINAPI sc_thread(void *arg)
             if (dc) { GdiFlush(); memcpy(s->bits, s->map[k], (size_t)s->w * s->h * 4); BitBlt(dc, 0, 0, s->w, s->h, s->mdc, 0, 0, SRCCOPY); GdiFlush(); ReleaseDC(s->hwnd, dc); }
             else InterlockedExchange(&s->err, VK_ERROR_SURFACE_LOST_KHR);
         } else InterlockedExchange(&s->err, r);
-        G_vkResetFences(s->dev, 1, &s->fence[k]);
+        D.ResetFences(s->dev, 1, &s->fence[k]);
         if (t0) stats_blit(__rdtsc() - t0);
         EnterCriticalSection(&s->qcs); s->qh++; LeaveCriticalSection(&s->qcs);
         SetEvent(s->idle[k]);
@@ -667,7 +872,7 @@ static DWORD WINAPI sc_thread(void *arg)
 }
 static int memtype(VkPhysicalDevice pd, uint32_t bits, VkMemoryPropertyFlags want)
 {
-    VkPhysicalDeviceMemoryProperties mp; G_vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    VkPhysicalDeviceMemoryProperties mp; D.GetPhysicalDeviceMemoryProperties(pd, &mp);
     for (uint32_t i = 0; i < mp.memoryTypeCount; i++) if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) return (int)i;
     return -1;
 }
@@ -679,17 +884,18 @@ static void sc_free(struct wswap *s)
         EnterCriticalSection(&sccs); for (struct wswap **pp = &sclist; *pp; pp = &(*pp)->link) if (*pp == s) { *pp = s->link; break; } LeaveCriticalSection(&sccs);
     }
     if (s->work) CloseHandle(s->work);
-    for (uint32_t k = 0; k < SC_MAX; k++) { if (s->idle[k]) CloseHandle(s->idle[k]); if (s->fence[k]) G_vkDestroyFence(d, s->fence[k], NULL); }
+    for (uint32_t k = 0; k < SC_MAX; k++) { if (s->idle[k]) CloseHandle(s->idle[k]); if (s->fence[k]) D.DestroyFence(d, s->fence[k], NULL); }
     DeleteCriticalSection(&s->qcs); DeleteCriticalSection(&s->pcs);
     if (s->dma) {   /* ntgpu owns the images: it waits for its last fences, tells the viewer and frees them */
-        W *w = vkb_begin(VKB_CMD_DMASC); w_u64(w, dh2u(d)); w_u32(w, 0); w_u32(w, s->slot); vkb_end(vkb_call(w));
+        if (vkd_on) nkd.destroy(s->slot);
+        else { W *w = vkb_begin(VKB_CMD_DMASC); w_u64(w, dh2u(d)); w_u32(w, 0); w_u32(w, s->slot); vkb_end(vkb_call(w)); }
         memset(s->img, 0, sizeof s->img);
     }
     if (s->mdc) DeleteDC(s->mdc);
     if (s->dib) DeleteObject(s->dib);
-    if (s->pool) { W_vkFreeCommandBuffers(d, s->pool, s->n, s->cb); G_vkDestroyCommandPool(d, s->pool, NULL); }
-    for (uint32_t k = 0; k < SC_MAX; k++) { if (s->rb[k]) G_vkDestroyBuffer(d, s->rb[k], NULL); if (s->rbmem[k]) G_vkFreeMemory(d, s->rbmem[k], NULL); }
-    for (uint32_t i = 0; i < s->n; i++) { if (s->img[i]) G_vkDestroyImage(d, s->img[i], NULL); if (s->imem[i]) G_vkFreeMemory(d, s->imem[i], NULL); }
+    if (s->pool) { D.FreeCommandBuffers(d, s->pool, s->n, s->cb); D.DestroyCommandPool(d, s->pool, NULL); }
+    for (uint32_t k = 0; k < SC_MAX; k++) { if (s->rb[k]) D.DestroyBuffer(d, s->rb[k], NULL); if (s->rbmem[k]) D.FreeMemory(d, s->rbmem[k], NULL); }
+    for (uint32_t i = 0; i < s->n; i++) { if (s->img[i]) D.DestroyImage(d, s->img[i], NULL); if (s->imem[i]) D.FreeMemory(d, s->imem[i], NULL); }
     free(s);
 }
 #define SCK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { sc_free(s); return r_; } } while (0)
@@ -699,7 +905,7 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkCreateSwapchainKHR(VkDevice d, const VkSwapch
     struct wswap *s = calloc(1, sizeof *s); if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     InitializeCriticalSection(&s->qcs); InitializeCriticalSection(&s->pcs); s->trail = -1; s->dev = d; s->hwnd = ((struct wsurf *)ci->surface)->hwnd; s->w = ci->imageExtent.width; s->h = ci->imageExtent.height;
     s->n = ci->minImageCount < 2 ? 2 : ci->minImageCount > SC_MAX ? SC_MAX : ci->minImageCount;
-    G_vkGetDeviceQueue(d, dv->qfam, 0, &s->q);
+    D.GetDeviceQueue(d, dv->qfam, 0, &s->q);
     /* the images: plain host images (the app renders into them directly) */
     const void *fl = NULL;   /* keep only VkImageFormatListCreateInfo from the swapchain's chain */
     for (const VkBaseInStructure *p = ci->pNext; p; p = p->pNext) if (p->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) fl = p;
@@ -712,6 +918,11 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkCreateSwapchainKHR(VkDevice d, const VkSwapch
        present below) without a viewer that imports dmabufs, with NT_DMABUF=0 on the host, or for a format/usage the driver cannot export */
     if (ci->imageArrayLayers == 1 && ci->imageSharingMode == VK_SHARING_MODE_EXCLUSIVE) {
         uint32_t n = s->n + 2 > SC_MAX ? SC_MAX : s->n + 2, nvf = fl ? fli.viewFormatCount : 0;
+        if (vkd_on) {
+            struct vkd_dma_create c = { n, s->w, s->h, ci->imageFormat, ic.usage, ic.flags, nvf, 0, nvf ? (const uint32_t *)fli.pViewFormats : NULL };
+            if (nkd.create(d, &c) == VK_SUCCESS) { s->dma = 1; s->n = n; s->slot = c.slot; s->gdi_ms = c.gdi_ms; s->fm = (volatile LONG *)c.words;
+                for (uint32_t i = 0; i < n; i++) s->img[i] = (VkImage)c.images[i]; }
+        } else {
         W *w = vkb_begin(VKB_CMD_DMASC); w_u64(w, dh2u(d)); w_u32(w, n); w_u32(w, s->w); w_u32(w, s->h); w_u32(w, ci->imageFormat);
         w_u32(w, ic.usage); w_u32(w, ic.flags); w_u32(w, nvf); for (uint32_t j = 0; j < nvf; j++) w_u32(w, fli.pViewFormats[j]);
         R *r = vkb_call(w); VkResult res = (VkResult)r_u32(r); uint32_t slot = r_u32(r), gms = r_u32(r);
@@ -719,61 +930,62 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkCreateSwapchainKHR(VkDevice d, const VkSwapch
         if (!r->err && res == VK_SUCCESS) { s->dma = 1; s->n = n; s->slot = slot; s->gdi_ms = gms; s->fm = (volatile LONG *)(shm + VKB_DMA_OFF + (slot & 0xff) * VKB_DMA_STRIDE); }
         else memset(s->img, 0, sizeof s->img);
         vkb_end(r);
+        }
     }
     for (uint32_t i = 0; i < s->n && !s->dma; i++) {
-        SCK(G_vkCreateImage(d, &ic, NULL, &s->img[i]));
-        VkMemoryRequirements mr; G_vkGetImageMemoryRequirements(d, s->img[i], &mr);
+        SCK(D.CreateImage(d, &ic, NULL, &s->img[i]));
+        VkMemoryRequirements mr; D.GetImageMemoryRequirements(d, s->img[i], &mr);
         int t = memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT); if (t < 0) t = memtype(pd, mr.memoryTypeBits, 0);
         VkMemoryAllocateInfo ma = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)t };
-        SCK(G_vkAllocateMemory(d, &ma, NULL, &s->imem[i])); SCK(G_vkBindImageMemory(d, s->img[i], s->imem[i], 0));
+        SCK(D.AllocateMemory(d, &ma, NULL, &s->imem[i])); SCK(D.BindImageMemory(d, s->img[i], s->imem[i], 0));
     }
     /* readback buffers (HOST_VISIBLE: allocated from the shared heap, so mapped here without a copy): one per image, else one */
     VkBufferCreateInfo bc = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)s->w * s->h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE };
     uint32_t nrb = s->dma ? 2 : s->n;   /* dma: the GDI mirror is occasional, two slots are plenty */
     for (uint32_t k = 0; k < nrb; k++) {
-        VkResult r = G_vkCreateBuffer(d, &bc, NULL, &s->rb[k]);
-        VkMemoryRequirements mr; if (r == VK_SUCCESS) G_vkGetBufferMemoryRequirements(d, s->rb[k], &mr);
+        VkResult r = D.CreateBuffer(d, &bc, NULL, &s->rb[k]);
+        VkMemoryRequirements mr; if (r == VK_SUCCESS) D.GetBufferMemoryRequirements(d, s->rb[k], &mr);
         int t = r ? -1 : memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         if (t < 0 && r == VK_SUCCESS) t = memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if (t < 0 && r == VK_SUCCESS) r = VK_ERROR_OUT_OF_HOST_MEMORY;
         VkMemoryAllocateInfo ma = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, r ? 0 : mr.size, (uint32_t)t };
-        if (r == VK_SUCCESS) r = G_vkAllocateMemory(d, &ma, NULL, &s->rbmem[k]);
-        if (r == VK_SUCCESS) r = G_vkBindBufferMemory(d, s->rb[k], s->rbmem[k], 0);
-        if (r == VK_SUCCESS) r = G_vkMapMemory(d, s->rbmem[k], 0, VK_WHOLE_SIZE, 0, &s->map[k]);
+        if (r == VK_SUCCESS) r = D.AllocateMemory(d, &ma, NULL, &s->rbmem[k]);
+        if (r == VK_SUCCESS) r = D.BindBufferMemory(d, s->rb[k], s->rbmem[k], 0);
+        if (r == VK_SUCCESS) r = D.MapMemory(d, s->rbmem[k], 0, VK_WHOLE_SIZE, 0, &s->map[k]);
         if (r != VK_SUCCESS) {   /* out of heap: keep what fits (the first is required) */
-            if (s->rb[k]) G_vkDestroyBuffer(d, s->rb[k], NULL);
-            if (s->rbmem[k]) G_vkFreeMemory(d, s->rbmem[k], NULL);
+            if (s->rb[k]) D.DestroyBuffer(d, s->rb[k], NULL);
+            if (s->rbmem[k]) D.FreeMemory(d, s->rbmem[k], NULL);
             s->rb[k] = VK_NULL_HANDLE; s->rbmem[k] = VK_NULL_HANDLE;
             if (!k) { sc_free(s); return r; }
             break;
         }
     }
     s->nrb = s->rb[nrb - 1] ? nrb : 1;
-    for (uint32_t k = s->nrb; k < s->n; k++) if (s->rb[k]) { G_vkDestroyBuffer(d, s->rb[k], NULL); G_vkFreeMemory(d, s->rbmem[k], NULL); s->rb[k] = VK_NULL_HANDLE; s->rbmem[k] = VK_NULL_HANDLE; }
+    for (uint32_t k = s->nrb; k < s->n; k++) if (s->rb[k]) { D.DestroyBuffer(d, s->rb[k], NULL); D.FreeMemory(d, s->rbmem[k], NULL); s->rb[k] = VK_NULL_HANDLE; s->rbmem[k] = VK_NULL_HANDLE; }
     /* one pre-recorded copy per image: PRESENT_SRC -> TRANSFER_SRC, copy to its readback slot (image i -> slot i % nrb), back to PRESENT_SRC */
     VkCommandPoolCreateInfo pc = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, 0, dv->qfam };
-    SCK(G_vkCreateCommandPool(d, &pc, NULL, &s->pool));
+    SCK(D.CreateCommandPool(d, &pc, NULL, &s->pool));
     VkCommandBufferAllocateInfo ca = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, s->n };
-    SCK(G_vkAllocateCommandBuffers(d, &ca, s->cb));
+    SCK(D.AllocateCommandBuffers(d, &ca, s->cb));
     for (uint32_t i = 0; i < s->n; i++) {
         VkCommandBuffer cb = s->cb[i]; VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        SCK(G_vkBeginCommandBuffer(cb, &bi));
+        SCK(D.BeginCommandBuffer(cb, &bi));
         VkImageMemoryBarrier ib = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                                     VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
                                     s->img[i], { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-        G_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+        D.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
         VkBufferImageCopy rg = { 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { s->w, s->h, 1 } };
         VkBuffer rb = s->rb[i % s->nrb];
-        G_vkCmdCopyImageToBuffer(cb, s->img[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &rg);
+        D.CmdCopyImageToBuffer(cb, s->img[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &rg);
         ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; ib.dstAccessMask = 0; ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         VkBufferMemoryBarrier bb = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
                                      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, rb, 0, VK_WHOLE_SIZE };
-        G_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 1, &bb, 1, &ib);
-        SCK(G_vkEndCommandBuffer(cb));
+        D.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 1, &bb, 1, &ib);
+        SCK(D.EndCommandBuffer(cb));
     }
     VkFenceCreateInfo fc = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     for (uint32_t k = 0; k < s->nrb; k++) {
-        SCK(G_vkCreateFence(d, &fc, NULL, &s->fence[k]));
+        SCK(D.CreateFence(d, &fc, NULL, &s->fence[k]));
         if (!(s->idle[k] = CreateEventA(NULL, TRUE, TRUE, NULL))) { sc_free(s); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     }
     BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), (LONG)s->w, -(LONG)s->h, 1, 32, BI_RGB } };
@@ -801,23 +1013,21 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkAcquireNextImageKHR(VkDevice d, VkSwapchainKH
         for (LONG pace = s->fm[3]; pace > 0 && timeout && !(s->fm[1] & VKB_DMAF_MIRROR); ) {
             LONG rt = s->fm[2]; if ((LONG)(s->npres - (uint32_t)rt) < pace) break;
             ULONGLONG el = GetTickCount64() - t0; if (el >= 50 || el >= ms) break;
-            struct { uint64_t addr; uint32_t expect, ms; } wa = { (uintptr_t)&s->fm[2], (uint32_t)rt, (uint32_t)(50 - el) };
-            nt_gpu(2, &wa);
+            slot_wait(&s->fm[2], (uint32_t)rt, (uint32_t)(50 - el));
         }
         for (;;) {
             LONG v = *s->fm;
             if (v) { i = (uint32_t)__builtin_ctz((unsigned)v); if (InterlockedCompareExchange(s->fm, v & ~(LONG)(1u << i), v) == v) break; continue; }
             if (!timeout) return VK_NOT_READY;
             ULONGLONG el = GetTickCount64() - t0; if (el >= ms) return VK_TIMEOUT;
-            struct { uint64_t addr; uint32_t expect, ms; } wa = { (uintptr_t)s->fm, 0, (uint32_t)(ms - el < 100 ? ms - el : 100) };
-            nt_gpu(2, &wa);
+            slot_wait(s->fm, 0, (uint32_t)(ms - el < 100 ? ms - el : 100));
         }
         EnterCriticalSection(&s->pcs); s->acq |= 1u << i; LeaveCriticalSection(&s->pcs);
         WaitForSingleObject(s->idle[i % s->nrb], INFINITE);   /* a GDI mirror copy of it may still run */
         *idx = i;
         if (!sem && !f) return VK_SUCCESS;
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 0, NULL, sem ? 1 : 0, &sem };
-        return G_vkQueueSubmit(s->q, 1, &si, f);
+        return D.QueueSubmit(s->q, 1, &si, f);
     }
     uint32_t i = s->next, k = i % s->nrb;
     if (WaitForSingleObject(s->idle[k], timeout == UINT64_MAX ? INFINITE : (DWORD)(timeout / 1000000 > 0xfffffffe ? 0xfffffffe : timeout / 1000000)) != WAIT_OBJECT_0)
@@ -825,7 +1035,7 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkAcquireNextImageKHR(VkDevice d, VkSwapchainKH
     *idx = i; s->next = (s->next + 1) % s->n;
     if (!sem && !f) return VK_SUCCESS;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 0, NULL, sem ? 1 : 0, &sem };
-    return G_vkQueueSubmit(s->q, 1, &si, f);
+    return D.QueueSubmit(s->q, 1, &si, f);
 }
 VKAPI_ATTR VkResult VKAPI_CALL G_vkAcquireNextImage2KHR(VkDevice d, const VkAcquireNextImageInfoKHR *i, uint32_t *idx)
 {
@@ -872,7 +1082,7 @@ static VkResult present_dma(VkQueue q, struct wswap *s, uint32_t i, const VkPres
         for (uint32_t j = 0; j < nw; j++) st[j] = VK_PIPELINE_STAGE_TRANSFER_BIT;
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, nw, pi->pWaitSemaphores, st, 1, &s->cb[i], 0, NULL };
         ResetEvent(s->idle[k]);
-        r = G_vkQueueSubmit(q, 1, &si, s->fence[k]); free(st);
+        r = D.QueueSubmit(q, 1, &si, s->fence[k]); free(st);
         if (r == VK_SUCCESS) { EnterCriticalSection(&s->qcs); s->fifo[s->qt++ % SC_MAX] = k; LeaveCriticalSection(&s->qcs); SetEvent(s->work); nw = 0; s->lastmir = now; }
         else SetEvent(s->idle[k]);
     }
@@ -880,7 +1090,11 @@ static VkResult present_dma(VkQueue q, struct wswap *s, uint32_t i, const VkPres
     RECT rc; POINT o = { 0, 0 }; HWND root = GetAncestor(s->hwnd, GA_ROOT);
     if (!GetClientRect(s->hwnd, &rc)) rc.right = rc.bottom = rc.left = rc.top = 0;
     ClientToScreen(s->hwnd, &o);
-    if (r == VK_SUCCESS) {
+    if (r == VK_SUCCESS && vkd_on) {
+        uint64_t ws[64]; for (uint32_t j = 0; j < nw && j < 64; j++) ws[j] = (uint64_t)pi->pWaitSemaphores[j];
+        struct vkd_dma_present p = { s->slot, i, (uint32_t)(uintptr_t)(root ? root : s->hwnd), o.x, o.y, (uint32_t)(rc.right - rc.left), (uint32_t)(rc.bottom - rc.top), nw, ws };
+        r = (VkResult)nkd.present(q, &p);
+    } else if (r == VK_SUCCESS) {
         W *w = vkb_begin(VKB_CMD_DMAPRESENT); w_u64(w, dh2u(q)); w_u32(w, s->slot); w_u32(w, i); w_u32(w, (uint32_t)(uintptr_t)(root ? root : s->hwnd));
         w_u32(w, (uint32_t)o.x); w_u32(w, (uint32_t)o.y); w_u32(w, (uint32_t)(rc.right - rc.left)); w_u32(w, (uint32_t)(rc.bottom - rc.top));
         w_u32(w, nw); for (uint32_t j = 0; j < nw; j++) w_u64(w, (uint64_t)pi->pWaitSemaphores[j]);
@@ -905,7 +1119,7 @@ static VkResult present1(VkQueue q, struct wswap *s, uint32_t i, const VkPresent
     for (uint32_t j = 0; j < pi->waitSemaphoreCount; j++) st[j] = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount, pi->pWaitSemaphores, st, 1, &s->cb[i], 0, NULL };
     ResetEvent(s->idle[k]);
-    r = G_vkQueueSubmit(q, 1, &si, s->fence[k]); free(st);
+    r = D.QueueSubmit(q, 1, &si, s->fence[k]); free(st);
     if (r != VK_SUCCESS) { SetEvent(s->idle[k]); return r; }
     EnterCriticalSection(&s->qcs); s->fifo[s->qt++ % SC_MAX] = k; LeaveCriticalSection(&s->qcs);
     SetEvent(s->work);
@@ -928,7 +1142,12 @@ VKAPI_ATTR VkResult VKAPI_CALL G_vkQueuePresentKHR(VkQueue q, const VkPresentInf
 /* ---- ICD interface (Khronos loader-ICD contract, as LiberNT's vulkan-1 loader implements it) ---- */
 __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pVersion)
 {
+#ifdef _WIN64
+    if (!shm && !vkd_on) vkd_open_direct();
+    if (!shm && !vkd_on) {
+#else
     if (!shm) {
+#endif
         uint64_t m = 0; if (nt_gpu(0, &m) != 0 || !m) return VK_ERROR_INCOMPATIBLE_DRIVER; shm = (uint8_t *)(uintptr_t)m;
 #ifdef _WIN64
         __atomic_or_fetch(&((struct vkb_ctl *)shm)->pad, VKB_CTLF_GBAR, __ATOMIC_SEQ_CST);   /* this nekovk maps VKB_MAPINFO_ABS (ReBAR) */
@@ -939,9 +1158,19 @@ __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL vk_icdNegotiateLoaderICDInt
 }
 __declspec(dllexport) VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName) { return G_vkGetInstanceProcAddr(instance, pName); }
 
+/* How often cs is retried before a thread sleeps on it (LiberNT's RtlEnterCriticalSection, on machines with more than one CPU). Off by
+   default: with 4000, tests/vkmt showed no gain in waits, run time or CPU with private encoding (and 7.5% slower with NEKOVK_LOCKENC=1
+   in the replay-bound run). NEKOVK_SPIN=<n> turns it on. */
+static DWORD cs_spin(void)
+{
+    char b[16];
+    return GetEnvironmentVariableA("NEKOVK_SPIN", b, sizeof b) > 0 ? (DWORD)atoi(b) : 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID r)
 {
     (void)h; (void)r;
-    if (why == DLL_PROCESS_ATTACH) { InitializeCriticalSection(&cs); InitializeCriticalSection(&tcs); InitializeCriticalSection(&sccs); }
+    if (why == DLL_PROCESS_ATTACH) { InitializeCriticalSectionAndSpinCount(&cs, cs_spin()); InitializeCriticalSection(&tcs); InitializeCriticalSection(&sccs); q_tls = TlsAlloc(); }
+    else if (why == DLL_THREAD_DETACH && q_tls != TLS_OUT_OF_INDEXES) { free(TlsGetValue(q_tls)); TlsSetValue(q_tls, NULL); }
     return TRUE;
 }

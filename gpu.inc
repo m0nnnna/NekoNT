@@ -147,6 +147,11 @@ static NTSTATUS ntgpu_syscall(struct sc *c)
     case 2: return ntgpu_wait((const u8 *)c->a[1]);
     case 3: return ntgpu_gwait(c->a[1]);
     case 4: return ntgpu_kick();
+#ifdef NT_VKD
+    case VKD_OP_OPEN: return vkd_open((struct vkd_open *)c->a[1]);
+#else
+    case 5: if (vkd_why[0] && getenv("NT_GPU") && !wow64) { static int said; if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) vkd_route(vkd_why); } break;   /* VKD_OP_OPEN */
+#endif
     }
     return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
 }

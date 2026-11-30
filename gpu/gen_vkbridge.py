@@ -23,6 +23,7 @@ GUEST_ONLY = {'vkGetInstanceProcAddr', 'vkGetDeviceProcAddr', 'vkEnumerateDevice
 WSI = {'vkCreateWin32SurfaceKHR', 'vkDestroySurfaceKHR', 'vkGetPhysicalDeviceWin32PresentationSupportKHR', 'vkGetPhysicalDeviceSurfaceSupportKHR',
        'vkGetPhysicalDeviceSurfaceCapabilitiesKHR', 'vkGetPhysicalDeviceSurfaceFormatsKHR', 'vkGetPhysicalDeviceSurfacePresentModesKHR',
        'vkGetPhysicalDevicePresentRectanglesKHR', 'vkGetDeviceGroupPresentCapabilitiesKHR', 'vkGetDeviceGroupSurfacePresentModesKHR',
+       'vkGetPhysicalDeviceSurfaceCapabilities2KHR', 'vkGetPhysicalDeviceSurfaceFormats2KHR',
        'vkCreateSwapchainKHR', 'vkDestroySwapchainKHR', 'vkGetSwapchainImagesKHR', 'vkAcquireNextImageKHR', 'vkAcquireNextImage2KHR', 'vkQueuePresentKHR'}
 GUEST_ONLY |= WSI
 WSI_OTHER = re.compile(r'Surface|Swapchain|Present')   # other WSI commands: not in the name table (their handles are guest objects)
@@ -35,7 +36,9 @@ GUEST_WRAP = {'vkEnumerateInstanceExtensionProperties', 'vkEnumerateDeviceExtens
               # also wait for the pipelined presents (nekovk.c sc_thread)
               'vkQueueWaitIdle', 'vkDeviceWaitIdle',
               # blocking GPU waits run off the host replay loop (nekovk.c W_vkWaitForFences, vkb_wire.h VKB_WAIT_OFF)
-              'vkWaitForFences', 'vkWaitSemaphores'}
+              'vkWaitForFences', 'vkWaitSemaphores',
+              # reports an adapter LUID where the Linux driver has none (nekovk.c W_vkGetPhysicalDeviceProperties2)
+              'vkGetPhysicalDeviceProperties2'}
 # besides void vkCmd*: void input-only commands the guest queues instead of a round trip each (see vkb_post in nekovk.c)
 DEFERRED = {'vkUpdateDescriptorSets'}
 # VkResult commands without outputs that practically only fail on out-of-memory or device loss: queued like DEFERRED, the guest returns
@@ -277,6 +280,8 @@ def emit(vk):
     for c in vk.commands.values():
         if c.alias: continue
         ok = not c.protect and (c.returnType in RET32 or c.returnType in RET64 or c.returnType == 'void') and all(param_ok(p) for p in c.params)
+        # surface and swapchain handles are guest objects: a host command taking one (vkSetLatencySleepModeNV) would crash the driver
+        if any(p.type in ('VkSurfaceKHR', 'VkSwapchainKHR') for p in c.params): ok = False
         if c.name in GUEST_ONLY: ok = True
         if ok: cmds.append(c)
         else: unsup.append(c.name)
@@ -318,21 +323,28 @@ def emit(vk):
     for c in cmds:
         if c.name in GUEST_ONLY: P('%s;' % proto(c, 'G_')); continue
         if c.name in GUEST_WRAP: P('%s;' % proto(c, 'W_'))
-        P('VKB_FN %s {' % proto(c, 'G_'))
-        P('    W *w = vkb_begin(VKB_ID_%s);' % c.name)
-        for p in c.params:
-            x = enc_param(c, p, 'sk' if is_out(p) else 'in')
-            if x: P('    ' + x)
         # void, input-only commands (command recording, descriptor writes) are queued and travel with the next synchronous call
         defer = c.returnType == 'void' and not any(is_out(p) for p in c.params) and (c.name.startswith('vkCmd') or c.name in DEFERRED)
         if c.name in QUEUED: assert c.returnType == 'VkResult' and not any(is_out(p) for p in c.params), c.name
-        P('    R *r = %s(w);' % ('vkb_postk' if c.name in KICKED else 'vkb_post' if defer or c.name in QUEUED else 'vkb_call'))
+        queued = defer or c.name in QUEUED or c.name in KICKED
+        enc = [x for x in (enc_param(c, p, 'sk' if is_out(p) else 'in') for p in c.params) if x]
+        P('VKB_FN %s {' % proto(c, 'G_'))
+        if queued:   # encoded outside the bridge lock (nekovk.c vkb_begin_q); done again under it if the private buffer is too small
+            P('    W *w = vkb_begin_q(VKB_ID_%s);' % c.name)
+            P('    do {')
+            for x in enc: P('        ' + x)
+            P('    } while (vkb_retry_locked(&w, VKB_ID_%s));' % c.name)
+            P('    R *r = vkb_post_q(w, %d);' % (c.name in KICKED))
+        else:
+            P('    W *w = vkb_begin(VKB_ID_%s);' % c.name)
+            for x in enc: P('    ' + x)
+            P('    R *r = vkb_call(w);')
         if c.name in QUEUED: P('    VkResult ret = VK_SUCCESS;')
         elif c.returnType != 'void':
             P('    %s ret = (%s)%s;' % (c.returnType, c.returnType, rget(c)))
         for p in c.params:
             if is_out(p): P('    ' + dec_param(c, p, 1))
-        P('    vkb_end(r);')
+        P('    vkb_end_q(w, r);' if queued else '    vkb_end(r);')
         if c.returnType == 'VkResult': P('    if (r->err) ret = VK_ERROR_DEVICE_LOST;')
         if c.returnType != 'void': P('    return ret;')
         P('}')
@@ -387,6 +399,10 @@ def emit(vk):
         exts.append(e.name)
     P('VKB_FN const char *const vkb_exts[] = { %s, NULL };' % ', '.join('"%s"' % x for x in sorted(exts)))
     open(OUT, 'w').write('\n'.join(o) + '\n')
+    if len(sys.argv) > 2:   # direct driver calls: the same commands, for ntlayer-direct (gpu/gen_vkd.py)
+        sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))
+        import gen_vkd
+        gen_vkd.emit(vk, cmds, aliases, WSI, WSI_OTHER, dict(kind=kind, st=st, flat=flat, sup=sup, lenexpr=lenexpr, guest_only=GUEST_ONLY), sys.argv[2])
     print('vkb_gen.h: %d commands (%d unsupported), %d structs marshalled, %d extensions' % (len(cmds), len(unsup), len(structs), len(exts)), file=sys.stderr)
     if os.environ.get('VKB_VERBOSE'): print('unsupported:', ' '.join(unsup), file=sys.stderr)
 

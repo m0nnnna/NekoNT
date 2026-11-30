@@ -271,7 +271,9 @@ static void reg_init(void)
         else reg_set_str(e->key, e->name, e->data, 1); }
     { char hn[256]; gethostname(hn, sizeof hn); hn[255] = 0; reg_set_str(TCPKEY, "Hostname", hn, 1); reg_set_str(TCPKEY, "NV Hostname", hn, 1); reg_set_str(TCPKEY, "Domain", "", 1); reg_set_str(TCPKEY, "NV Domain", "", 1);
       reg_set_str("\\Registry\\Machine\\System\\CurrentControlSet\\Control\\ComputerName\\ComputerName", "ComputerName", hn, 1);
-      reg_set_str("\\Registry\\Machine\\System\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName", "ComputerName", hn, 1); }
+      reg_set_str("\\Registry\\Machine\\System\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName", "ComputerName", hn, 1);
+      long np = sysconf(_SC_NPROCESSORS_ONLN); snprintf(hn, sizeof hn, "%ld", np > 0 ? np : 1);   /* machine environment, next to SMENV in regtab */
+      reg_set_str(SMENV, "NUMBER_OF_PROCESSORS", hn, 1); }
     { net_init(); char k[600], dns[INET_ADDRSTRLEN];   /* the TDI ethernet adapter (tdi_query in ntlayer.c): DNS server for dnsapi, connection name */
       inet_ntop(AF_INET, &net_dns, dns, sizeof dns);
       snprintf(k, sizeof k, "%s\\Interfaces\\" NETIF_GUID, TCPKEY); reg_set_str(k, "NameServer", dns, 1); reg_set_dword(k, "EnableDHCP", 0);
@@ -292,11 +294,20 @@ static void reg_init(void)
       for (int i = 0; i < 2; i++) { const char *k = i ? "\\Registry\\Machine\\Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion"
                                                       : "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion";
         reg_set_str(k, "CurrentVersion", "6.3", 1); reg_set_str(k, "CurrentBuild", bs, 1); reg_set_str(k, "CurrentBuildNumber", bs, 1);
-        reg_set_dword(k, "CurrentMajorVersionNumber", 10); reg_set_dword(k, "CurrentMinorVersionNumber", 0); reg_set_dword(k, "UBR", 1);
+        reg_set_dword(k, "CurrentMajorVersionNumber", 10); reg_set_dword(k, "CurrentMinorVersionNumber", 0); reg_set_dword(k, "UBR", b == 19045 ? 5796 : 1);   /* the update level: 19045.5796, a serviced Windows 10 22H2, as Proton-GE reports */
         reg_set_str(k, "ReleaseId", "2009", 1); if (dv) reg_set_str(k, "DisplayVersion", dv, 1);
         reg_set_str(k, "EditionID", "Professional", 1); reg_set_str(k, "InstallationType", "Client", 1); reg_set_str(k, "CurrentType", "Multiprocessor Free", 1);
         char lab[64]; snprintf(lab, sizeof lab, "%u.vb_release", b); reg_set_str(k, "BuildLab", lab, 1);
         snprintf(lab, sizeof lab, "%u.1.amd64fre.vb_release", b); reg_set_str(k, "BuildLabEx", lab, 1); } }
+    /* The Program Files locations, which the hives lack and every installer reads (Inno Setup aborts: "Failed to get path of 64-bit Common
+       Files directory"). The 64-bit view's plain values are the 64-bit directories; the 32-bit view's are the (x86) ones. */
+    for (int i = 0; i < 2; i++) { const char *k = i ? "\\Registry\\Machine\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion"
+                                                    : "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion";
+        reg_set_str(k, "ProgramFilesDir", i ? "C:\\Program Files (x86)" : "C:\\Program Files", 1);
+        reg_set_str(k, "CommonFilesDir", i ? "C:\\Program Files (x86)\\Common Files" : "C:\\Program Files\\Common Files", 1);
+        reg_set_str(k, "ProgramFilesDir (x86)", "C:\\Program Files (x86)", 1); reg_set_str(k, "CommonFilesDir (x86)", "C:\\Program Files (x86)\\Common Files", 1);
+        reg_set_str(k, "ProgramW6432Dir", "C:\\Program Files", 1); reg_set_str(k, "CommonW6432Dir", "C:\\Program Files\\Common Files", 1);
+        reg_set_str(k, "ProgramFilesPath", "%ProgramFiles%", 2); }
     /* Wow.exe (3.3.5a) frees-then-writes heap blocks; LiberNT's LFH keeps the free-list link inside freed user data, so that corrupts the
        free list (ERROR #134 in Storm LoadSectorTable, or an AV in _RtlpLfhAllocate). IFEO DisableHeapLookaside turns the LFH off; the 32-bit
        ntdll reads the Wow6432Node view, so set both. */
@@ -352,32 +363,32 @@ static NTSTATUS reg_syscall(const char *name, u64 *a, int *handled)
 {
 #define RA(i) a[i]
     *handled = 1;
-    if (!strncmp(name, "NtOpenKey", 9) || !strcmp(name, "NtCreateKey") || !strncmp(name, "NtQueryValueKey", 15) || !strncmp(name, "NtEnumerate", 11) || !strcmp(name, "NtQueryKey")
-        || !strcmp(name, "NtSetValueKey") || !strcmp(name, "NtDeleteValueKey") || !strcmp(name, "NtDeleteKey")) { reg_init(); regj_refresh(); }
-    if (!strncmp(name, "NtOpenKey", 9) || !strcmp(name, "NtCreateKey")) {
-        reg_init(); int create = !strcmp(name, "NtCreateKey"); struct objattr *oa = (struct objattr *)RA(2); char p[1100];
+    if (!strncmp(name, "NtOpenKey", 9) || SCIS(name, "NtCreateKey") || !strncmp(name, "NtQueryValueKey", 15) || !strncmp(name, "NtEnumerate", 11) || SCIS(name, "NtQueryKey")
+        || SCIS(name, "NtSetValueKey") || SCIS(name, "NtDeleteValueKey") || SCIS(name, "NtDeleteKey")) { reg_init(); regj_refresh(); }
+    if (!strncmp(name, "NtOpenKey", 9) || SCIS(name, "NtCreateKey")) {
+        reg_init(); int create = SCIS(name, "NtCreateKey"); struct objattr *oa = (struct objattr *)RA(2); char p[1100];
         if (!reg_path_of(oa, p, sizeof p)) return ST_INVALID_HANDLE;
         rk_t k; int made = 0;
-        if (rk_open(p, create, &made, &k)) { if (trace) fprintf(stderr, "   key: %s -> missing\n", p); return ST_NOT_FOUND; }
+        if (rk_open(p, create, &made, &k)) { if (trace) fprintf(stderr, "   key: %s -> missing\n", p); miss_log("key %s", p); return ST_NOT_FOUND; }
         if (made) { reg_note(p, NULL); if ((u32)RA(5) & 1) reg_add_volatile(p); else regj_log('K', p, NULL, 0, 0, NULL, 0); }   /* REG_OPTION_VOLATILE */
         if (create && RA(6)) *(u32 *)RA(6) = made ? 1 : 2;   /* REG_CREATED_NEW_KEY / REG_OPENED_EXISTING_KEY */
         int i = h_alloc(H_KEY); snprintf(htab[i].path, sizeof htab[i].path, "%s", p); htab[i].rk_hive = k.hive; htab[i].rk_cell = k.cell; htab[i].rk_gen = rk_gen;
         *(u64 *)RA(0) = I2H(i);
         if (trace) fprintf(stderr, "   key: %s -> found\n", p); return ST_OK;
     }
-    if (!strcmp(name, "NtQueryValueKey")) {
+    if (SCIS(name, "NtQueryValueKey")) {
         reg_init(); rk_t k; struct handle *h; NTSTATUS st = reg_key(RA(0), &k, &h); if (st) return st;
         const u16 *w; u32 nb; reg_vname((struct ustr *)RA(1), &w, &nb); unsigned r = 0;
         st = rk_query_value(k, w, nb, (int)RA(2), (void *)RA(3), (u32)RA(4), &r);
-        if (st == ST_NOT_FOUND) { if (trace) { char nm[300] = ""; if (nb) u16_to_ascii(w, nb / 2, nm, sizeof nm); fprintf(stderr, "   value: %s\\%s -> missing\n", h->path, nm); } return st; }
+        if (st == ST_NOT_FOUND) { if (trace || miss_on()) { char nm[300] = ""; if (nb) u16_to_ascii(w, nb / 2, nm, sizeof nm); if (trace) fprintf(stderr, "   value: %s\\%s -> missing\n", h->path, nm); miss_log("value %s\\%s", h->path, nm); } return st; }
         if (RA(5)) *(u32 *)RA(5) = r; return st;
     }
-    if (!strcmp(name, "NtEnumerateValueKey") || !strcmp(name, "NtEnumerateKey")) {
+    if (SCIS(name, "NtEnumerateValueKey") || SCIS(name, "NtEnumerateKey")) {
         reg_init(); rk_t k; NTSTATUS st = reg_key(RA(0), &k, NULL); if (st) return st; unsigned r = 0;
         st = (name[11] == 'V' ? rk_enum_value : rk_enum_key)(k, (u32)RA(1), (int)RA(2), (void *)RA(3), (u32)RA(4), &r);
         if (st != (NTSTATUS)0x8000001A && RA(5)) *(u32 *)RA(5) = r; return st;
     }
-    if (!strcmp(name, "NtQueryKey")) {
+    if (SCIS(name, "NtQueryKey")) {
         reg_init(); rk_t k; struct handle *h; NTSTATUS st = reg_key(RA(0), &k, &h); if (st) return st;
         u32 cls = (u32)RA(1); u8 *buf = (u8 *)RA(2); u32 len = (u32)RA(3); u32 *ret = (u32 *)RA(4);
         if (cls <= 2) { unsigned r = 0; const char *tail = strrchr(h->path, '\\'); st = rk_query_key(k, cls, buf, len, &r, tail ? tail + 1 : h->path); if (ret) *ret = r; return st; }
@@ -389,7 +400,7 @@ static NTSTATUS reg_syscall(const char *name, u64 *a, int *handled)
         if (cls >= 4 && cls <= 7) { if (ret) *ret = 4; if (len < 4) return ST_BUF_TOO_SMALL; *(u32 *)buf = 0; return ST_OK; }   /* cached/flags/virtualization/handle tags */
         return ST_INVALID_PARAM;
     }
-    if (!strcmp(name, "NtSetValueKey")) {
+    if (SCIS(name, "NtSetValueKey")) {
         reg_init(); rk_t k; struct handle *h; NTSTATUS st = reg_key(RA(0), &k, &h); if (st) return st;
         const u16 *w; u32 nb; reg_vname((struct ustr *)RA(1), &w, &nb);
         st = rk_set_value(k, w, nb, (u32)RA(3), (const void *)RA(4), (u32)RA(5));
@@ -397,18 +408,18 @@ static NTSTATUS reg_syscall(const char *name, u64 *a, int *handled)
         if (!st && nb <= 1024) regj_log('V', h->path, w, nb, (u32)RA(3), (const u8 *)RA(4), (u32)RA(5));
         return st;
     }
-    if (!strcmp(name, "NtDeleteValueKey")) {
+    if (SCIS(name, "NtDeleteValueKey")) {
         reg_init(); rk_t k; struct handle *h; NTSTATUS st = reg_key(RA(0), &k, &h); if (st) return st;
         const u16 *w; u32 nb; reg_vname((struct ustr *)RA(1), &w, &nb); st = rk_delete_value(k, w, nb);
         if (!st && nb <= 1024) regj_log('v', h->path, w, nb, 0, NULL, 0);
         return st;
     }
-    if (!strcmp(name, "NtDeleteKey")) {
+    if (SCIS(name, "NtDeleteKey")) {
         reg_init(); rk_t k; struct handle *h; NTSTATUS st = reg_key(RA(0), &k, &h); if (st) return st; st = rk_delete_key(k);
         if (!st) regj_log('D', h->path, NULL, 0, 0, NULL, 0);
         return st;
     }
-    if (!strcmp(name, "NtQueryObject")) {
+    if (SCIS(name, "NtQueryObject")) {
         struct handle *h = h_get(RA(0)); u32 cls = (u32)RA(1); u8 *buf = (u8 *)RA(2); u32 len = (u32)RA(3); u32 *ret = (u32 *)RA(4);
         if (!h || h->type == H_NONE) return ST_INVALID_HANDLE;
         if (cls == 0) { if (ret) *ret = 0x38; if (len < 0x38) return ST_INFO_LEN; memset(buf, 0, 0x38); *(u32 *)(buf + 4) = h->type == H_KEY ? 0xF003F : 0x1F01FF; *(u32 *)(buf + 8) = 1; *(u32 *)(buf + 12) = 1; return ST_OK; }
@@ -417,8 +428,8 @@ static NTSTATUS reg_syscall(const char *name, u64 *a, int *handled)
             for (u32 i = 0; i < nl / 2; i++) ((u16 *)(buf + 16))[i] = (u8)full[i]; return ST_OK; }
         *handled = 0; return 0;
     }
-    if (!strcmp(name, "NtFlushKey")) { if (regj_fd >= 0) fdatasync(regj_fd); return ST_OK; }   /* the hives are in memory; the journal is the stable copy */
-    if (!strcmp(name, "NtNotifyChangeKey") || !strcmp(name, "NtNotifyChangeMultipleKeys")) return ST_NOTIMPL;
+    if (SCIS(name, "NtFlushKey")) { if (regj_fd >= 0) fdatasync(regj_fd); return ST_OK; }   /* the hives are in memory; the journal is the stable copy */
+    if (SCIS(name, "NtNotifyChangeKey") || SCIS(name, "NtNotifyChangeMultipleKeys")) return ST_NOTIMPL;
     *handled = 0; return 0;
 #undef RA
 }

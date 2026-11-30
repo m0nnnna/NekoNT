@@ -526,7 +526,8 @@ static NTSTATUS afd_ioctl2(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb
         if (got & AFDE_CONNFAIL) *(i32 *)(o + po + 4 + 4 * 4) = (i32)s->connerr;   /* EventStatus[FD_CONNECT_BIT] */
         struct handle *e = ev ? h_get(ev) : NULL; if (e && e->type == H_EVENT) *ev_sig(e) = 0;
         return afd_done(h, evt, ctx, iosb, 0, 0); }
-    case 45: put_iosb(iosb, 0x103, 0); return 0x103;   /* ADDRESS_LIST_CHANGE: never fires */
+    case 45: if (il >= 4 && (*(u32 *)in & 0x4)) { put_iosb(iosb, 0xC00000D8, 0); return 0xC00000D8; }   /* AFD_IMMEDIATE (non-blocking socket): STATUS_CANT_WAIT -> WSAEWOULDBLOCK */
+             put_iosb(iosb, 0x103, 0); return 0x103;   /* ADDRESS_LIST_CHANGE: never fires */
     case 18: case 19: case 20: case 21: case 26: case 27: case 28: case 29: case 35: case 42:   /* connect/disconnect data & options, defer accept, validate group */
         return afd_done(h, evt, ctx, iosb, 0, 0);
     case 22: case 23: case 24: case 25: case 41: return afd_done(h, evt, ctx, iosb, 0, 0);
