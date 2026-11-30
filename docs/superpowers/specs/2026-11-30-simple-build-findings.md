@@ -48,3 +48,24 @@ The owner approved the fix. `ntlayer.c` now fills both fields. `tests/wow64_env_
 after it all five pass, and both `cmd /c ver` runs of the smoke test exit 0. The gate is passed.
 
 There may be other places where NekoNT depends on LiberNT changes newer than Oct 14; the console tests cannot show that.
+
+## Task 4: windows
+
+**Audit against the release's source: the six names and the `framebuf` layout match.** `SynchronizeDriver(FLONG)`,
+`UserEnterShared`, `UserEnterExclusive` and `UserLeave` are `VOID FASTCALL` (the last three take nothing);
+`BOOL FASTCALL ProcessTimers(BOOL)`; `MasterTimer` is a `PKTIMER`. Every `PD_*` offset matches `framebuf.h`, as does
+the 0x140 allocation size (computed from the structure).
+
+**A second dependency on newer LiberNT.** With the name lookup in place, `notepad.exe` crashed during start-up in
+`win32k.sys!IntFixWindowCoordinates+0x96`. The release's `window.c:1928` reads
+`PsGetCurrentProcess()->Peb->ProcessParameters`; the compiled code takes `Peb` from +0x2e0 of the process record.
+NekoNT's stand-in record leaves that field empty. The function at `ec233ba` no longer has that line.
+
+This is a layout assumption outside the audit's list, so the plan's rule applies: stop before changing behavior.
+
+**Experiment (not committed):** a scratch copy of `ntk.inc` also stored the PEB address at +0x2e0. `notepad.exe` then ran
+until the 40 s time limit. Screen dumps (no host window) show its window, and scripted key presses typed `hello`.
+No real Wayland window, 32-bit window or GPU program has been run.
+
+**Tamper check on the repository build:** after appending one byte to `win32k.sys`, `ntlayer` refused to load it,
+naming the file and `mksysroot.py`. The file was restored.
