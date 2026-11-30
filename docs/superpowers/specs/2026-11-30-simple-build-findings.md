@@ -207,3 +207,20 @@ patched one.** It is the only patched behavior tested so far.
 `ec233ba`, `DnsQuery_W` falls back to a direct query when that service is unavailable, which `ntlayer.c` relies on (see
 its networking comment). Not established: the upstream commit that added the fallback, and whether the fallback alone
 resolves `localhost`.
+
+## Name lookup: fixed with the patched DLLs
+
+Owner approved an eighth patch. Two causes:
+
+1. The release's `DnsQuery_W` only asks the DNS Client service (the call returns 1722, `RPC_S_SERVER_UNAVAILABLE`).
+   Patch 0008 falls back to the file's own `Query_Main` and answers `localhost` itself. A DLL change.
+2. Even then no query was sent: `getprotobyname("udp")`, which the resolver library needs, failed, because
+   `Tcpip\Parameters\DatabasePath` was missing and the pinned `ws2_32` then builds the path from uninitialised memory.
+   It is in the image's `nettcpip.inf` section `[tcpip_AddReg]`, under `HKR`. `mksysroot.py` now enters that section.
+   No DLL change; with the stock DLLs protocol and service names now work too.
+
+The archive now holds 15 DLLs (SHA-256 `1cf89215a7d5d5744d5db6cc9eee1e5249316b4b3c9bd5c56bfc477e4145b0d1`; both `dnsapi` copies export the same names as the image's).
+With it, `tests/net_run.sh --patched` passes 64- and 32-bit, including `tests/dns_run.sh` (private network, stand-in DNS
+server, which was never asked for `localhost`). One real lookup of `github.com` returned an address. The other tests
+passed with the archive, `w11_api` 72 of 72. With the stock DLLs the socket tests pass and name lookup still fails.
+Still untested: patched behavior of 0001 and 0003 to 0007. The archive is not published.
