@@ -11,6 +11,7 @@ rm -rf "$OUT"; mkdir -p "$OUT/bin" "$OUT/share/nekont"
 cmake -S "$REPO/manager" -B "$REPO/manager/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build "$REPO/manager/build" -j"$(nproc)"
 install -m755 "$REPO/manager/build/nekont-manager" "$OUT/bin/"
+install -m755 "$REPO/manager/tools/nekont" "$OUT/bin/"
 for b in ntlayer ntview-wl ntgpu; do
   [ -x "$REPO/$b" ] || { echo "missing $REPO/$b: build it first (see PLAN.md / gpu/build.sh)"; exit 1; }
   install -m755 "$REPO/$b" "$OUT/bin/"
@@ -45,5 +46,10 @@ cat > "$OUT/nekont-manager" <<'L'
 exec "$(dirname "$(readlink -f "$0")")/bin/nekont-manager" "$@"
 L
 chmod +x "$OUT/nekont-manager"
+cat > "$OUT/nekont" <<'L'
+#!/bin/sh
+exec "$(dirname "$(readlink -f "$0")")/bin/nekont" "$@"
+L
+chmod +x "$OUT/nekont"
 tar -C "$REPO/dist" -czf "$REPO/dist/nekont-$VER-linux-x86_64.tar.gz" "nekont-$VER"
 echo "wrote $REPO/dist/nekont-$VER-linux-x86_64.tar.gz"

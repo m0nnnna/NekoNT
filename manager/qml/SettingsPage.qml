@@ -14,7 +14,7 @@ Item {
         Opt { key: "relmouse"; text: "Capture mouse for games" }
         Opt { key: "debug"; text: "Verbose logging (slower)" }
         RowLayout { spacing: 12
-            Opt { key: "hostDrives"; text: "Show host drives (Z: = /, E: and up = mounted disks)" }
+            Opt { key: "hostDrives"; text: "Show host drives (Z: = /, E: and up = disks and network shares)" }
             Button { text: "Edit drive letters…"; onClicked: backend.openDrives() } }
         Label { text: "Extra environment (advanced, NT_* only, one KEY=VALUE per line)"; color: "#aab" }
         ScrollView { Layout.fillWidth: true; Layout.preferredHeight: 90

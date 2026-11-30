@@ -43,6 +43,7 @@ public:
     Q_INVOKABLE void exportReport();
     Q_INVOKABLE void resetPrefix();
     Q_INVOKABLE QString localPath(const QString &fileUrl) const;
+    Q_INVOKABLE QVariantList mountedDrives() const;   // mounted disks and network shares (name + folder URL) for the file picker
 
 signals:
     void appsChanged();

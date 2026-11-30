@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""usage: nekont [options] <program.exe> [args...]
+
+Run a Windows program in your nekoNT environment, using the manager's settings.
+
+<program> is one of:
+  a Linux path       nekont ./setup.exe      (its folder becomes D:)
+  a Windows path     nekont 'C:\\npp\\notepad++.exe'
+  a system program   nekont cmd /c ver
+
+The program starts in the terminal's current folder (seen through Z:).
+Arguments are passed as written; give file arguments as Windows paths (Z:\\home\\...).
+
+options (before the program):
+  -v, --verbose      print what nekoNT is doing in the terminal: startup, windows, errors
+  -vv                also each file opened and each unimplemented call
+  -vvv               every system call (thousands of lines)
+  -d, --cwd DIR      start in DIR (Linux or Windows path)
+  -h, --help         this text
+
+NT_* variables set in your shell override the manager's settings, e.g. NT_GPU=0 or NT_DXVK=1.
+"""
+import json, os, re, subprocess, sys
+
+HOME = os.path.expanduser("~")
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"), "nekont")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "nekont")
+PREFIX = os.path.join(DATA, "prefix")
+BIN = os.environ.get("NEKONT_BIN") or os.path.dirname(os.path.realpath(__file__))
+
+
+def die(msg, code=127):
+    print("nekont: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def ensure_prefix():
+    if os.path.isdir(os.path.join(PREFIX, "c")):
+        return
+    runtime = os.environ.get("NEKONT_RUNTIME") or os.path.join(BIN, "..", "share", "nekont", "runtime")
+    if not os.path.isdir(os.path.join(runtime, "c")):
+        die("runtime not found. Reinstall nekoNT.")
+    print("nekont: creating your Windows environment (first run only)...", file=sys.stderr)
+    os.makedirs(DATA, exist_ok=True)
+    if subprocess.call(["cp", "-a", "--reflink=auto", os.path.normpath(runtime), PREFIX]) != 0:
+        die("could not create the environment")
+
+
+def resolve_ci(root, win_rel):
+    """Case-insensitive lookup of a backslash path under a host folder; None if absent."""
+    cur = root
+    for part in filter(None, win_rel.split("\\")):
+        try:
+            names = os.listdir(cur)
+        except OSError:
+            return None
+        hit = part if part in names else next((n for n in names if n.lower() == part.lower()), None)
+        if hit is None:
+            return None
+        cur = os.path.join(cur, hit)
+    return cur
+
+
+def inside(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def windows_dir(host, env, host_drives):
+    """Windows name for a host folder, or None if no drive letter reaches it."""
+    drive_c = os.path.realpath(os.path.join(PREFIX, "c"))
+    real = os.path.realpath(host)
+    for letter, root in (("C", drive_c), ("D", env.get("NT_DRIVE_D"))):
+        if root and inside(real, os.path.realpath(root)):
+            rel = os.path.relpath(real, os.path.realpath(root))
+            return letter + ":\\" + ("" if rel == "." else rel.replace("/", "\\"))
+    if not host_drives:
+        return None
+    z = os.path.join(PREFIX, "dosdevices", "z:")
+    # a missing dosdevices folder is created by ntlayer with z: -> /
+    if not os.path.isdir(os.path.dirname(z)) or os.path.realpath(z) == "/":
+        return "Z:" + real.replace("/", "\\")
+    return None
+
+
+def build_env(settings):
+    env = {"NT_WIN32K": "1", "NT_W32K_SESSION": "1", "NT_PRESENT": "1", "NT_VIEWER": BIN}
+    opt = lambda key, default: bool(settings.get(key, default))
+    if not opt("debug", False):
+        env["NT_QUIET"] = "1"
+    else:
+        env["NT_SLOWCALL"] = "500"
+    if opt("gpu", True):
+        env["NT_GPU"] = "1"
+        if opt("dxvk", False):
+            env["NT_DXVK"] = "1"
+    if not opt("audio", True):
+        env["NT_AUDIO"] = "none"
+    if not opt("relmouse", True):
+        env["NT_RELMOUSE"] = "0"
+    if not opt("seamless", True):
+        env["NT_VIEW_DESKTOP"] = "1"
+    if not opt("hostDrives", True):
+        env["NT_HOSTDRIVES"] = "0"
+    for line in str(settings.get("extraEnv", "")).split("\n"):
+        key, sep, value = line.partition("=")
+        if sep and key.startswith("NT"):
+            env[key.strip()] = value.strip()
+    return env
+
+
+def main(argv):
+    verbose, cwd = 0, None
+    while argv and argv[0].startswith("-"):
+        o = argv.pop(0)
+        if o == "--":
+            break
+        if o in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        if o == "--verbose" or re.match(r"^-v+$", o):
+            verbose += 1 if o == "--verbose" else len(o) - 1
+        elif o in ("-d", "--cwd") and argv:
+            cwd = argv.pop(0)
+        else:
+            die("unknown option %s (see nekont --help)" % o, 2)
+    if not argv:
+        print(__doc__, file=sys.stderr)
+        return 2
+    program, args = argv[0], argv[1:]
+
+    if not os.access(os.path.join(BIN, "ntlayer"), os.X_OK):
+        die("ntlayer not found in " + BIN)
+    ensure_prefix()
+    try:
+        with open(os.path.join(DATA, "library.json")) as f:
+            settings = json.load(f).get("settings", {})
+    except (OSError, ValueError):
+        settings = {}
+    env = build_env(settings)
+    if verbose:   # the -v level decides how much is printed, whatever the manager's debug setting says
+        env["NT_QUIET"] = "0" if verbose >= 3 else "1"
+        if verbose >= 2:
+            env.update(NT_FILELOG="1", NT_UNIMPL="1")
+    env.update({k: v for k, v in os.environ.items() if k.startswith("NT_")})
+    # the C side treats these as on when set at all, so "=0" means unset them
+    for key in ("NT_GPU", "NT_QUIET"):
+        if env.get(key) == "0":
+            del env[key]
+    host_drives = env.get("NT_HOSTDRIVES") != "0"
+
+    exe_dir = None   # host folder of the program, when it was given as a Linux path
+    if re.match(r"^[A-Za-z]:[\\/]", program):
+        nt_exe = program.replace("/", "\\")
+    elif os.path.isfile(program):
+        host = os.path.abspath(program)
+        exe_dir = os.path.dirname(host)
+        drive_c = os.path.realpath(os.path.join(PREFIX, "c"))
+        if inside(os.path.realpath(host), drive_c):
+            nt_exe = "C:\\" + os.path.relpath(os.path.realpath(host), drive_c).replace("/", "\\")
+        else:
+            env["NT_DRIVE_D"] = exe_dir
+            nt_exe = "D:\\" + os.path.basename(host)
+    elif "/" not in program and "\\" not in program:
+        name = program if program.lower().endswith(".exe") else program + ".exe"
+        if not resolve_ci(os.path.join(PREFIX, "c"), "windows\\system32\\" + name):
+            die("%s: no such file, and no such program in C:\\windows\\system32" % program)
+        nt_exe = "C:\\windows\\system32\\" + name
+    else:
+        die(program + ": no such file")
+
+    if cwd and re.match(r"^[A-Za-z]:", cwd):
+        env["NT_CWD"] = cwd.replace("/", "\\")
+    else:
+        if cwd and not os.path.isdir(cwd):
+            die(cwd + ": no such folder")
+        win = windows_dir(cwd or os.getcwd(), env, host_drives)
+        if win is None:
+            if cwd:
+                die(cwd + ": not visible to Windows programs (host drives are off)")
+            win = windows_dir(exe_dir, env, host_drives) if exe_dir else "C:\\"
+        env["NT_CWD"] = win
+
+    # ntlayer joins these with spaces, so quote them the way CreateProcess callers do
+    quoted = [subprocess.list2cmdline([a]) for a in args]
+    if len(nt_exe) + sum(len(a) + 1 for a in quoted) > 1000:   # ntlayer's command-line buffer is 1024 bytes
+        die("command line too long (about 1000 bytes at most)", 2)
+
+    full = {k: v for k, v in os.environ.items() if not k.startswith("NT_")}
+    full.update(env)
+    if not verbose:
+        logs = os.path.join(STATE, "logs")
+        os.makedirs(logs, exist_ok=True)
+        fd = os.open(os.path.join(logs, "terminal.log"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        os.dup2(fd, 2)
+    os.chdir(BIN)   # ntlayer looks for ntgpu beside itself
+    ntlayer = os.path.join(BIN, "ntlayer")
+    os.execve(ntlayer, [ntlayer, PREFIX, nt_exe] + quoted, full)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

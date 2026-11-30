@@ -1,3 +1,4 @@
+#include <QStorageInfo>
 #include "backend.h"
 #include <QCoreApplication>
 #include <QDir>
@@ -343,6 +344,33 @@ void Backend::openDrives() const {
     QString d = prefixDir() + "/dosdevices";
     if (!QFileInfo(d).isDir()) { QDir().mkpath(d); QFile::link("/", d + "/z:"); }   // what ntlayer seeds a new dosdevices with
     QDesktopServices::openUrl(QUrl::fromLocalFile(d));
+}
+QVariantList Backend::mountedDrives() const {
+    QVariantList r;
+    for (const QStorageInfo &si : QStorageInfo::mountedVolumes()) {
+        if (!si.isValid() || !si.isReady()) continue;
+        QString root = si.rootPath(), fs = QString::fromUtf8(si.fileSystemType());
+        if (root == "/" || root.startsWith("/boot") || root.startsWith("/snap") || root.startsWith("/sys") || root.startsWith("/proc")
+            || root.startsWith("/dev") || root.startsWith("/run/user") || fs.startsWith("tmpfs") || fs == "squashfs" || fs == "overlay") continue;
+        QString n = si.displayName(); if (n.isEmpty() || n == root) n = QFileInfo(root).fileName();
+        r << QVariantMap{{"name", n + "  (" + root + ")"}, {"url", QUrl::fromLocalFile(root).toString()}};
+    }
+    // Network shares connected from the desktop (GVFS): one FUSE mount under /run/user, one directory per share, named
+    // "smb-share:server=host,share=name[,user=..]", "sftp:host=..", ...
+    const QString gvfs = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/gvfs";
+    for (const QString &d : QDir(gvfs).entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+        const QString type = d.section(':', 0, 0);
+        QHash<QString, QString> kv;
+        for (const QString &part : d.section(':', 1).split(','))
+            kv[part.section('=', 0, 0)] = QUrl::fromPercentEncoding(part.section('=', 1).toUtf8());
+        QString n;
+        if (type == "smb-share") n = QString("SMB: %1 on %2").arg(kv["share"], kv["server"]);
+        else if (type == "sftp" || type == "ftp" || type == "dav" || type == "davs" || type == "nfs" || type == "afp-volume")
+            n = QString("%1: %2").arg(type.section('-', 0, 0).toUpper(), kv.contains("host") ? kv["host"] : kv["server"]);
+        else continue;                                                  // phones, cameras, trash, ...
+        r << QVariantMap{{"name", n}, {"url", QUrl::fromLocalFile(gvfs + "/" + d).toString()}};
+    }
+    return r;
 }
 QString Backend::localPath(const QString &u) const { return QUrl(u).toLocalFile(); }
 
