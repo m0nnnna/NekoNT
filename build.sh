@@ -23,7 +23,7 @@ done
 cd "$ROOT"
 . ./third_party/libernt.lock
 STAMP="$LIBERNT_SHA256 ${OVERLAY_SHA256:-none}"
-say() { echo "== $*"; }
+say() { printf '== %s\n' "$*"; }   # not echo: sh's echo would cut a Windows path at \c
 
 fetch() {
     IMAGE=$("$ROOT/tools/fetch-libernt.sh" "$ROOT/third_party/libernt.lock" "$ROOT/.cache/libernt")
