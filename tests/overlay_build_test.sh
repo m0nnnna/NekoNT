@@ -60,14 +60,14 @@ for n in sorted(z.namelist()): print(n)
 print(z.read('SOURCE.txt').decode())
 print(z.read('Windows/SysWOW64/wininet.dll').decode())
 PY
-want="comdlg32 cfgmgr32 iphlpapi kernel32 msafd wininet"
+want="comdlg32 cfgmgr32 dnsapi iphlpapi kernel32 msafd wininet"
 good=1
 for d in $want ntdll; do grep -qx "Windows/system32/$d.dll" "$T/list" || good=; done
 for d in $want; do grep -qx "Windows/SysWOW64/$d.dll" "$T/list" || good=; done
 grep -qx "Windows/SysWOW64/ntdll.dll" "$T/list" && good=
-[ "$(grep -c '\.dll$' "$T/list")" -ge 13 ] || good=
+[ "$(grep -c '^Windows/.*\.dll$' "$T/list")" = 15 ] || good=
 grep -q '^built _wow64_i386/dll/win32/wininet/wininet.dll' "$T/list" || good=
-if [ -n "$good" ]; then ok thirteen-dlls-in-their-folders; else bad thirteen-dlls-in-their-folders; fi
+if [ -n "$good" ]; then ok fifteen-dlls-in-their-folders; else bad fifteen-dlls-in-their-folders; fi
 if grep -q "$COMMIT" "$T/list" && grep -q 'github.com/LiberNT/LiberNT' "$T/list" && grep -qx 'patches/0001-fix.patch' "$T/list"; then ok source-and-patches-identified; else bad source-and-patches-identified; fi
 if grep -q -- '--no-feeds-update' "$C/configure.args" && grep -q -- '-a amd64' "$C/configure.args"; then ok configured-without-extra-sources; else bad configured-without-extra-sources; fi
 

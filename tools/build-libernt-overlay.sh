@@ -47,7 +47,7 @@ if [ ! -f "$B/build.ninja" ]; then
 fi
 
 # ntdll's patch changes only 64-bit code, so the 32-bit ntdll stays the image's own
-both='kernel32 wininet msafd iphlpapi comdlg32 cfgmgr32'
+both='kernel32 wininet msafd iphlpapi comdlg32 cfgmgr32 dnsapi'
 targets=dll/ntdll/ntdll.dll
 for n in $both; do targets="$targets dll/win32/$n/$n.dll _wow64_i386/dll/win32/$n/$n.dll"; done
 say "building the patched DLLs"

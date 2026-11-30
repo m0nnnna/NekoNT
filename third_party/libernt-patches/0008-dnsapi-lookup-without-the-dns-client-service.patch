@@ -1,0 +1,87 @@
+From: NekoNT
+Subject: [PATCH] [DNSAPI] Look names up without the DNS Client service
+
+DnsQuery_W only asked the DNS Client service over RPC. NekoNT does not run it, so every name lookup failed
+(getaddrinfo: 11001), localhost included. When the RPC says the service is unavailable, answer localhost here and
+look other addresses up with Query_Main, which this file already has. Modeled on the fallback in LiberNT's newer
+dnsapi. Unchanged where the service runs.
+---
+diff --git a/dll/win32/dnsapi/query.c b/dll/win32/dnsapi/query.c
+index 1688e8d..192f107 100644
+--- a/dll/win32/dnsapi/query.c
++++ b/dll/win32/dnsapi/query.c
+@@ -133,6 +133,60 @@ CreateRecordForIpAddress(
+     return NULL;
+ }
+ 
++DNS_STATUS
++WINAPI
++Query_Main(LPCWSTR Name,
++           WORD Type,
++           DWORD Options,
++           PDNS_RECORD *QueryResultSet);
++
++/*
++ * Without the DNS Client service the lookup is made in this process, as in
++ * LiberNT's newer dnsapi. localhost is answered here, never asked of a server.
++ * Query_Main only looks up addresses (A); for other types the RPC's status stays.
++ */
++static
++DNS_STATUS
++QueryWithoutService(LPCWSTR Name,
++                    WORD Type,
++                    DWORD Options,
++                    PDNS_RECORD *QueryResultSet,
++                    DNS_STATUS ServiceStatus)
++{
++    PDNS_RECORDW Record;
++    LPWSTR RecordName;
++    size_t Size;
++
++    if ((Type == DNS_TYPE_A || Type == DNS_TYPE_AAAA) &&
++        (!_wcsicmp(Name, L"localhost") || !_wcsicmp(Name, L"localhost.")))
++    {
++        Record = CreateRecordForIpAddress(Type == DNS_TYPE_A ? L"127.0.0.1" : L"::1", Type);
++        if (Record == NULL)
++            return ERROR_OUTOFMEMORY;
++
++        Size = (wcslen(Name) + 1) * sizeof(WCHAR);
++        RecordName = RtlAllocateHeap(RtlGetProcessHeap(), 0, Size);
++        if (RecordName == NULL)
++        {
++            RtlFreeHeap(RtlGetProcessHeap(), 0, Record->pName);
++            RtlFreeHeap(RtlGetProcessHeap(), 0, Record);
++            return ERROR_OUTOFMEMORY;
++        }
++        CopyMemory(RecordName, Name, Size);
++        RtlFreeHeap(RtlGetProcessHeap(), 0, Record->pName);
++        Record->pName = RecordName;
++
++        *QueryResultSet = (PDNS_RECORD)Record;
++        return ERROR_SUCCESS;
++    }
++
++    if (Type != DNS_TYPE_A)
++        return ServiceStatus;
++
++    return Query_Main(Name, Type, Options, QueryResultSet);
++}
++
++
+ 
+ /* DnsQuery ****************************
+  * Begin a DNS query, and allow the result to be placed in the application
+@@ -537,6 +591,13 @@ DnsQuery_W(LPCWSTR Name,
+     }
+     RpcEndExcept;
+ 
++    if (Status == RPC_S_SERVER_UNAVAILABLE ||
++        Status == RPC_S_UNKNOWN_IF ||
++        Status == EPT_S_NOT_REGISTERED)
++    {
++        Status = QueryWithoutService(Name, Type, Options, QueryResultSet, Status);
++    }
++
+     return Status;
+ }
+ 

@@ -1,8 +1,9 @@
 #!/bin/sh
-# Networking in a system tree, 64- and 32-bit, over loopback only. With --patched also the msafd fix, which needs the patched DLLs.
+# Networking in a system tree, 64- and 32-bit, over loopback only. With --patched also what needs the patched DLLs: the msafd fix, and
+# name lookup (tests/dns_run.sh, in a private network).
 # Needs MinGW-w64.   usage: tests/net_run.sh [--patched] <ntlayer> <sysroot>
 patched=; if [ "${1:-}" = --patched ]; then patched=1; shift; fi
-[ $# = 2 ] || { sed -n 2,3p "$0"; exit 2; }
+[ $# = 2 ] || { sed -n 2,4p "$0"; exit 2; }
 NT=$1; ROOT=$2; fail=0
 here=$(cd "$(dirname "$0")" && pwd)
 d=$(mktemp -d) || exit 1
@@ -18,4 +19,5 @@ for p in $progs; do
     done
 done
 rm -r "$d"
+if [ -n "$patched" ]; then sh "$here/dns_run.sh" "$NT" "$ROOT" || fail=1; fi
 exit $fail

@@ -1,5 +1,5 @@
 /* netloop.exe <result file> - what a program needs from networking, using only loopback: a TCP connection to its own listener with
-   data both ways, a UDP datagram to itself, "localhost" resolved, and the TCP table (iphlpapi) listing its listener.
+   data both ways, a UDP datagram to itself, and the TCP table (iphlpapi) listing its listener.
    Build and run: tests/net_run.sh */
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -27,8 +27,6 @@ int main(int argc, char **argv)
     struct sockaddr_in u = {0}; int un = sizeof u; u.sin_family = AF_INET; u.sin_addr.s_addr = htonl(0x7f000001);
     SOCKET d = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     step("udp", d != INVALID_SOCKET && !bind(d, (void *)&u, un) && !getsockname(d, (void *)&u, &un) && sendto(d, "udp!", 4, 0, (void *)&u, un) == 4 && recv(d, b, 4, 0) == 4 && !memcmp(b, "udp!", 4));
-    struct addrinfo hint = {0}, *res = 0; hint.ai_family = AF_INET;
-    step("resolve-localhost", !getaddrinfo("localhost", NULL, &hint, &res) && res && ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr == htonl(0x7f000001));
     fprintf(out, "%s\n", bad ? "NETLOOP FAIL" : "NETLOOP OK"); fclose(out);
     return bad;
 }

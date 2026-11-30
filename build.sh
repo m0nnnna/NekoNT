@@ -79,8 +79,9 @@ check_tree          # before any long work
 say "fetching LiberNT's image"
 fetch
 if [ -z "${OVERLAY_URL:-}" ]; then
-    echo "note: NekoNT's patched LiberNT DLLs are not published yet; wininet, msafd, iphlpapi, comdlg32, kernel32, ntdll and cfgmgr32"
-    echo "      are LiberNT's own, without the fixes in third_party/libernt-patches. Programs that need those fixes may fail."
+    echo "note: NekoNT's patched LiberNT DLLs are not published yet; wininet, msafd, iphlpapi, comdlg32, kernel32, ntdll, cfgmgr32"
+    echo "      and dnsapi are LiberNT's own, without the fixes in third_party/libernt-patches. Without them NAME LOOKUP DOES NOT"
+    echo "      WORK, and other programs that need those fixes may fail."
 fi
 
 say "compiling the core"
