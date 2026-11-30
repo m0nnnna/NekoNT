@@ -21,7 +21,7 @@ OVERLAY_URL=''
 OVERLAY_SHA256=''
 EOF
 }
-run() { NEKONT_SKIP_PARTITIONS=1 sh "$R/tools/fetch-libernt.sh" "$T/lock" "$1" > "$T/out" 2> "$T/err"; }
+run() { NEKONT_MIN_FREE_KB=0 NEKONT_SKIP_PARTITIONS=1 sh "$R/tools/fetch-libernt.sh" "$T/lock" "$1" > "$T/out" 2> "$T/err"; }
 C="$T/cache dir"
 
 lock "file://$T/src.zip" "$SHA"

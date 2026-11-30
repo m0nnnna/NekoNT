@@ -27,6 +27,7 @@ say() { printf '== %s\n' "$*"; }   # not echo: sh's echo would cut a Windows pat
 
 fetch() {
     IMAGE=$("$ROOT/tools/fetch-libernt.sh" "$ROOT/third_party/libernt.lock" "$ROOT/.cache/libernt")
+    OVERLAY=$("$ROOT/tools/fetch-libernt.sh" --overlay "$ROOT/third_party/libernt.lock" "$ROOT/.cache/libernt")
 }
 
 # An existing tree holds whatever was installed into it, so it is kept unless --fresh-sysroot says otherwise.
@@ -50,7 +51,9 @@ system_tree() {
     else
         say "making the system tree"
         fetch
-        python3 "$ROOT/mksysroot.py" --image "$IMAGE" --out "$ROOT/sysroot" --stamp "$STAMP"
+        set -- --image "$IMAGE" --out "$ROOT/sysroot" --stamp "$STAMP"
+        if [ -n "$OVERLAY" ]; then set -- "$@" --overlay "$OVERLAY"; fi
+        python3 "$ROOT/mksysroot.py" "$@"
     fi
 }
 if [ "${NEKONT_ONLY:-}" = sysroot ]; then system_tree; exit 0; fi   # tests/build_sh_test.sh

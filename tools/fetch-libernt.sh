@@ -1,12 +1,21 @@
 #!/bin/sh
 # Download LiberNT's prebuilt image named in the lock file, check it and unpack it.
-# usage: tools/fetch-libernt.sh <lock file> <cache dir>
+# usage: tools/fetch-libernt.sh [--overlay] <lock file> <cache dir>
+# With --overlay it does the same for NekoNT's patched-DLL archive, and prints nothing if the lock file names none.
 # Prints the unpacked filesystem's folder (<cache>/<sha256>/fs) and nothing else on stdout. A later run reuses it. Anything with a
 # .part name is unfinished work from an interrupted run: it is thrown away and redone, never used.
 set -eu
-[ $# = 2 ] || { sed -n 3p "$0" >&2; exit 2; }
+overlay=
+if [ "${1:-}" = --overlay ]; then overlay=1; shift; fi
+[ $# = 2 ] || { sed -n 3,4p "$0" >&2; exit 2; }
 case $1 in */*) lock=$1 ;; *) lock=./$1 ;; esac
 . "$lock"
+need=${NEKONT_MIN_FREE_KB:-3145728}
+if [ -n "$overlay" ]; then   # a plain zip: same download and checks, nothing to unpack below it
+    [ -n "${OVERLAY_URL:-}" ] || exit 0
+    LIBERNT_URL=$OVERLAY_URL LIBERNT_SHA256=${OVERLAY_SHA256:-} LIBERNT_ASSET=${OVERLAY_URL##*/}
+    need=${NEKONT_MIN_FREE_KB:-102400}
+fi
 dir=$2/${LIBERNT_SHA256:?no LIBERNT_SHA256 in the lock file}
 zip=$dir/${LIBERNT_ASSET:?no LIBERNT_ASSET in the lock file}
 fs=$dir/fs
@@ -32,7 +41,6 @@ if [ ! -f "$zip" ]; then
     mv "$zip.part" "$zip"
 fi
 
-need=${NEKONT_MIN_FREE_KB:-3145728}
 free=$(df -Pk "$dir" | awk 'NR == 2 { print $4 }')
 if [ "$free" -lt "$need" ]; then
     echo "fetch: unpacking needs $need KB free in $dir, only $free KB are" >&2
@@ -43,7 +51,7 @@ rm -rf "${dir:?}/fs.part" "${dir:?}/unpack.part"
 mkdir -p "$dir/unpack.part"
 echo "fetch: unpacking $LIBERNT_ASSET" >&2
 7z x -y "-o$dir/unpack.part/zip" "$zip" >/dev/null
-if [ -n "${NEKONT_SKIP_PARTITIONS:-}" ]; then
+if [ -n "$overlay${NEKONT_SKIP_PARTITIONS:-}" ]; then
     mv "$dir/unpack.part/zip" "$dir/fs.part"
 else
     # zip -> one disk image -> its partitions -> the NTFS system partition's files (no root, nothing is mounted)

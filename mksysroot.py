@@ -33,6 +33,7 @@ ap.add_argument('build', nargs='?')
 ap.add_argument('--image')
 ap.add_argument('--out', default=os.path.join(repo, 'sysroot'))
 ap.add_argument('--stamp')
+ap.add_argument('--overlay', help="a folder whose Windows/ files replace the image's (NekoNT's patched DLLs)")
 ap.add_argument('--verify', action='store_true', help='only check that <out> has every required file')
 args = ap.parse_args()
 if args.verify:
@@ -52,6 +53,13 @@ else:
     hive_dir = os.path.join(build, 'boot', 'bootdata')
     if not os.path.isfile(os.path.join(build, 'boot', 'bootcd.effective.lst')):
         sys.exit(f'{build}: not a LiberNT build folder (no boot/bootcd.effective.lst)')
+
+# the overlay is listed before anything is erased
+overlay = []
+if args.overlay:
+    top = os.path.join(args.overlay, 'Windows')
+    overlay = sorted(os.path.relpath(os.path.join(d, f), args.overlay) for d, _, files in os.walk(top) for f in files)
+    if not overlay: sys.exit(f'{args.overlay}: the overlay has no files under Windows/')
 
 # the stamp goes first and comes back last, so a run that fails never leaves a tree that looks complete
 stamp = os.path.join(out, '.nekont-image')
@@ -74,6 +82,14 @@ else:
         p = os.path.join(root, dest.lstrip('/'))
         os.makedirs(os.path.dirname(p), exist_ok=True)
         if not os.path.lexists(p): os.symlink(src, p); n += 1
+
+# NekoNT's patched DLLs replace the stock ones; one with no stock file under it means the overlay does not fit this image
+unknown = [rel for rel in overlay if not os.path.lexists(ci_path(root, rel))]
+if unknown: sys.exit('overlay files with no counterpart in the system tree:\n  ' + '\n  '.join(unknown))
+for rel in overlay:
+    d = ci_path(root, rel)
+    os.unlink(d)   # in the build form this is a link into the build folder, which must not be written through
+    shutil.copyfile(os.path.join(args.overlay, rel), d)
 import glob
 tdir = os.path.join(repo, 'tests')
 sysd = ci_path(root, 'Windows/system32')
