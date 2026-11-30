@@ -263,3 +263,17 @@ Before the branch was first pushed, its commits' author and committer were chang
 address `main` uses. Files, dates and messages are unchanged, but the commit IDs differ, so IDs written above are the
 old ones. The published DLL archive's `SOURCE.txt` names NekoNT commit `1a1594d`; that commit is now `bc4819a`. The
 archive carries its own patches and build scripts.
+
+## Fresh clone from GitHub, and a real window
+
+`simple-build` at `280f9e3`, cloned from GitHub without signing in, on the development machine (required packages already
+installed, so setting up a new computer was not tested). `./build.sh` finished in 59 s, both downloads included, and left
+`git status` clean. The README's console command, the 32-bit environment and `tests/net_run.sh --patched` passed.
+
+**Real Wayland window:** `notepad.exe` was opened on the desktop with `NT_PRESENT=1`. The owner confirmed that the window
+appeared and accepted typing. This replaces the earlier notes that no person had checked a real window. The mouse, menus,
+moving, resizing and closing were not confirmed one by one, and no 32-bit program, GPU program or app-manager window has
+been checked by a person.
+
+**Open: `ping.exe` fails silently** (exit 1, no output), with `localhost` and with `127.0.0.1`, so name lookup is not
+needed to trigger it. `tests/net_run.sh` does not exercise it. Cause not investigated.
