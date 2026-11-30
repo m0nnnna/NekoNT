@@ -6,6 +6,8 @@
 # usage: tests/thread_leak_run.sh <ntlayer> <sysroot>
 [ $# = 2 ] || { sed -n 2,5p "$0"; exit 2; }
 NT=$1; ROOT=$2; fail=0
+# reserved address space may grow by one more of glibc's 64 MB heap areas, which appears at no fixed thread count, and 8 MB besides
+VSLACK_KB=$((65536 + 8192))
 src=$(cd "$(dirname "$0")" && pwd)/thread_leak.c
 d=$(mktemp -d) || exit 1
 s32=$(ls -d "$ROOT"/c/[Ww]indows/system32 | head -n 1)
@@ -39,7 +41,7 @@ for t in thread_leak thread_leak32; do
         what="after 20 threads $m0 mappings, $f0 files, $k0 kB, $((v0 / 1024)) MB reserved; after 220: $m1, $f1, $k1 kB, $((v1 / 1024)) MB"
         if [ "$r0" != "THREADS OK" ] || [ "$r1" != "THREADS OK" ]; then echo "FAIL $t $kind threads: '${r0:-no result}' / '${r1:-no result}'"; fail=1
         elif [ "$k0" = 0 ] || [ "$k1" = 0 ] || [ "$m0" = 0 ]; then echo "FAIL $t $kind: the process could not be measured"; fail=1
-        elif [ $((m1 - m0)) -le 8 ] && [ $((f1 - f0)) -le 8 ] && [ $((k1 - k0)) -le 2048 ] && [ $((v1 - v0)) -le 65536 ]; then echo "PASS $t $kind ($what)"
+        elif [ $((m1 - m0)) -le 8 ] && [ $((f1 - f0)) -le 8 ] && [ $((k1 - k0)) -le 2048 ] && [ $((v1 - v0)) -le $VSLACK_KB ]; then echo "PASS $t $kind ($what)"
         else echo "FAIL $t $kind grows: $what"; fail=1; fi
     done
 done

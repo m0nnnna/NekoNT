@@ -350,5 +350,30 @@ five runs, `tests/w11/threads` 40 of 40 in three runs. **Not tested:** a real de
 vkd3d-proton games, the app manager. Code that used a view after unmapping it worked by accident before and would now
 fault. The change has had no independent review.
 
-**Open, separate: each new thread keeps about 0.19 MB** after it exits, even one that does nothing. The old build does
-the same. Not investigated.
+**Separate, found here: each new thread kept about 0.19 MB** after it exited, even one that did nothing. Fixed on
+branch `fix-thread-exit-leak`, below.
+
+## Thread exit (branch `fix-thread-exit-leak`)
+
+Exited threads now give back their memory. A review of the first version found two uses of freed thread records
+(`ETHREAD`), both fixed: `win32k` drops its reference to a thread after the thread has gone, and a terminated thread got
+no `win32k` exit callout, so its windows stayed and messages to them read its record. Records are now reference
+counted, and terminated threads get the callout.
+
+**Retested** on NekoNT's virtual screen, 64- and 32-bit, with freed records made inaccessible: separate stress programs
+(not in the repository) ended threads normally, in crowds, and by force while sending, receiving, running a window
+procedure, holding the clipboard, capture, timers and a hook, and at random moments while making windows. No access to a
+freed record, and every record was freed. A copy with thread counting removed was caught. A real window, games and long
+sessions are **not tested**. From 20 to 950 threads, actual memory grew about 3 MB.
+
+- `tests/thread_leak_run.sh` allowed 64 MB more reserved address space. One more of glibc's 64 MB heap areas appears at
+  no fixed thread count (it did not repeat up to 950 threads), which failed 2 of 6 cases. It now allows 72 MB: it still
+  fails all four leak cases without the fix, and both 32-bit ones when only 32-bit thread stacks are left reserved.
+- `tests/thread_gone_run.sh` fails without the cleanup of terminated threads. With thread counting removed, only its
+  32-bit crowd case failed; **its 64-bit crowd case can miss that bug.**
+- All other repository tests listed for the section leak passed again.
+
+**Still open:** terminating a thread that waits in `GetMessage` hangs (also before these changes). `SendMessage` to a
+thread that exits without reading it hung before and with the first version, and the session that made the fix reports it
+still does; not retested on the final version. That session also reports, not checked here: `CreateThread` fails after
+about 1,023 threads, and `TerminateThread` reports the wrong exit code.
