@@ -233,3 +233,10 @@ commit, no license texts, no build scripts or change date. The final archive (Ne
 DLLs are byte-identical to the tested ones and its scripts to that commit. The build folder differs from a fresh copy of
 the pinned source only by the eight patches (and `configure.sh`'s `.rosconfig` folder). Release files and notes are in
 `.cache/libernt-release/` (not in git). `OVERLAY_URL` is still empty.
+
+## Published
+
+The owner approved publishing. Pre-release `libernt-overlay-8e478a2-1` on `m0nnnna/NekoNT` (2026-11-30), not marked
+latest, holds the DLL archive, the LiberNT source archive and `SHA256SUMS`; its tag is on `main` (`b3ee798`). All three
+were downloaded again from their public links without signing in and match their checksums. The branch is not pushed.
+`OVERLAY_URL` is still empty: connecting `build.sh` to the release is a separate change.
