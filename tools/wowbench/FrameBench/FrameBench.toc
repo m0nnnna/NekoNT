@@ -1,0 +1,5 @@
+## Interface: 16001
+## Title: FrameBench
+## Notes: Records every frame time for tools/wowbench. /bench [seconds] [label]
+## SavedVariables: FrameBenchDB
+FrameBench.lua

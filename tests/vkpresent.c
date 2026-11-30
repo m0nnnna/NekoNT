@@ -1,4 +1,4 @@
-/* vkpresent.exe - GPU bridge WSI test (ours): a window, a VK_KHR_win32_surface surface and a swapchain over nekovk; each frame clears the
+/* vkpresent.exe - GPU bridge WSI test (ours): then the window is resized, the swapchain recreated and 30 more frames presented. A window, a VK_KHR_win32_surface surface and a swapchain over nekovk; each frame clears the
    acquired image to a colour on the GPU and presents it. Checks the window's pixels with GetPixel (the GDI blit nekovk's present does).
    Build: x86_64-w64-mingw32-gcc -O2 -I gpu/out/inc -o tests/vkpresent.exe tests/vkpresent.c -lgdi32 (gpu/build.sh) */
 #define VK_NO_PROTOTYPES
@@ -47,16 +47,28 @@ int main(void){
   VkDevice dev; CK(vkCreateDevice(pd[pick],&dc,0,&dev));
   VkQueue q; vkGetDeviceQueue(dev,gq,0,&q);
   VkSurfaceCapabilitiesKHR caps; CK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd[pick],surf,&caps));
+  VkSwapchainKHR swc=0; VkCommandPool pool=0; VkCommandBuffer cb=0; VkSemaphore acq=0,done=0; int allok=1;
+  for(int pass=0;pass<2;pass++){
+  if(pass){   /* grow the window: the centre and the corner checked below lie outside the old size */
+    RECT gr={0,0,(LONG)caps.currentExtent.width*3/2,(LONG)caps.currentExtent.height*3/2}; LONG ww=gr.right,wh=gr.bottom; AdjustWindowRect(&gr,WS_OVERLAPPEDWINDOW,FALSE);
+    CK(vkQueueWaitIdle(q)); vkDestroySwapchainKHR(dev,swc,0); swc=0;
+    SetWindowPos(hw,0,0,0,gr.right-gr.left,gr.bottom-gr.top,SWP_NOMOVE|SWP_NOZORDER);
+    for(int t=0;t<20;t++){ MSG m2; while(PeekMessageA(&m2,0,0,0,PM_REMOVE)){TranslateMessage(&m2);DispatchMessageA(&m2);} Sleep(10); }
+    CK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd[pick],surf,&caps));
+    if((LONG)caps.currentExtent.width!=ww||(LONG)caps.currentExtent.height!=wh){printf("FAIL resize gave %ux%u\nPRESENT MISMATCH\n",caps.currentExtent.width,caps.currentExtent.height);return 1;}
+  }
   uint32_t fn=0; CK(vkGetPhysicalDeviceSurfaceFormatsKHR(pd[pick],surf,&fn,0)); VkSurfaceFormatKHR fm[8]; if(fn>8)fn=8; CK(vkGetPhysicalDeviceSurfaceFormatsKHR(pd[pick],surf,&fn,fm));
   printf("surface %ux%u images %u..%u format %d\n",caps.currentExtent.width,caps.currentExtent.height,caps.minImageCount,caps.maxImageCount,fm[0].format);
   VkSwapchainCreateInfoKHR sc={VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,0,0,surf,caps.minImageCount+1,fm[0].format,fm[0].colorSpace,caps.currentExtent,1,
     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,VK_SHARING_MODE_EXCLUSIVE,0,0,caps.currentTransform,VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,VK_PRESENT_MODE_FIFO_KHR,1,0};
-  VkSwapchainKHR swc; CK(vkCreateSwapchainKHR(dev,&sc,0,&swc));
+  CK(vkCreateSwapchainKHR(dev,&sc,0,&swc));
   uint32_t in=0; CK(vkGetSwapchainImagesKHR(dev,swc,&in,0)); VkImage im[8]; if(in>8)in=8; CK(vkGetSwapchainImagesKHR(dev,swc,&in,im));
-  VkCommandPoolCreateInfo pc={VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,0,VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,gq}; VkCommandPool pool; CK(vkCreateCommandPool(dev,&pc,0,&pool));
-  VkCommandBufferAllocateInfo ca={VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,0,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1}; VkCommandBuffer cb; CK(vkAllocateCommandBuffers(dev,&ca,&cb));
-  VkSemaphoreCreateInfo sm={VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; VkSemaphore acq,done; CK(vkCreateSemaphore(dev,&sm,0,&acq)); CK(vkCreateSemaphore(dev,&sm,0,&done));
-  const int frames=getenv("VKP_FRAMES")&&atoi(getenv("VKP_FRAMES"))>1?atoi(getenv("VKP_FRAMES")):8;   /* VKP_FRAMES=N: sustained present load (nekovk stats) */
+  if(!pool){
+  VkCommandPoolCreateInfo pc={VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,0,VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,gq}; CK(vkCreateCommandPool(dev,&pc,0,&pool));
+  VkCommandBufferAllocateInfo ca={VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,0,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1}; CK(vkAllocateCommandBuffers(dev,&ca,&cb));
+  VkSemaphoreCreateInfo sm={VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; CK(vkCreateSemaphore(dev,&sm,0,&acq)); CK(vkCreateSemaphore(dev,&sm,0,&done));
+  }
+  const int frames=pass?30:getenv("VKP_FRAMES")&&atoi(getenv("VKP_FRAMES"))>1?atoi(getenv("VKP_FRAMES")):8;   /* VKP_FRAMES=N: sustained present load (nekovk stats) */
   for(int f=0;f<frames;f++){
     MSG msg; while(PeekMessageA(&msg,0,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageA(&msg);}
     uint32_t idx; CK(vkAcquireNextImageKHR(dev,swc,UINT64_MAX,acq,0,&idx));
@@ -80,11 +92,15 @@ int main(void){
   }
   /* zero-copy present (ntgpu dmabuf swapchain): the win32k copy of the window trails the screen; the ICD mirrors the last image gdi_ms
      (default 250) after the last present, so poll for up to ~1 s */
-  COLORREF px=0; int ok=0;
-  for(int t=0;t<50&&!ok;t++){ if(t) Sleep(20); HDC dcw=GetDC(hw); px=GetPixel(dcw,caps.currentExtent.width/2,caps.currentExtent.height/2); ReleaseDC(hw,dcw); ok=px==RGB(0x20,0xC0,0x40); }
-  printf("window pixel 0x%06lX -> %s\n",(unsigned long)px,ok?"PRESENT OK":"MISMATCH");
+  COLORREF px=0,px2=0; int ok=0;
+  for(int t=0;t<50&&!ok;t++){ if(t) Sleep(20); HDC dcw=GetDC(hw); px=GetPixel(dcw,caps.currentExtent.width/2,caps.currentExtent.height/2);
+    px2=GetPixel(dcw,caps.currentExtent.width-4,caps.currentExtent.height-4); ReleaseDC(hw,dcw); ok=px==RGB(0x20,0xC0,0x40)&&px2==px; }
+  printf("%s %ux%u: window pixels 0x%06lX 0x%06lX -> %s\n",pass?"after resize":"first size",caps.currentExtent.width,caps.currentExtent.height,(unsigned long)px,(unsigned long)px2,ok?"ok":"WRONG");
+  allok&=ok;
+  }
+  printf("%s\n",allok?"PRESENT OK":"PRESENT MISMATCH");
   vkDestroySemaphore(dev,acq,0); vkDestroySemaphore(dev,done,0); vkDestroyCommandPool(dev,pool,0); vkDestroySwapchainKHR(dev,swc,0);
   vkDestroyDevice(dev,0); vkDestroySurfaceKHR(inst,surf,0); vkDestroyInstance(inst,0);
   if(getenv("VKP_HOLD")) Sleep(atoi(getenv("VKP_HOLD")));
-  return !ok;
+  return !allok;
 }

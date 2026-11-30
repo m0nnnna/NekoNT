@@ -1,0 +1,7 @@
+#version 450
+// tests/vkmt.c: copy the one word the descriptor set points at (binding 1) to result[index] (binding 0).
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) writeonly buffer Result { uint result[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Source { uint value; };
+layout(push_constant) uniform Push { uint index; };
+void main() { result[index] = value; }
