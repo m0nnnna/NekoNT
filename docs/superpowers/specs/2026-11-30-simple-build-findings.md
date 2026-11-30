@@ -118,3 +118,23 @@ Failing: `user.GetWindowRect.left/top/width/height` and `user.GetClientRect.smal
 Probable cause, **not proven**: the release's `win32k` resets such a window to 0,0 800x600 when no monitor is attached
 (`IntFixWindowCoordinates`), and during start-up `EngpPnPTargetRelationRequest` fails (0xc000009a) because NekoNT lacks
 `IoBuildSynchronousFsdRequest`. No change was made.
+
+## Branch review
+
+One independent review of `b3ee798..a6e78e1` (a first attempt on another model stopped on a usage limit with no result).
+No critical findings. Fixed afterwards, each with a test that failed first except the README line:
+
+- The stale `win32k.syms` message only offered remaking the tree. It now offers rewriting that file first.
+- `--fresh-sysroot` kept `registry.journal`. It is now set aside under a dated name.
+- Releases copied the developer's used `sysroot/c`. `package-release.sh` now makes a fresh tree from the image. The
+  resulting tarball, unpacked, ran `cmd` and both `notepad` windows.
+- README now says 32-bit Vulkan programs need the GPU bridge.
+
+Not a problem on checking: the app manager's QML modules are dependencies of `qt6-declarative-dev`.
+
+Deferred minor points: image-mode links are copied as links; `7z -snld` is unexplained; `win32k.syms` addresses are not
+checked against the image size; the +0x2e0 offset is applied to any `win32k.sys`; `reg_vk_bridge_first` reorders only the
+64-bit key and has small fixed limits; `run.sh`, `rungui.sh` and the `tests/w11` runners break in paths with spaces;
+`tests/ottd.sh` keeps a machine path; disk space is checked only before unpacking; an interrupted first build asks for
+`--fresh-sysroot` with its data-loss warning; publishing the overlay will force `--fresh-sysroot`; `mksysroot.py` runs
+without `python3 -I`.
