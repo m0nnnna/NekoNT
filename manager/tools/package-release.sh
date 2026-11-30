@@ -1,7 +1,8 @@
 #!/bin/bash
 # Build a relocatable nekoNT release tarball:  nekont-<ver>-linux-x86_64.tar.gz
 # usage: manager/tools/package-release.sh [version]
-# Needs: a built repo: ./build.sh (ntlayer, ntview-wl, ntgpu and sysroot/).
+# Needs: a built repo: ./build.sh (ntlayer, ntview-wl, ntgpu and the GPU drivers). The system tree it ships is made fresh from the
+# pinned image, so nothing installed or written in your own sysroot/ (or apps/, seed/) goes into the release.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 VER=${1:-$(sed -n 's/.*VERSION \([0-9.]*\) LANGUAGES.*/\1/p' "$REPO/manager/CMakeLists.txt")}
@@ -18,12 +19,16 @@ for b in ntlayer ntview-wl ntgpu; do
 done
 strip --strip-unneeded "$OUT/bin/"* 2>/dev/null || true
 
-# Runtime sysroot: only the system tree's own parts, with links to files in the dev tree dereferenced; drop dev-only files.
-[ -d "$REPO/sysroot/c" ] && [ -f "$REPO/sysroot/win32k.syms" ] || { echo "no complete sysroot/: run ./build.sh"; exit 1; }
-"$REPO/tools/copy-runtime.sh" "$REPO/sysroot" "$OUT/share/nekont/runtime"
-for s32 in "$OUT/share/nekont/runtime/c/"[Ww]indows/system32; do   # the folder's spelling follows the LiberNT tree it came from
-  rm -f "$s32/"{gui,gl,d3d,vk,seh,veh}*test*.exe 2>/dev/null || true
-done
+# Runtime sysroot: a new tree from the image, then only its own parts, with links to files in this checkout dereferenced.
+IMAGE=$("$REPO/tools/fetch-libernt.sh" "$REPO/third_party/libernt.lock" "$REPO/.cache/libernt")
+OVERLAY=$("$REPO/tools/fetch-libernt.sh" --overlay "$REPO/third_party/libernt.lock" "$REPO/.cache/libernt")
+TREE=$REPO/dist/tree-$VER
+rm -rf "${TREE:?}"
+trap 'rm -rf "${TREE:?}"' EXIT
+python3 "$REPO/mksysroot.py" --release --image "$IMAGE" --out "$TREE" --stamp "release" ${OVERLAY:+--overlay "$OVERLAY"}
+# COM registrations captured by regsvr.sh are part of the runtime
+if [ -f "$REPO/sysroot/registry.d/regsvr.db" ]; then cp "$REPO/sysroot/registry.d/regsvr.db" "$TREE/registry.d/"; fi
+"$REPO/tools/copy-runtime.sh" "$TREE" "$OUT/share/nekont/runtime"
 # VC++ 2015-2022 runtime (most games/apps need it, and vc_redist itself cannot run yet: Burn needs cross-process named pipes).
 # Point VCREDIST_X64 / VCREDIST_X86 at the vc_redist installers, or drop them in third_party/vcredist/.
 VCX64=${VCREDIST_X64:-$REPO/third_party/vcredist/VC_redist.x64.exe}

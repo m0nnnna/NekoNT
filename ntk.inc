@@ -1485,7 +1485,7 @@ static void ntk_boot(void)
        PsGetCurrentProcess()->Peb->ProcessParameters when it places a top-level window (IntFixWindowCoordinates) */
     *(u64 *)((u8 *)ntk_eprocess + 0x2e0) = (u64)peb;
     ntk_ethread = calloc(1, 0x2000); *(u64 *)(teb + 0x188) = (u64)ntk_ethread; ntk_threads_register_main();
-    { char list[1200], image[1200], why[2600];
+    { char list[1200], image[1200], why[6000];
       snprintf(list, sizeof list, "%s/win32k.syms", sysroot);
       if (nt_to_host("c:\\windows\\system32\\win32k.sys", image, sizeof image)) { fprintf(stderr, "[ntk] cannot find win32k.sys in sysroot\n"); ntk_booted = -1; return; }
       if (w32k_syms_load(list, image, &ntk_syms, why, sizeof why)) { fprintf(stderr, "[ntk] %s\n", why); ntk_booted = -1; return; } }

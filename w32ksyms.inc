@@ -57,11 +57,14 @@ static int w32k_syms_load(const char *syms_path, const char *win32k_path, struct
 {
     static const char *const names[6] = { "SynchronizeDriver", "UserEnterShared", "UserEnterExclusive", "UserLeave", "ProcessTimers", "MasterTimer" };
     unsigned *const slots[6] = { &out->sync_driver, &out->enter_shared, &out->enter_excl, &out->leave, &out->process_timers, &out->master_timer };
-    const char *fix = "make the system tree again with mksysroot.py (./build.sh --fresh-sysroot erases sysroot/c)";
+    /* the first fix keeps what is installed in the tree; remaking it does not */
+    char fix[2600]; snprintf(fix, sizeof fix, "To keep what is installed, rewrite it from the NekoNT source folder:\n"
+        "  python3 tools/win32k_syms.py '%s' '%s'\n"
+        "or make the tree again with mksysroot.py (./build.sh --fresh-sysroot ERASES sysroot/c)", win32k_path, syms_path);
     char want[65] = "", have[65], line[256];
     for (int i = 0; i < 6; i++) *slots[i] = 0;
     FILE *f = fopen(syms_path, "r");
-    if (!f) { snprintf(err, errlen, "cannot read %s (%s); %s", syms_path, strerror(errno), fix); return -1; }
+    if (!f) { snprintf(err, errlen, "cannot read %s (%s). %s", syms_path, strerror(errno), fix); return -1; }
     while (fgets(line, sizeof line, f)) {
         char *val = strchr(line, ' '); if (!val) continue;
         *val++ = 0; val[strcspn(val, "\r\n")] = 0;
@@ -72,8 +75,8 @@ static int w32k_syms_load(const char *syms_path, const char *win32k_path, struct
         }
     }
     fclose(f);
-    for (int i = 0; i < 6; i++) if (!*slots[i]) { snprintf(err, errlen, "%s has no usable address for %s; %s", syms_path, names[i], fix); return -1; }
+    for (int i = 0; i < 6; i++) if (!*slots[i]) { snprintf(err, errlen, "%s has no usable address for %s. %s", syms_path, names[i], fix); return -1; }
     if (w32k_sha_file(win32k_path, have)) { snprintf(err, errlen, "cannot read %s to check it", win32k_path); return -1; }
-    if (strcmp(want, have)) { snprintf(err, errlen, "%s is not the file %s was made from; %s", win32k_path, syms_path, fix); return -1; }
+    if (strcmp(want, have)) { snprintf(err, errlen, "%s is not the file %s was made from. %s", win32k_path, syms_path, fix); return -1; }
     return 0;
 }

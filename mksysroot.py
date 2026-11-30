@@ -34,6 +34,7 @@ ap.add_argument('build', nargs='?')
 ap.add_argument('--image')
 ap.add_argument('--out', default=os.path.join(repo, 'sysroot'))
 ap.add_argument('--stamp')
+ap.add_argument('--release', action='store_true', help="a tree to ship: leave out this checkout's test programs, apps/ and seed/")
 ap.add_argument('--overlay', help="a folder whose Windows/ files replace the image's (NekoNT's patched DLLs)")
 ap.add_argument('--verify', action='store_true', help='only check that <out> has every required file')
 args = ap.parse_args()
@@ -95,7 +96,7 @@ import glob
 tdir = os.path.join(repo, 'tests')
 sysd = ci_path(root, 'Windows/system32')
 os.makedirs(sysd, exist_ok=True)
-for f in glob.glob(os.path.join(tdir, '*.exe')):
+for f in [] if args.release else glob.glob(os.path.join(tdir, '*.exe')):
     shutil.copy(f, os.path.join(sysd, os.path.basename(f))); n += 1
 print(n, 'files linked/copied into', root)
 
@@ -107,12 +108,12 @@ for d in ['Users/Default/Desktop', 'Users/Default/Documents', 'Users/Default/Dow
     os.makedirs(ci_path(root, d), exist_ok=True)
 # third-party test applications: every directory under apps/ is copied to C:\<name> (e.g. apps/npp -> C:\npp; downloaded, not part of this repo's sources)
 apps = os.path.join(repo, 'apps')
-if os.path.isdir(apps):
+if os.path.isdir(apps) and not args.release:
     for a in sorted(os.listdir(apps)):
         if os.path.isdir(os.path.join(apps, a)): shutil.copytree(os.path.join(apps, a), os.path.join(root, a), symlinks=True)
 # files seeded into the image (per-app configuration the real program would have created or an installer would have written)
 seed = os.path.join(repo, 'seed', 'c')
-if os.path.isdir(seed): shutil.copytree(seed, root, dirs_exist_ok=True)
+if os.path.isdir(seed) and not args.release: shutil.copytree(seed, root, dirs_exist_ok=True)
 
 # software 3D: Mesa LLVMpipe (OpenGL ICD) and Lavapipe (Vulkan ICD) from LiberNT's pinned release payload (apps/mesa_x, see README); symlinked, read-only
 mx = os.path.join(repo, 'payloads', 'mesa_x', 'system32')

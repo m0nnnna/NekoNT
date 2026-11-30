@@ -41,4 +41,23 @@ if ! only && grep -q -- '--fresh-sysroot' "$T/out" && [ -f "$C/sysroot/c/keep.tx
 rm "$C/sysroot/.nekont-image"
 if ! only && grep -q -- '--fresh-sysroot' "$T/out" && [ -f "$C/sysroot/c/keep.txt" ]; then ok unstamped-tree-stops; else bad unstamped-tree-stops; fi
 
+# --fresh-sysroot: what programs wrote to the registry belongs to the old tree and is set aside (kept), not replayed onto the new one
+echo "$LIBERNT_SHA256 none" > "$C/sysroot/.nekont-image"
+echo 'old registry writes' > "$C/sysroot/registry.journal"
+if only && [ -f "$C/sysroot/registry.journal" ]; then ok kept-tree-keeps-registry; else bad kept-tree-keeps-registry; fi
+python3 - "$R" "$C/.cache/libernt/$LIBERNT_SHA256/fs" <<'PY'
+import os, sys
+R, fs = sys.argv[1:]
+sys.path.insert(0, os.path.join(R, 'tests'))
+from win32k_syms_test import GOOD, make_pe
+def put(rel, data):
+    p = os.path.join(fs, rel); os.makedirs(os.path.dirname(p), exist_ok=True); open(p, 'wb').write(data)
+for l in open(os.path.join(R, 'third_party', 'sysroot-required.txt')):
+    if l.startswith('c/'): put(l.strip()[2:], b'stock')
+for h in ('system', 'software', 'default', 'sam', 'security'): put('Windows/system32/config/' + h, b'hive')
+put('Windows/system32/win32k.sys', make_pe(GOOD))
+PY
+if only --fresh-sysroot && [ ! -e "$C/sysroot/registry.journal" ] && [ ! -e "$C/sysroot/c/keep.txt" ] &&
+   [ "$(cat "$C"/sysroot/registry.journal.old-*)" = 'old registry writes' ] && grep -q 'registry.journal.old' "$T/out"; then ok fresh-tree-sets-registry-aside; else bad fresh-tree-sets-registry-aside; fi
+
 exit $fails

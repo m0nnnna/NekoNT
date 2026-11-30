@@ -91,7 +91,8 @@ NT_QUIET=1 ./ntlayer "$PWD/sysroot" 'C:\windows\system32\cmd.exe' /c ver
 
 > [!CAUTION]
 > Your installed programs live in `sysroot/c`. A later `./build.sh` keeps that tree. `--fresh-sysroot` **erases it**, so copy
-> what you want to keep first. If the pinned image changes, the build stops and asks for this flag.
+> what you want to keep first. Registry changes made by those programs are set aside as `sysroot/registry.journal.old-<time>`.
+> If the pinned image changes, the build stops and asks for this flag.
 
 Known limits:
 
@@ -103,6 +104,8 @@ Known limits:
   `cfgmgr32`, so programs that need those fixes may fail.
 - **Optional, for DXVK and vkd3d-proton:** a Proton-GE install named `Proton-GE Latest` in Steam's `compatibilitytools.d`,
   present when the system tree is made.
+- **32-bit Vulkan needs the GPU bridge:** the image has no 32-bit software Vulkan driver, so a 32-bit Vulkan program finds a
+  driver only with `NT_GPU=1` (the app manager's GPU setting).
 - **Older setups:** a system tree or app-manager prefix made from your own LiberNT build, before `build.sh`, has no
   `win32k.syms`, so this version will not run window programs in it. `ntlayer` also now assumes the pinned image's internal
   layout.
@@ -110,8 +113,9 @@ Known limits:
 For LiberNT development, `python3 mksysroot.py /path/to/LiberNT/output-Clang-amd64-debug` still makes a tree from a local
 build, but only the pinned image is known to work with this version of NekoNT.
 
-[`manager/tools/package-release.sh`](manager/tools/package-release.sh) bundles the manager, the binaries and the system tree into
-a tarball.
+[`manager/tools/package-release.sh`](manager/tools/package-release.sh) bundles the manager, the binaries and a system tree into
+a tarball. The tree is made fresh from the pinned image: nothing from your own `sysroot`, `apps` or `seed` folders is shipped,
+apart from the COM registrations in `sysroot/registry.d/regsvr.db`.
 
 ## The `nekont` command
 

@@ -51,6 +51,13 @@ system_tree() {
     else
         say "making the system tree"
         fetch
+        # registry changes programs made belong to the tree being replaced: replaying them onto the new one would report programs
+        # installed whose files are gone. Set aside, not deleted.
+        if [ -f sysroot/registry.journal ]; then
+            old=sysroot/registry.journal.old-$(date +%Y%m%d-%H%M%S)
+            mv sysroot/registry.journal "$old"
+            say "set the old tree's registry changes aside in $old"
+        fi
         set -- --image "$IMAGE" --out "$ROOT/sysroot" --stamp "$STAMP"
         if [ -n "$OVERLAY" ]; then set -- "$@" --overlay "$OVERLAY"; fi
         python3 "$ROOT/mksysroot.py" "$@"

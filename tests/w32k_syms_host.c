@@ -19,7 +19,7 @@ static void put_syms(const char *sha, const char *body)
 {
     char b[2000]; snprintf(b, sizeof b, "sha256 %s\n%s", sha, body); put(syms_path, b, strlen(b));
 }
-static char err[1200];
+static char err[6000];
 static int load(struct w32k_syms *s) { memset(s, 0, sizeof *s); err[0] = 0; return w32k_syms_load(syms_path, sys_path, s, err, sizeof err); }
 
 #define ABC "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -50,6 +50,10 @@ int main(int argc, char **argv)
 
     put(sys_path, "abcd", 4); put_syms(ABC, GOOD);           /* win32k.sys replaced after the tree was made */
     CHECK(load(&s) == -1); CHECK(strstr(err, sys_path)); CHECK(strstr(err, "mksysroot"));
+    /* the first fix offered keeps what is installed: rewrite only win32k.syms */
+    { char want_cmd[2200]; snprintf(want_cmd, sizeof want_cmd, "python3 tools/win32k_syms.py '%s' '%s'", sys_path, syms_path);
+      char *keep = strstr(err, want_cmd), *erase = strstr(err, "--fresh-sysroot");
+      CHECK(keep); CHECK(erase); CHECK(keep && erase && keep < erase); }
 
     put(sys_path, "abc", 3);
     remove(syms_path);
