@@ -1090,13 +1090,15 @@ static void ntk_gdi_flush(void)
 #include <setjmp.h>
 static __thread jmp_buf ntk_cbjb[16]; static __thread int ntk_cbdepth;
 static __thread u64 ntk_cb_res, ntk_cb_len; static __thread NTSTATUS ntk_cb_st;
+static __thread u8 *ntk_cb_rb[16]; static __thread u64 ntk_cb_rbn[16];   /* copies of callback results, one per depth */
+static void ntk_cb_free(void) { for (int i = 0; i < 16; i++) { free(ntk_cb_rb[i]); ntk_cb_rb[i] = NULL; ntk_cb_rbn[i] = 0; } }
 static NTSTATUS ntk_cb_return(u64 res, u64 len, NTSTATUS st)
 {
     if (ntk_cbdepth <= 0) return (NTSTATUS)0xC0000001;
     ntk_gdi_flush();
     /* Copy the result out of the callee's (about to be abandoned) user stack frame: NT's NtCallbackReturn does the same, and the kernel
        caller reads the result only after running more code on this stack. */
-    { static __thread u8 *rb[16]; static __thread u64 rbn[16]; int d = ntk_cbdepth - 1;
+    { int d = ntk_cbdepth - 1; u8 **rb = ntk_cb_rb; u64 *rbn = ntk_cb_rbn;
       if (res && len) { if (rbn[d] < len) { rb[d] = realloc(rb[d], len + 16); rbn[d] = len + 16; } memcpy(rb[d], (void *)res, len); res = (u64)rb[d]; } }
     ntk_cb_res = res; ntk_cb_len = len; ntk_cb_st = st;
     longjmp(ntk_cbjb[ntk_cbdepth - 1], 1);
@@ -1564,6 +1566,12 @@ static void ntk_session_start(void)
             fprintf(stderr, "[ntk] NtUserInitialize -> %#x\n", (u32)r); if (r == 0) ntk_session_setup(); break;
         }
     }
+}
+static void ntk_w32_thread_exit(void)
+{
+    static __thread int done; if (done || !ntk_callouts) return; done = 1;
+    NTSTATUS MS (*tc)(void *, u32) = ((void **)ntk_callouts)[1]; if (!tc) return;
+    NTSTATUS st = tc(ntk_ethread, 1 /* PsW32ThreadCalloutExit */); if (trace) fprintf(stderr, "[ntk] thread exit callout -> %#x (w32thread=%#lx)\n", (u32)st, ntk_w32_thread);
 }
 typedef u64 MS (*kfn16)(u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64);
 #include "clipboard.inc"
