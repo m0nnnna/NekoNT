@@ -41,6 +41,7 @@ for t in flex bison ccache wget glslangValidator cmake; do printf '#!/bin/sh\nex
 git init -q "$T/outer" && printf '/cache/\n' > "$T/outer/.gitignore"
 fresh() {
     rm -rf "${T:?}/outer/cache"; C="$T/outer/cache/co"; mkdir -p "$C/dll"; echo broken > "$C/dll/x.c"
+    echo "GPL stand-in" > "$C/COPYING"; echo "LGPL stand-in" > "$C/COPYING.LIB"
     cat > "$C/configure.sh" <<'S'
 #!/bin/sh
 echo "$@" >> configure.args
@@ -68,7 +69,15 @@ grep -qx "Windows/SysWOW64/ntdll.dll" "$T/list" && good=
 [ "$(grep -c '^Windows/.*\.dll$' "$T/list")" = 15 ] || good=
 grep -q '^built _wow64_i386/dll/win32/wininet/wininet.dll' "$T/list" || good=
 if [ -n "$good" ]; then ok fifteen-dlls-in-their-folders; else bad fifteen-dlls-in-their-folders; fi
-if grep -q "$COMMIT" "$T/list" && grep -q 'github.com/LiberNT/LiberNT' "$T/list" && grep -qx 'patches/0001-fix.patch' "$T/list"; then ok source-and-patches-identified; else bad source-and-patches-identified; fi
+if grep -q "$COMMIT" "$T/list" && grep -q 'github.com/LiberNT/LiberNT' "$T/list" && grep -qx 'nekont/third_party/libernt-patches/0001-fix.patch' "$T/list"; then ok source-and-patches-identified; else bad source-and-patches-identified; fi
+# what someone who receives the archive needs: the license texts, the changes and their date, and everything to build it again
+if grep -qx 'licenses/COPYING' "$T/list" && grep -qx 'licenses/COPYING.LIB' "$T/list"; then ok license-texts-included; else bad license-texts-included; fi
+if grep -q "modified.*$(date +%Y-%m-%d)" "$T/list" && grep -q "LiberNT-$COMMIT.tar.gz" "$T/list"; then ok change-date-and-source-file-named; else bad change-date-and-source-file-named; fi
+rm -rf "$T/unpacked"; python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$Z" "$T/unpacked" 2>> "$T/log"
+fresh
+if PATH="$T/bin:$PATH" sh "$T/unpacked/nekont/tools/build-libernt-overlay.sh" "$C" "$T/again" > "$T/log" 2>&1 && [ -f "$T/again/${Z##*/}" ]; then ok archive-carries-what-rebuilds-it; else bad archive-carries-what-rebuilds-it; fi
+fresh; run > /dev/null 2>&1
+
 if grep -q -- '--no-feeds-update' "$C/configure.args" && grep -q -- '-a amd64' "$C/configure.args"; then ok configured-without-extra-sources; else bad configured-without-extra-sources; fi
 
 rm -f "$Z"; if run && [ -f "$Z" ] && [ "$(wc -l < "$C/configure.args")" = 1 ]; then ok rerun-reuses-the-configured-build; else bad rerun-reuses-the-configured-build; fi
@@ -76,6 +85,9 @@ rm -f "$Z"; if ! (FAKE_NINJA_FAIL=1; export FAKE_NINJA_FAIL; run) && [ ! -e "$Z"
 
 fresh; (cd "$C" && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm x)
 if ! run && grep -q "$COMMIT" "$T/log" && [ "$(cat "$C/dll/x.c")" = broken ]; then ok other-commit-refused; else bad other-commit-refused; fi
+
+fresh; rm "$C"/COPYING*; rm -f "$Z"
+if ! run && [ ! -e "$Z" ] && grep -qi 'license' "$T/log"; then ok no-license-texts-no-archive; else bad no-license-texts-no-archive; fi
 
 # LiberNT's configure.sh installs missing tools itself with sudo: it must not get that far
 fresh; rm "$T/bin/flex"

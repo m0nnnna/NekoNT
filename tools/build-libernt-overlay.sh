@@ -15,6 +15,8 @@ OUT=$(cd "$2" && pwd)
 say() { printf '== %s\n' "$*"; }
 
 [ -x "$L/configure.sh" ] || { echo "overlay: $L has no configure.sh: not a LiberNT source folder" >&2; exit 1; }
+set -- "$L"/COPYING*
+[ -f "$1" ] || { echo "overlay: no COPYING license texts at the top of $L; the archive must carry them" >&2; exit 1; }
 if [ -e "$L/.git" ]; then
     head=$(git -C "$L" rev-parse HEAD)
     [ "$head" = "$LIBERNT_COMMIT" ] || { echo "overlay: $L is at $head; the lock file pins $LIBERNT_COMMIT" >&2; exit 1; }
@@ -57,33 +59,55 @@ ninja -C "$B" $targets
 
 say "packing"
 name=nekont-libernt-overlay-$(printf '%s' "$LIBERNT_COMMIT" | cut -c1-7).zip
-nekont=$(git -C "$R" rev-parse HEAD 2>/dev/null || echo unknown)
-if [ -n "$(git -C "$R" status --porcelain -- third_party/libernt-patches 2>/dev/null)" ]; then nekont="$nekont, with uncommitted patch changes"; fi
-python3 - "$B" "$R/third_party/libernt-patches" "$OUT/$name" "$LIBERNT_COMMIT" "$nekont" $both <<'PY'
-import glob, os, sys, zipfile
-build, patches, out, commit, nekont, *both = sys.argv[1:]
+nekont=unknown   # only from NekoNT's own repository, not one that merely surrounds an unpacked copy of these scripts
+if [ -e "$R/.git" ]; then
+    nekont=$(git -C "$R" rev-parse HEAD 2>/dev/null || echo unknown)
+    if [ -n "$(git -C "$R" status --porcelain -- third_party/libernt-patches third_party/libernt.lock tools/build-libernt-overlay.sh)" ]; then
+        nekont="$nekont, with uncommitted changes to the patches or build scripts"
+    fi
+fi
+toolchain=$(clang --version 2>/dev/null | head -n 1 || true)
+python3 - "$B" "$R" "$L" "$OUT/$name" "$LIBERNT_COMMIT" "$nekont" "${toolchain:-unknown}" $both <<'PY'
+import datetime, glob, os, sys, zipfile
+build, repo, src, out, commit, nekont, toolchain, *both = sys.argv[1:]
 dlls = {'Windows/system32/ntdll.dll': 'dll/ntdll/ntdll.dll'}
 for n in both:
     dlls[f'Windows/system32/{n}.dll'] = f'dll/win32/{n}/{n}.dll'
     dlls[f'Windows/SysWOW64/{n}.dll'] = f'_wow64_i386/dll/win32/{n}/{n}.dll'
-names = sorted(os.path.basename(p) for p in glob.glob(os.path.join(patches, '*.patch')))
-source = f'''These DLLs are LiberNT's, rebuilt by NekoNT with the patches in patches/.
+patch_dir = os.path.join(repo, 'third_party', 'libernt-patches')
+patches = sorted(os.path.basename(p) for p in glob.glob(os.path.join(patch_dir, '*.patch')))
+# everything needed to build these again, laid out as in NekoNT so the script runs as it is
+scripts = ['tools/build-libernt-overlay.sh', 'third_party/libernt.lock', 'third_party/libernt-patches/apply.sh']
+scripts += [f'third_party/libernt-patches/{f}' for f in patches + ['README.md'] if os.path.isfile(os.path.join(patch_dir, f))]
+licenses = sorted(os.path.basename(p) for p in glob.glob(os.path.join(src, 'COPYING*')) if os.path.isfile(p))
+listing = "\n".join('  ' + p for p in patches)
+source = f"""These DLLs are LiberNT's, modified by NekoNT and rebuilt on {datetime.date.today():%Y-%m-%d} (the date the files were
+modified and built). The changes are the patches in nekont/third_party/libernt-patches/:
+{listing}
 
-Corresponding source:
-  upstream: https://github.com/LiberNT/LiberNT
-  commit:   {commit}
-  archive:  https://github.com/LiberNT/LiberNT/archive/{commit}.tar.gz
-  patches:  {", ".join(names)}
-  packed by tools/build-libernt-overlay.sh of NekoNT, commit {nekont}
+Source code
+  LiberNT:  https://github.com/LiberNT/LiberNT, commit {commit}
+  file:     LiberNT-{commit}.tar.gz, offered next to this archive; the same commit is also at
+            https://github.com/LiberNT/LiberNT/archive/{commit}.tar.gz
+  changes and build scripts: in this archive under nekont/ (NekoNT commit {nekont})
 
-Build: amd64 Debug with LiberNT's Clang toolchain; configure.sh -a amd64 --no-feeds-update -DKDBG=OFF -DENABLE_FFMPEG=OFF
--DENABLE_MESA_LLVMPIPE=OFF. Each file keeps LiberNT's licence terms.
-'''
+Licenses
+  Each file keeps the license terms in its LiberNT source (GPL and LGPL among them); the texts LiberNT ships are in licenses/.
+  NekoNT's changes are offered under the terms of the files they change. These DLLs come with no warranty.
+
+Building them again
+  Unpack the LiberNT source, then run: nekont/tools/build-libernt-overlay.sh <LiberNT folder> <output folder>
+  (see the notes at the top of that script). It configures an amd64 Debug build: configure.sh -a amd64 --no-feeds-update
+  -DKDBG=OFF -DENABLE_FFMPEG=OFF -DENABLE_MESA_LLVMPIPE=OFF
+  Compiler used: {toolchain}
+"""
 with zipfile.ZipFile(out + '.part', 'w', zipfile.ZIP_DEFLATED) as z:
     for name, built in sorted(dlls.items()):
         z.write(os.path.join(build, built), name)
-    for p in names:
-        z.write(os.path.join(patches, p), 'patches/' + p)
+    for f in scripts:
+        z.write(os.path.join(repo, f), 'nekont/' + f)
+    for f in licenses:
+        z.write(os.path.join(src, f), 'licenses/' + f)
     z.writestr('SOURCE.txt', source)
 os.replace(out + '.part', out)
 PY
