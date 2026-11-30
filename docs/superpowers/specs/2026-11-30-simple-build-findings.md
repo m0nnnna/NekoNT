@@ -240,3 +240,19 @@ The owner approved publishing. Pre-release `libernt-overlay-8e478a2-1` on `m0nnn
 latest, holds the DLL archive, the LiberNT source archive and `SHA256SUMS`; its tag is on `main` (`b3ee798`). All three
 were downloaded again from their public links without signing in and match their checksums. The branch is not pushed.
 `OVERLAY_URL` is still empty: connecting `build.sh` to the release is a separate change.
+
+## build.sh uses the published DLLs
+
+`third_party/libernt.lock` names the pre-release. A fresh clone of `b56428a` ran `./build.sh` with no cache and no GitHub
+token: it downloaded both files, which match their checksums. Host tests pass with networking blocked (their copies of
+the lock file name no real archive).
+
+The machine went down during the test run on that clone. Afterwards the repository passed `git fsck`, the release files
+matched their checksums, and the clone was rebuilt with `--fresh-sysroot` (4 CPU cores, low priority). On it: network
+tests with `--patched`, 32-bit environment, window, placement and viewer tests, Vulkan bridge and `vkpresent` 64- and
+32-bit on Intel Iris Xe, one real lookup of `github.com`, and `package-release.sh` (patched `dnsapi` inside, no drive
+links, journal or test programs) all passed.
+
+**Intermittent:** the first `w11_api` run after that rebuild failed `user.WM_TIMER.count_at_100ms_in_550ms` (0 ticks,
+3 to 5 expected). It passed in 33 further runs: 8 on 4 cores, 10 on one core, 10 unrestricted and 5 more with the
+registry journal set aside. Cause unknown; nothing was changed.
