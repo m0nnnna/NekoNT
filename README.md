@@ -120,6 +120,11 @@ Maintainers build the patched DLL archive with
 a tarball. The tree is made fresh from the pinned image: nothing from your own `sysroot`, `apps` or `seed` folders is shipped,
 apart from the COM registrations in `sysroot/registry.d/regsvr.db`.
 
+The package's `licenses/` folder holds LiberNT's license texts, the patches and a notice saying where the source is; the script
+needs the patched-DLL archive for these. When you publish a package, offer LiberNT's source archive beside it (the script prints
+its name). The notice does not cover files you add from elsewhere, such as DXVK and vkd3d-proton from a Proton-GE install, the
+Visual C++ runtime or Mesa payloads: check their terms yourself.
+
 ## The `nekont` command
 
 In a packaged build, `nekont` runs a program using the app manager's settings:
