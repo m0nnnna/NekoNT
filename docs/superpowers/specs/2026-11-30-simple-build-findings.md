@@ -277,3 +277,45 @@ been checked by a person.
 
 **Open: `ping.exe` fails silently** (exit 1, no output), with `localhost` and with `127.0.0.1`, so name lookup is not
 needed to trigger it. `tests/net_run.sh` does not exercise it. Cause not investigated.
+
+## Second independent review
+
+Covered `39f7a28..b44bebf`, the work the first review had not seen. No critical findings; verdict "with fixes". Both
+important findings were confirmed here.
+
+**1. Packages carried the patched DLLs without LiberNT's license texts or source notice. Fixed.**
+`package-release.sh` now puts the license texts, `SOURCE.txt`, the patches and build scripts under `licenses/libernt/`,
+writes `licenses/NOTICE.txt`, stops if the DLL archive lacks them, and tells the maintainer to offer LiberNT's source
+beside the package. `tests/package_release_test.sh` covers this (failed first, then passed), and a package made from the
+real archive held the files. The terms of the other payloads (DXVK, vkd3d-proton, VC++ runtime, Mesa) were not looked at.
+
+**2. Every process that loads `user32` now sets up and paints the display. Not changed; the owner decides.**
+Resident memory of a 64-bit `user32` program that creates no window, three runs each, virtual screen. "Before" is the
+source just before "ntk: set up the display before the program's first window".
+
+| Screen | Before | Now |
+|---|---|---|
+| 1920x1080 | 28 MB | 53 MB |
+| 2560x1440 | 28 MB | 72 MB |
+| 3840x2160 | 28 MB | 125 MB |
+
+- At 2560x1440 the difference is three separate screen-sized buffers (`ntfb` and two `ntsec` sections), 14.4 MB each,
+  confirmed by proportional set size. Start-up to ready took 0.08-0.10 s, against 0.06-0.08 s before.
+- The change bought a real fix: before it, such a program was told the screen was 640 wide (2560 now), and the first
+  window was not placed where asked.
+- The buffers are not blank. Each holds the painted desktop: colour `0x101010` and 3117 other pixels in a 177x42 corner
+  area (upside down in one buffer). Returning their pages after setup would erase that, so NekoNT would have to repaint
+  when the program first draws.
+- In a throwaway build at 2560x1440, returning the three buffers gave 29.5 MB in two runs and 43.6 MB in a third, so
+  something can paint one again. **Window behavior with this is not tested.** Test runs that picked the buffers by size
+  and position were invalid: they also erased win32k's own memory pools, and at the tests' 1024x768 screen the choice
+  matched different mappings.
+
+**Smaller points from this review, not fixed:**
+- The `\Device\Tcp` size query in `ntlayer.c` copies a cut-off result while reporting the size needed; LiberNT's driver
+  copies nothing. A comment there about retrying is out of date.
+- DNS error codes differ from Windows: an unknown name returns 2, a non-address query 1722, and `DnsQuery_A` for the
+  IPv6 address of `localhost` reports out of memory.
+- The DLL build script does not require a clean source tree.
+- Existing app-manager prefixes get no updates, and the `win32k.syms` error names tools that releases do not include.
+- Test cleanup is incomplete in places, and the viewer-start rule is tested 64-bit only.
