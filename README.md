@@ -1,5 +1,13 @@
 # ntlayer spike
 
+## Terminal command
+
+`nekont [-v] [-d DIR] <program.exe> [args...]` runs a Windows program in the nekoNT environment with the manager's settings
+(`manager/tools/nekont`; installed as `bin/nekont` in a release, symlink it into your PATH). It takes a Linux path
+(`nekont ./setup.exe`), a Windows path, or a system32 name (`nekont cmd /c ver`). stderr goes to
+`~/.local/state/nekont/logs/terminal.log` unless `-v` is given
+(`-vv` adds file opens and unimplemented calls, `-vvv` traces every system call).
+
 Runs LiberNT's real ntdll.dll / kernelbase.dll / kernel32.dll on Linux with no host changes.
 NT `syscall` instructions are intercepted with Syscall User Dispatch (SIGSYS) and handled in userspace.
 
