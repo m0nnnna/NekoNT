@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the vendored LiberNT hive engine as one object, cmlib.o in the ntlayer-spike root (or $1).
+# Builds the vendored LiberNT hive engine as one object, cmlib.o in the repository root (or $1).
 # Separate compile: the engine needs a 2-byte wchar_t (-fshort-wchar), ntlayer.c does not. Every global except the
 # rk_* glue API is then made local, so engine names (RtlInitUnicodeString, RegOpenKeyW, ...) cannot clash with ntlayer.c.
 T=$(cd "$(dirname "$0")" && pwd); OUT=${1:-$T/../../cmlib.o}
