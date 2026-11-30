@@ -18,9 +18,9 @@ for b in ntlayer ntview-wl ntgpu; do
 done
 strip --strip-unneeded "$OUT/bin/"* 2>/dev/null || true
 
-# Runtime sysroot: dereference symlinks (they point into the dev tree), drop dev-only files.
+# Runtime sysroot: only the system tree's own parts, with links to files in the dev tree dereferenced; drop dev-only files.
 [ -d "$REPO/sysroot/c" ] && [ -f "$REPO/sysroot/win32k.syms" ] || { echo "no complete sysroot/: run ./build.sh"; exit 1; }
-cp -aL --reflink=auto "$REPO/sysroot" "$OUT/share/nekont/runtime"
+"$REPO/tools/copy-runtime.sh" "$REPO/sysroot" "$OUT/share/nekont/runtime"
 for s32 in "$OUT/share/nekont/runtime/c/"[Ww]indows/system32; do   # the folder's spelling follows the LiberNT tree it came from
   rm -f "$s32/"{gui,gl,d3d,vk,seh,veh}*test*.exe 2>/dev/null || true
 done
