@@ -10,10 +10,10 @@ mkdir -p "$OUT/x64" "$OUT/i386" "$OUT/src" "$OUT/tests" "$OUT/inc"
 OUT=$(cd "$OUT" && pwd)
 python3 "$G/gen_vkbridge.py" "$OUT/vkb_gen.h"
 python3 "$G/gen_vkbridge.py" "$OUT/src/vkb_gen.h" "$OUT/src"   # direct calls: the struct layout check on the Windows compiler
+ln -sfn /usr/include/vulkan "$OUT/inc/vulkan"; ln -sfn /usr/include/vk_video "$OUT/inc/vk_video"
 "$G/vkd-layout.sh" "$OUT/src" "$OUT/inc"
 cp "$G/vkd_wire.h" "$OUT/src/"
 cp "$G/nekovk.c" "$G/vkb_wire.h" "$OUT/vkb_gen.h" "$OUT/src/"
-ln -sfn /usr/include/vulkan "$OUT/inc/vulkan"; ln -sfn /usr/include/vk_video "$OUT/inc/vk_video"
 x86_64-w64-mingw32-gcc -O2 -Wall -shared -static-libgcc -I"$OUT/inc" -o "$OUT/x64/nekovk.dll" "$OUT/src/nekovk.c" -lgdi32
 
 # 32-bit (WoW64): the same i686 ReactOS SDK toolchain and flags as gpu/build.sh
