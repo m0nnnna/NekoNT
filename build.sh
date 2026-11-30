@@ -100,6 +100,17 @@ say "compiling the GPU parts"
 if [ -n "$tests" ]; then NEKONT_TESTS=1; export NEKONT_TESTS; fi
 ./gpu/build.sh
 
+if [ -n "$direct" ]; then
+    say "compiling the direct Vulkan driver variant (tools/wowbench/build/)"
+    ./tools/wowbench/build-nekont.sh
+    ./gpu/build-nekovk.sh
+fi
+if [ -n "$manager" ]; then
+    say "compiling the app manager (manager/build/)"
+    cmake -S manager -B manager/build -DCMAKE_BUILD_TYPE=Release
+    cmake --build manager/build -j"$(nproc)"
+fi
+
 system_tree
 
 say "checking the system tree"
