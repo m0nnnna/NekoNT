@@ -47,3 +47,5 @@ tools/wowbench/build/
 !docs/images/*
 # local working notes, not published
 /PLAN.md
+# required-file list and pins read by build.sh
+!third_party/sysroot-required.txt

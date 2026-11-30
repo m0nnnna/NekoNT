@@ -1,49 +1,95 @@
 #!/usr/bin/env python3
-# Build sysroot/c from LiberNT's own image file list (dest=src), as symlinks.
-import os, sys, shutil
-build = sys.argv[1] if len(sys.argv) > 1 else '/home/mino/src/LiberNT/output-Clang-amd64-debug'
-root = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sysroot', 'c')
+"""Build a system tree (sysroot/).
+
+usage: mksysroot.py --image <unpacked LiberNT image> [--out <sysroot>] [--stamp <text>]
+       mksysroot.py <LiberNT build output folder> [--out <sysroot>] [--stamp <text>]
+
+The image form copies the files of LiberNT's prebuilt image. The build form (for LiberNT development) links the files named in
+the build's own image file list. Both erase <sysroot>/c first."""
+import argparse, os, sys, shutil
+repo = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(repo, 'tools'))
+from win32k_syms import SymsError, write_syms
+
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+ap.add_argument('build', nargs='?')
+ap.add_argument('--image')
+ap.add_argument('--out', default=os.path.join(repo, 'sysroot'))
+ap.add_argument('--stamp')
+args = ap.parse_args()
+if bool(args.build) == bool(args.image):
+    ap.error('give a LiberNT build folder or --image <dir>, not both')
+out = os.path.abspath(args.out)
+build, image = args.build, args.image
+if image:
+    hive_dir = os.path.join(image, 'Windows', 'system32', 'config')
+    if not os.path.isdir(os.path.join(image, 'Windows', 'system32')):
+        sys.exit(f'{image}: not an unpacked LiberNT image (no Windows/system32)')
+else:
+    hive_dir = os.path.join(build, 'boot', 'bootdata')
+    if not os.path.isfile(os.path.join(build, 'boot', 'bootcd.effective.lst')):
+        sys.exit(f'{build}: not a LiberNT build folder (no boot/bootcd.effective.lst)')
+
+def ci_path(base, rel):
+    """base/rel, reusing whatever spelling of each part already exists (the tree is looked up without regard to case)."""
+    for part in rel.split('/'):
+        if os.path.isdir(base):
+            part = next((e for e in sorted(os.listdir(base)) if e.lower() == part.lower()), part)
+        base = os.path.join(base, part)
+    return base
+
+# the stamp goes first and comes back last, so a run that fails never leaves a tree that looks complete
+stamp = os.path.join(out, '.nekont-image')
+if os.path.lexists(stamp): os.unlink(stamp)
+root = os.path.join(out, 'c')
 shutil.rmtree(root, ignore_errors=True)
 n = 0
-for line in open(os.path.join(build, 'boot', 'bootcd.effective.lst')):
-    line = line.rstrip('\n')
-    if '=' not in line: continue
-    dest, src = line.split('=', 1)
-    if dest.split('/')[0].lower() in ('efi', 'loader', 'boot', 'bootmgr') or not os.path.isfile(src): continue
-    p = os.path.join(root, dest.lstrip('/'))
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    if not os.path.lexists(p): os.symlink(src, p); n += 1
+if image:
+    for top in ('Windows', 'Program Files', 'ProgramData', 'Users'):
+        src = os.path.join(image, top)
+        if os.path.isdir(src):
+            shutil.copytree(src, os.path.join(root, top), symlinks=True)
+            n += sum(len(f) for _, _, f in os.walk(src))
+else:
+    for line in open(os.path.join(build, 'boot', 'bootcd.effective.lst')):
+        line = line.rstrip('\n')
+        if '=' not in line: continue
+        dest, src = line.split('=', 1)
+        if dest.split('/')[0].lower() in ('efi', 'loader', 'boot', 'bootmgr') or not os.path.isfile(src): continue
+        p = os.path.join(root, dest.lstrip('/'))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        if not os.path.lexists(p): os.symlink(src, p); n += 1
 import glob
-tdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tests')
-sysd = os.path.join(root, 'Windows', 'system32')
+tdir = os.path.join(repo, 'tests')
+sysd = ci_path(root, 'Windows/system32')
+os.makedirs(sysd, exist_ok=True)
 for f in glob.glob(os.path.join(tdir, '*.exe')):
     shutil.copy(f, os.path.join(sysd, os.path.basename(f))); n += 1
 print(n, 'files linked/copied into', root)
 
 # user profile + common folders (a logged-on Windows has them; SHGetFolderPath fails with ERROR_FILE_NOT_FOUND for folders that do not exist, which
 # makes programs such as Notepad++ fall back to relative paths)
-root = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sysroot', 'c')
 for d in ['Users/Default/Desktop', 'Users/Default/Documents', 'Users/Default/Downloads', 'Users/Default/Music', 'Users/Default/Pictures', 'Users/Default/Videos', 'Users/Default/AppData/Roaming/Microsoft/Windows/Start Menu/Programs',
           'Users/Default/AppData/Roaming/Microsoft/Windows/Templates', 'Users/Default/AppData/Local/Temp', 'Users/Default/AppData/Local/Microsoft/Windows/INetCache', 'Users/Public/Desktop', 'Users/Public/Documents',
           'ProgramData/Microsoft/Windows/Start Menu/Programs', 'Program Files/Common Files', 'Windows/Temp']:
-    os.makedirs(os.path.join(root, d), exist_ok=True)
+    os.makedirs(ci_path(root, d), exist_ok=True)
 # third-party test applications: every directory under apps/ is copied to C:\<name> (e.g. apps/npp -> C:\npp; downloaded, not part of this repo's sources)
-apps = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'apps')
+apps = os.path.join(repo, 'apps')
 if os.path.isdir(apps):
     for a in sorted(os.listdir(apps)):
         if os.path.isdir(os.path.join(apps, a)): shutil.copytree(os.path.join(apps, a), os.path.join(root, a), symlinks=True)
 # files seeded into the image (per-app configuration the real program would have created or an installer would have written)
-seed = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'seed', 'c')
+seed = os.path.join(repo, 'seed', 'c')
 if os.path.isdir(seed): shutil.copytree(seed, root, dirs_exist_ok=True)
 
 # software 3D: Mesa LLVMpipe (OpenGL ICD) and Lavapipe (Vulkan ICD) from LiberNT's pinned release payload (apps/mesa_x, see README); symlinked, read-only
-mx = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'payloads', 'mesa_x', 'system32')
+mx = os.path.join(repo, 'payloads', 'mesa_x', 'system32')
 if os.path.isdir(mx):
     for f in os.listdir(mx):
         d = os.path.join(root, 'Windows', 'system32', f)
         if not os.path.lexists(d): os.symlink(os.path.join(mx, f), d)
 # GPU bridge (gpu/build.sh): the guest Vulkan ICD and its manifest, symlinked like the Mesa payload
-gd = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gpu', 'out')
+gd = os.path.join(repo, 'gpu', 'out')
 for f in ('nekovk.dll', 'nekovk_icd.json'):
     if os.path.isfile(os.path.join(gd, f)):
         d = os.path.join(root, 'Windows', 'system32', f)
@@ -53,7 +99,7 @@ for f in ('nekovk.dll', 'nekovk_icd.json'):   # 32-bit build (gpu/out32) for Sys
         d = os.path.join(root, 'Windows', 'SysWOW64', f)
         if not os.path.lexists(d): os.symlink(os.path.join(gd + '32', f), d)
 # 32-bit LLVMpipe ICD for SysWOW64 (Wow6432Node MSOGL -> mesa_llvmpipe.dll), built locally by payloads/mesa32/build-mesa.sh; replaces the softpipe-only fallback link
-m32 = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'payloads', 'mesa32', 'out', 'mesa_llvmpipe.dll')
+m32 = os.path.join(repo, 'payloads', 'mesa32', 'out', 'mesa_llvmpipe.dll')
 if os.path.isfile(m32) and os.path.isdir(os.path.join(root, 'Windows', 'SysWOW64')):
     d = os.path.join(root, 'Windows', 'SysWOW64', 'mesa_llvmpipe.dll')
     if os.path.lexists(d): os.unlink(d)
@@ -63,7 +109,7 @@ if os.path.isfile(m32) and os.path.isdir(os.path.join(root, 'Windows', 'SysWOW64
 # wined3d DLLs in system32/SysWOW64 stay the default
 # D3D12: vkd3d-proton (d3d12.dll loads d3d12core.dll) goes in the same directories; it presents through DXVK's dxgi
 wl = os.path.expanduser('~/.steam/steam/compatibilitytools.d/Proton-GE Latest/files/lib/wine')
-dd = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sysroot', 'dxvk'); shutil.rmtree(dd, ignore_errors=True)
+dd = os.path.join(out, 'dxvk'); shutil.rmtree(dd, ignore_errors=True)
 for a, s in (('x64', 'x86_64-windows'), ('i386', 'i386-windows')):
     for pkg, files in (('dxvk', ('d3d9.dll', 'dxgi.dll', 'd3d11.dll', 'd3d10core.dll', 'd3d8.dll')), ('vkd3d-proton', ('d3d12.dll', 'd3d12core.dll'))):
         for f in files:
@@ -71,10 +117,31 @@ for a, s in (('x64', 'x86_64-windows'), ('i386', 'i386-windows')):
             if os.path.isfile(src):
                 os.makedirs(os.path.join(dd, a), exist_ok=True); os.symlink(os.path.realpath(src), os.path.join(dd, a, f))
 
-# registry: LiberNT's built hives (boot/bootdata, from its own hive INF files) are mounted by the hive engine (regcm.inc); copied, so a rebuild
-# of LiberNT does not change a running sysroot underneath. registry.db / registry.d/*.db are applied on top at start-up.
-hd = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sysroot', 'hives'); os.makedirs(hd, exist_ok=True)
+# registry: LiberNT's hives (an image's system32/config, or a build's boot/bootdata) are mounted by the hive engine (regcm.inc); copied,
+# so a rebuild of LiberNT does not change a running sysroot underneath. registry.db / registry.d/*.db are applied on top at start-up.
+hd = os.path.join(out, 'hives'); os.makedirs(hd, exist_ok=True)
 for h in ('system', 'software', 'default', 'sam', 'security'):
-    s = os.path.join(build, 'boot', 'bootdata', h)
-    if os.path.isfile(s): shutil.copyfile(s, os.path.join(hd, h))
-    else: print('missing hive', s)
+    s = ci_path(hive_dir, h)
+    d = os.path.join(hd, h)
+    if os.path.lexists(d): os.unlink(d)   # never leave an older tree's hive behind
+    if os.path.isfile(s): shutil.copyfile(s, d)
+
+# the win32k.sys addresses ntlayer calls directly, read from this tree's own copy (tools/win32k_syms.py)
+syms = os.path.join(out, 'win32k.syms')
+if os.path.lexists(syms): os.unlink(syms)
+syms_error = None
+try:
+    write_syms(ci_path(root, 'Windows/system32/win32k.sys'), syms)
+except (SymsError, OSError) as e:
+    syms_error = str(e)
+
+with open(os.path.join(repo, 'third_party', 'sysroot-required.txt')) as f:
+    wanted = [l.strip() for l in f if l.strip() and not l.startswith('#')]
+missing = [w for w in wanted if not os.path.isfile(ci_path(out, w))]
+if missing or syms_error:
+    if syms_error: print(syms_error, file=sys.stderr)
+    if missing: print('missing from the system tree:\n  ' + '\n  '.join(missing), file=sys.stderr)
+    sys.exit(1)
+if args.stamp is not None:
+    with open(stamp, 'w') as f:
+        f.write(args.stamp + '\n')

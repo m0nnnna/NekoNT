@@ -1,0 +1,85 @@
+"""Host tests for mksysroot.py's image mode, against a fake image tree."""
+import os, subprocess, sys, tempfile, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from win32k_syms_test import GOOD, make_pe
+
+HIVES = ('system', 'software', 'default', 'sam', 'security')
+
+
+def required():
+    with open(os.path.join(REPO, 'third_party', 'sysroot-required.txt')) as f:
+        return [l.strip() for l in f if l.strip() and not l.startswith('#')]
+
+
+class ImageModeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='mksysroot test ')
+        self.addCleanup(tmp.cleanup)
+        self.image = os.path.join(tmp.name, 'image')
+        self.out = os.path.join(tmp.name, 'sysroot')
+        for entry in required():
+            if entry.startswith('c/'):
+                self.put(entry[2:], b'')
+        for h in HIVES:
+            self.put('Windows/system32/config/' + h, b'hive ' + h.encode())
+        self.put('Windows/system32/ntdll.dll', b'image ntdll')
+        self.put('Windows/system32/win32k.sys', make_pe(GOOD))
+        os.makedirs(os.path.join(self.image, 'Windows', 'TEMP'))
+        self.put('[SYSTEM]/metadata', b'x')
+
+    def put(self, rel, data):
+        p = os.path.join(self.image, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, 'wb') as f:
+            f.write(data)
+
+    def run_it(self, *extra):
+        return subprocess.run([sys.executable, os.path.join(REPO, 'mksysroot.py'), '--image', self.image, '--out', self.out, *extra],
+                              capture_output=True, text=True)
+
+    def read(self, rel):
+        with open(os.path.join(self.out, rel), 'rb') as f:
+            return f.read()
+
+    def test_image_mode_copies_files_and_hives(self):
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ntdll = os.path.join(self.out, 'c/Windows/system32/ntdll.dll')
+        self.assertFalse(os.path.islink(ntdll))
+        self.assertEqual(self.read('c/Windows/system32/ntdll.dll'), b'image ntdll')
+        self.assertEqual(self.read('hives/system'), b'hive system')
+        self.assertTrue(os.path.isfile(os.path.join(self.out, 'win32k.syms')))
+        self.assertFalse(os.path.exists(os.path.join(self.out, 'c/[SYSTEM]')))
+        self.assertEqual([d for d in os.listdir(os.path.join(self.out, 'c/Windows')) if d.lower() == 'temp'], ['TEMP'])
+
+    def test_missing_files_all_reported(self):
+        os.remove(os.path.join(self.image, 'Windows/system32/user32.dll'))
+        os.remove(os.path.join(self.image, 'Windows/SysWOW64/gdi32.dll'))
+        r = self.run_it()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('c/Windows/system32/user32.dll', r.stderr)
+        self.assertIn('c/Windows/SysWOW64/gdi32.dll', r.stderr)
+
+    def test_missing_hive_fails(self):
+        os.remove(os.path.join(self.image, 'Windows/system32/config/sam'))
+        r = self.run_it()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('sam', r.stderr)
+
+    def test_stamp_written(self):
+        r = self.run_it('--stamp', 'abc none')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read('.nekont-image'), b'abc none\n')
+
+    def test_failed_run_leaves_no_stamp(self):
+        self.assertEqual(self.run_it('--stamp', 'abc none').returncode, 0)
+        os.remove(os.path.join(self.image, 'Windows/system32/user32.dll'))
+        self.assertNotEqual(self.run_it('--stamp', 'abc none').returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.out, '.nekont-image')))
+
+
+if __name__ == '__main__':
+    unittest.main()
