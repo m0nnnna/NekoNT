@@ -49,3 +49,6 @@ tools/wowbench/build/
 /PLAN.md
 # required-file list and pins read by build.sh
 !third_party/sysroot-required.txt
+!third_party/libernt.lock
+# downloaded and unpacked LiberNT image
+.cache/
