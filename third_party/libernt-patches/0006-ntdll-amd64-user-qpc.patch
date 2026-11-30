@@ -1,0 +1,128 @@
+diff --git a/dll/ntdll/CMakeLists.txt b/dll/ntdll/CMakeLists.txt
+index 2a0c262..0e35403 100644
+--- a/dll/ntdll/CMakeLists.txt
++++ b/dll/ntdll/CMakeLists.txt
+@@ -105,6 +105,8 @@ if(ARCH STREQUAL "arm64")
+     list(APPEND SOURCE rtl/arm64/perfctr.c)
+ elseif(ARCH STREQUAL "riscv64")
+     list(APPEND SOURCE rtl/riscv64/perfctr.c)
++elseif(ARCH STREQUAL "amd64")
++    list(APPEND SOURCE rtl/amd64/perfctr.c)
+ else()
+     list(APPEND SOURCE rtl/noperfctr.c)
+ endif()
+diff --git a/dll/ntdll/rtl/amd64/perfctr.c b/dll/ntdll/rtl/amd64/perfctr.c
+new file mode 100644
+index 0000000..4d05476
+--- /dev/null
++++ b/dll/ntdll/rtl/amd64/perfctr.c
+@@ -0,0 +1,109 @@
++/*
++ * PROJECT:     LiberNT NT Library
++ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
++ * PURPOSE:     AMD64 user-mode read of the performance counter
++ */
++
++#include <ntdll.h>
++
++/*
++ * The host (NekoNT) publishes the conversion from the time stamp counter in a
++ * private block of KUSER_SHARED_DATA and sets QpcData while it may be used.
++ * The standard bias and shift cannot express a 10 MHz counter. Without the
++ * block's magic this reports "not available". The layout and the arithmetic are
++ * NekoNT's qpc_math.h: keep them the same.
++ */
++#define RTLP_QPC_BYPASS_ENABLED 0x0001
++#define RTLP_QPC_BLOCK_OFFSET   0xe00
++#define RTLP_QPC_BLOCK_MAGIC    0x31515055
++#define RTLP_QPC_FREQUENCY      10000000
++
++typedef struct _RTLP_QPC_BLOCK
++{
++    ULONG Magic;
++    ULONG Sequence;         /* odd while the host is writing the block */
++    ULONGLONG BaseTsc;
++    ULONGLONG BaseQpc;
++    ULONGLONG BaseFraction;
++    ULONGLONG Scale;        /* counter ticks per TSC tick, 0.64 fixed point */
++    ULONGLONG MaxAge;       /* TSC ticks: an older block must not be used */
++    ULONGLONG Floor;
++} RTLP_QPC_BLOCK;
++
++static
++ULONGLONG
++RtlpReadTsc(VOID)
++{
++    ULONG Low, High;
++
++    __asm__ __volatile__("lfence\n\trdtsc\n\tlfence" : "=a"(Low), "=d"(High) :: "memory");
++    return ((ULONGLONG)High << 32) | Low;
++}
++
++static
++BOOLEAN
++RtlpReadSharedCounter(
++    _Out_ PULONGLONG Counter)
++{
++    volatile RTLP_QPC_BLOCK *Block;
++    ULONGLONG BaseTsc, BaseQpc, BaseFraction, Scale, MaxAge, Delta;
++    ULONG Sequence;
++    USHORT Configuration;
++
++    Block = (volatile RTLP_QPC_BLOCK *)((ULONG_PTR)SharedUserData + RTLP_QPC_BLOCK_OFFSET);
++    for (;;)
++    {
++        if (Block->Magic != RTLP_QPC_BLOCK_MAGIC)
++            return FALSE;
++
++        Sequence = Block->Sequence;
++        if (Sequence & 1)
++        {
++            YieldProcessor();
++            continue;
++        }
++
++        Configuration = *(volatile USHORT *)&SharedUserData->QpcData;
++        BaseTsc = Block->BaseTsc;
++        BaseQpc = Block->BaseQpc;
++        BaseFraction = Block->BaseFraction;
++        Scale = Block->Scale;
++        MaxAge = Block->MaxAge;
++        Delta = RtlpReadTsc() - BaseTsc;
++        if (Block->Sequence == Sequence)
++            break;
++    }
++
++    /* Unsigned: a TSC below the base is too old as well (reset, or a stalled host) */
++    if ((Configuration != RTLP_QPC_BYPASS_ENABLED) || (Delta > MaxAge))
++        return FALSE;
++
++    *Counter = BaseQpc + (ULONGLONG)(((unsigned __int128)Delta * Scale + BaseFraction) >> 64);
++    return TRUE;
++}
++
++BOOLEAN
++RtlpArchQueryPerformanceCounter(
++    _Out_ PLARGE_INTEGER Counter)
++{
++    ULONGLONG Value;
++
++    if (!RtlpReadSharedCounter(&Value))
++        return FALSE;
++
++    Counter->QuadPart = (LONGLONG)Value;
++    return TRUE;
++}
++
++BOOLEAN
++RtlpArchQueryPerformanceFrequency(
++    _Out_ PLARGE_INTEGER Frequency)
++{
++    ULONGLONG Value;
++
++    if (!RtlpReadSharedCounter(&Value))
++        return FALSE;
++
++    Frequency->QuadPart = RTLP_QPC_FREQUENCY;
++    return TRUE;
++}

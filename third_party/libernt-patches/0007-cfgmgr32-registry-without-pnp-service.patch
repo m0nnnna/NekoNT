@@ -1,0 +1,132 @@
+diff --git a/dll/win32/cfgmgr32/cfgmgr.c b/dll/win32/cfgmgr32/cfgmgr.c
+index 052833b..09c0b07 100644
+--- a/dll/win32/cfgmgr32/cfgmgr.c
++++ b/dll/win32/cfgmgr32/cfgmgr.c
+@@ -3346,6 +3346,105 @@ CfgmgrGetDevNodeRegistryPropertyA(
+ }
+ 
+ 
++/*
++ * Without the Plug and Play service (an RPC call to it raises), a device is what
++ * the registry says it is: its key under Enum and the values in it, which is also
++ * where CM_Get_Device_ID_List and SetupAPI read from. With the service running
++ * these are never used. CM_Connect_Machine only ever connects to this computer,
++ * so any machine handle means the local registry.
++ */
++static
++CONFIGRET
++CfgmgrOpenEnumKey(
++    _In_ PCWSTR DeviceId,
++    _Out_ PHKEY Key)
++{
++    static const WCHAR EnumRoot[] = L"System\\CurrentControlSet\\Enum\\";
++    WCHAR Path[ARRAYSIZE(EnumRoot) + MAX_DEVICE_ID_LEN];
++    LONG Error;
++
++    if (lstrlenW(DeviceId) >= MAX_DEVICE_ID_LEN)
++        return CR_INVALID_DEVICE_ID;
++
++    lstrcpyW(Path, EnumRoot);
++    lstrcatW(Path, DeviceId);
++    Error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, Path, 0, KEY_QUERY_VALUE, Key);
++    if (Error == ERROR_FILE_NOT_FOUND)
++        return CR_NO_SUCH_DEVNODE;
++
++    return (Error == ERROR_SUCCESS) ? CR_SUCCESS : CR_REGISTRY_ERROR;
++}
++
++
++static
++CONFIGRET
++CfgmgrRegistryDevNodeProperty(
++    _In_ PCWSTR DeviceId,
++    _In_ ULONG Property,
++    _Out_opt_ PULONG DataType,
++    _Out_writes_bytes_opt_(*Length) PVOID Buffer,
++    _Inout_ PULONG Length)
++{
++    PCWSTR Name, Subkey = NULL;
++    HKEY Key, PropertyKey;
++    DWORD Type = REG_NONE, Size;
++    CONFIGRET Result;
++    LONG Error;
++
++    switch (Property)
++    {
++        case CM_DRP_DEVICEDESC:           Name = L"DeviceDesc"; break;
++        case CM_DRP_HARDWAREID:           Name = L"HardwareID"; break;
++        case CM_DRP_COMPATIBLEIDS:        Name = L"CompatibleIDs"; break;
++        case CM_DRP_SERVICE:              Name = L"Service"; break;
++        case CM_DRP_CLASS:                Name = L"Class"; break;
++        case CM_DRP_CLASSGUID:            Name = L"ClassGUID"; break;
++        case CM_DRP_DRIVER:               Name = L"Driver"; break;
++        case CM_DRP_CONFIGFLAGS:          Name = L"ConfigFlags"; break;
++        case CM_DRP_MFG:                  Name = L"Mfg"; break;
++        case CM_DRP_FRIENDLYNAME:         Name = L"FriendlyName"; break;
++        case CM_DRP_LOCATION_INFORMATION: Name = L"LocationInformation"; break;
++        /* a property the kernel owns: where it is stored as a device property
++         * (DEVPKEY_Device_RemovalPolicy), that is the value */
++        case CM_DRP_REMOVAL_POLICY:
++            Subkey = L"Properties\\{A45C254E-DF1C-4EFD-8020-67D146A850E0}\\0021";
++            Name = NULL;
++            break;
++        default:                          return CR_NO_SUCH_VALUE;
++    }
++
++    Result = CfgmgrOpenEnumKey(DeviceId, &Key);
++    if (Result != CR_SUCCESS)
++        return Result;
++
++    if (Subkey != NULL)
++    {
++        Error = RegOpenKeyExW(Key, Subkey, 0, KEY_QUERY_VALUE, &PropertyKey);
++        RegCloseKey(Key);
++        if (Error != ERROR_SUCCESS)
++            return CR_NO_SUCH_VALUE;
++        Key = PropertyKey;
++    }
++
++    Size = *Length;
++    Error = RegQueryValueExW(Key, Name, NULL, &Type, (LPBYTE)Buffer, &Size);
++    RegCloseKey(Key);
++    if (Subkey != NULL)
++        Type = REG_DWORD;
++
++    if (Error == ERROR_FILE_NOT_FOUND)
++        return CR_NO_SUCH_VALUE;
++    if (Error != ERROR_SUCCESS && Error != ERROR_MORE_DATA)
++        return CR_REGISTRY_ERROR;
++
++    if (DataType != NULL)
++        *DataType = Type;
++    *Length = Size;
++
++    return (Error == ERROR_MORE_DATA || Buffer == NULL) ? CR_BUFFER_SMALL : CR_SUCCESS;
++}
++
++
+ /***********************************************************************
+  * CM_Get_DevNode_Registry_Property_ExW [SETUPAPI.@]
+  */
+@@ -3419,7 +3518,7 @@ CfgmgrGetDevNodeRegistryPropertyW(
+     }
+     RpcExcept(EXCEPTION_EXECUTE_HANDLER)
+     {
+-        ret = RpcStatusToCmStatus(RpcExceptionCode());
++        ret = CfgmgrRegistryDevNodeProperty(lpDevInst, ulProperty, &ulDataType, Buffer, pulLength);
+     }
+     RpcEndExcept;
+ 
+@@ -5198,7 +5297,11 @@ CM_Locate_DevNode_ExW(
+             }
+             RpcExcept(EXCEPTION_EXECUTE_HANDLER)
+             {
+-                ret = RpcStatusToCmStatus(RpcExceptionCode());
++                HKEY Key;
++
++                ret = CfgmgrOpenEnumKey(DeviceIdBuffer, &Key);
++                if (ret == CR_SUCCESS)
++                    RegCloseKey(Key);
+             }
+             RpcEndExcept;
+         }

@@ -17,3 +17,11 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
   kernel32's code from the on-disk image, follows that jump forever and overflows its stack. The unreachable tail is now `__builtin_trap()`
   (ud2), as on Windows. Replaces ntlayer's old in-memory kernel32 patch (patch_kernel32), which could not cover the file read from disk.
   Drop if upstream fixes it.
+- 0006-ntdll-amd64-user-qpc: x64 ntdll had no user-mode performance counter (rtl/noperfctr.c), so QueryPerformanceCounter was a system call
+  every time. The new rtl/amd64/perfctr.c computes it from the CPU clock with the block NekoNT publishes in KUSER_SHARED_DATA (qpc_math.h);
+  without that block it reports "not available" as before. Build for tests with tools/wowbench/build-ntdll.sh, which does not touch the
+  LiberNT tree. Drop if upstream gains an amd64 user-mode counter NekoNT can feed.
+- 0007-cfgmgr32-registry-without-pnp-service: CM_Locate_DevNode and the device property read asked the Plug and Play service (umpnpmgr) over
+  RPC, which NekoNT does not run, so SetupAPI listed no devices at all; WoW then cannot learn the graphics driver version. When the RPC call
+  raises, both now answer from the registry's Enum key (where CM_Get_Device_ID_List and SetupAPI read anyway). Unchanged where the service
+  runs. Build for tests with tools/wowbench/build-cfgmgr32.sh, which does not touch the LiberNT tree.

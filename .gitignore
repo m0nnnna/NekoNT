@@ -6,6 +6,7 @@
 !*.py
 !*.sh
 !*.md
+!tools/iob/reg.base
 !.gitignore
 !LICENSE
 # big or generated trees
@@ -29,3 +30,15 @@ core.*
 !manager/**/CMakeLists.txt
 manager/build/
 dist/
+# WoW benchmark addon; results hold copies of local game settings
+!tools/wowbench/FrameBench/*
+tools/wowbench/results/
+tools/wowbench/build/
+# hand-written sources the type rules above would otherwise hide
+!qpc_math.h
+!tests/*.cpp
+!tests/*.comp
+!tests/w11/*.cpp
+!tools/**/*.def
+!third_party/libernt-patches/*.patch
+!manager/tools/nekont

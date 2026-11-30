@@ -1,0 +1,21 @@
+diff --git a/dll/win32/comdlg32/itemdlg.c b/dll/win32/comdlg32/itemdlg.c
+index 34cc69cc50..031873f9ea 100644
+--- a/dll/win32/comdlg32/itemdlg.c
++++ b/dll/win32/comdlg32/itemdlg.c
+@@ -762,7 +762,15 @@ static HRESULT on_default_action(FileDialogImpl *This)
+             filter = fn_iter;
+         }
+ 
+-        pidla[i] = SHSimpleIDListFromPath(canon_filename);
++        /* SHSimpleIDListFromPath does not look at the disk, so its last element is always a
++         * plain file: an existing folder picked with FOS_PICKFOLDERS then fails the
++         * SFGAO_FOLDER check below ("The selection contains a non-folder object"). Parse
++         * existing paths for real and keep the simple pidl for names that do not exist yet. */
++        pidla[i] = NULL;
++        if (GetFileAttributesW(canon_filename) != INVALID_FILE_ATTRIBUTES)
++            pidla[i] = ILCreateFromPathW(canon_filename);
++        if (!pidla[i])
++            pidla[i] = SHSimpleIDListFromPath(canon_filename);
+ 
+         if(psf_parent && !(open_action == ONOPEN_BROWSE))
+             IShellFolder_Release(psf_parent);

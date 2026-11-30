@@ -1,0 +1,40 @@
+From 204cb5865b859912eb8c4302b259465737ef6abb Mon Sep 17 00:00:00 2001
+From: m0nnnna <113367800+m0nnnna@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 14:46:56 -0500
+Subject: [PATCH] [WININET] connect(): FIONBIO 1 = non-blocking, so the
+ select() timeout applies
+
+The Wine sync had the value inverted (0 before connect, 1 after), so
+connect() blocked until the OS gave up (~127 s on Linux) and the caller's
+timeout was never used. Windows fails after the configured timeout.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ dll/win32/wininet/utility.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/dll/win32/wininet/utility.c b/dll/win32/wininet/utility.c
+index 2262745ad2..ede2c08096 100644
+--- a/dll/win32/wininet/utility.c
++++ b/dll/win32/wininet/utility.c
+@@ -117,7 +117,7 @@ static int try_create_connect_socket(server_addr_t *addr, int af, DWORD timeout,
+     if ((s = socket(addr->addr.ss_family, SOCK_STREAM, 0)) == -1)
+         return -1;
+ 
+-    blocking = 0;
++    blocking = 1; /* FIONBIO: non-zero = non-blocking, so the select() timeout below applies */
+     ioctlsocket(s, FIONBIO, &blocking);
+ 
+     if (!connect(s, (struct sockaddr *)&addr->addr, addr->addr_len))
+@@ -141,7 +141,7 @@ static int try_create_connect_socket(server_addr_t *addr, int af, DWORD timeout,
+     }
+ 
+ done:
+-    blocking = 1;
++    blocking = 0; /* back to blocking mode */
+     ioctlsocket(s, FIONBIO, &blocking);
+     if (hdr)
+         INTERNET_SendCallback(hdr, callback_context, INTERNET_STATUS_CONNECTED_TO_SERVER,
+-- 
+2.53.0
+

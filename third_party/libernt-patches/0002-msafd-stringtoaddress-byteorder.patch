@@ -1,0 +1,23 @@
+From: NekoNT
+Subject: [PATCH] [MSAFD] WSPStringToAddress: return the IPv4 address and port in network byte order
+
+The IPv4 branch stored the parsed address and port in host order, so
+WSAStringToAddress("127.0.0.1:1120") gave 1.0.0.127 port 24580.
+boost.asio (Battle.net WebServer, make_address) binds what it parses and
+got WSAEADDRNOTAVAIL for every port.
+---
+diff --git a/dll/win32/msafd/misc/dllmain.c b/dll/win32/msafd/misc/dllmain.c
+index 57d8c31d2d..31da4f4540 100644
+--- a/dll/win32/msafd/misc/dllmain.c
++++ b/dll/win32/msafd/misc/dllmain.c
+@@ -4311,8 +4311,8 @@ WSPStringToAddress(IN LPWSTR AddressString,
+             *lpAddressLength = sizeof(*sockaddr);
+             memset(lpAddress, 0, sizeof(*sockaddr));
+             sockaddr->sin_family = AF_INET;
+-            sockaddr->sin_addr.s_addr = inetaddr;
+-            sockaddr->sin_port = port;
++            sockaddr->sin_addr.s_addr = htonl(inetaddr);
++            sockaddr->sin_port = htons(port);
+         }
+     }
+     else if (AddressFamily == AF_INET6)
