@@ -256,3 +256,10 @@ links, journal or test programs) all passed.
 **Intermittent:** the first `w11_api` run after that rebuild failed `user.WM_TIMER.count_at_100ms_in_550ms` (0 ticks,
 3 to 5 expected). It passed in 33 further runs: 8 on 4 cores, 10 on one core, 10 unrestricted and 5 more with the
 registry journal set aside. Cause unknown; nothing was changed.
+
+## Commit IDs
+
+Before the branch was first pushed, its commits' author and committer were changed, at the owner's choice, to the
+address `main` uses. Files, dates and messages are unchanged, but the commit IDs differ, so IDs written above are the
+old ones. The published DLL archive's `SOURCE.txt` names NekoNT commit `1a1594d`; that commit is now `bc4819a`. The
+archive carries its own patches and build scripts.
