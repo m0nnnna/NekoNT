@@ -1,8 +1,8 @@
 diff --git a/dll/ntdll/CMakeLists.txt b/dll/ntdll/CMakeLists.txt
-index 2a0c262..0e35403 100644
+index 4df5c83..fc3cba8 100644
 --- a/dll/ntdll/CMakeLists.txt
 +++ b/dll/ntdll/CMakeLists.txt
-@@ -105,6 +105,8 @@ if(ARCH STREQUAL "arm64")
+@@ -104,6 +104,8 @@ if(ARCH STREQUAL "arm64")
      list(APPEND SOURCE rtl/arm64/perfctr.c)
  elseif(ARCH STREQUAL "riscv64")
      list(APPEND SOURCE rtl/riscv64/perfctr.c)
@@ -13,7 +13,7 @@ index 2a0c262..0e35403 100644
  endif()
 diff --git a/dll/ntdll/rtl/amd64/perfctr.c b/dll/ntdll/rtl/amd64/perfctr.c
 new file mode 100644
-index 0000000..4d05476
+index 0000000..99801c3
 --- /dev/null
 +++ b/dll/ntdll/rtl/amd64/perfctr.c
 @@ -0,0 +1,109 @@

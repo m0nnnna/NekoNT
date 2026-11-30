@@ -1,8 +1,8 @@
 diff --git a/dll/win32/iphlpapi/ipstats_reactos.c b/dll/win32/iphlpapi/ipstats_reactos.c
-index 0212c046e5..444944f988 100644
+index 7c672cd..dd56763 100644
 --- a/dll/win32/iphlpapi/ipstats_reactos.c
 +++ b/dll/win32/iphlpapi/ipstats_reactos.c
-@@ -1030,7 +1030,7 @@ PVOID getTcpTable(CLASS_TABLE Class)
+@@ -925,7 +925,7 @@ PVOID getTcpTable(CLASS_TABLE Class)
                  &returnSize);
  
              if (status == STATUS_SUCCESS) {
