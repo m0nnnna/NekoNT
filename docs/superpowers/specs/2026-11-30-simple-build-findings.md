@@ -69,3 +69,11 @@ No real Wayland window, 32-bit window or GPU program has been run.
 
 **Tamper check on the repository build:** after appending one byte to `win32k.sys`, `ntlayer` refused to load it,
 naming the file and `mksysroot.py`. The file was restored.
+
+## Task 4: fix and rerun
+
+The owner approved the fix. `ntk.inc` stores the PEB address at +0x2e0 of its process record. `tests/gui_smoke_run.sh`
+failed with the crash above before the fix; after it, 64-bit and 32-bit `notepad.exe` both draw a window and take
+scripted typing on NekoNT's virtual screen. **A real Wayland window has not been confirmed by a person.**
+
+**Pin-move checklist:** recheck the +0x2e0 `EPROCESS.Peb` offset, the `PD_*` offsets and the six function declarations.
