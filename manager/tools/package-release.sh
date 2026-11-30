@@ -13,7 +13,7 @@ cmake --build "$REPO/manager/build" -j"$(nproc)"
 install -m755 "$REPO/manager/build/nekont-manager" "$OUT/bin/"
 install -m755 "$REPO/manager/tools/nekont" "$OUT/bin/"
 for b in ntlayer ntview-wl ntgpu; do
-  [ -x "$REPO/$b" ] || { echo "missing $REPO/$b: build it first (see PLAN.md / gpu/build.sh)"; exit 1; }
+  [ -x "$REPO/$b" ] || { echo "missing $REPO/$b: build it first (see README.md / gpu/build.sh)"; exit 1; }
   install -m755 "$REPO/$b" "$OUT/bin/"
 done
 strip --strip-unneeded "$OUT/bin/"* 2>/dev/null || true

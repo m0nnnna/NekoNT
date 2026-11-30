@@ -6,7 +6,7 @@
    Zero-copy present (Session 8m, both modes): ntgpu hands Vulkan swapchain images over as dmabufs (gpu/vkb_wire.h, VKB_VM_*); each swapchain
    becomes a desync wl_subsurface of the window's surface showing them through zwp_linux_dmabuf_v1 (NT_DMABUF=0: off, GDI path only).
    Build: gcc -O2 -w -Wno-incompatible-pointer-types -o ntview-wl ntview-wl.c *-code.c -lwayland-client -lpthread (wayland-scanner generates the *-client.h / *-code.c
-   protocol files, see PLAN.md). Input records match ntview (type 1 move, 2 button/wheel, 3 key). */
+   protocol files, see README.md). Input records match ntview (type 1 move, 2 button/wheel, 3 key). */
 #define _GNU_SOURCE
 #include <sys/stat.h>
 #include <wayland-client.h>

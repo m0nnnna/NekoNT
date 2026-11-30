@@ -187,7 +187,7 @@ or `-vvv` to trace every system call.
 | `tools/` | Benchmarks and system tree utilities |
 | `docs/` | [Development log](docs/DEVELOPMENT-LOG.md), design documents and plans |
 
-The development log and [`PLAN.md`](PLAN.md) are raw working notes. Parts of them are out of date.
+The development log is a set of raw working notes. Parts of it are out of date.
 
 ## License
 

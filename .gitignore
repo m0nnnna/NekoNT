@@ -45,3 +45,5 @@ tools/wowbench/build/
 !gpu/vkd_wire.h
 # README images
 !docs/images/*
+# local working notes, not published
+/PLAN.md
