@@ -96,6 +96,8 @@ NT_QUIET=1 ./ntlayer "$PWD/sysroot" 'C:\windows\system32\cmd.exe' /c ver
 
 Known limits:
 
+- **Networking does not work in a tree made by `build.sh`:** `socket()` fails with error 10022. The image's registry has no
+  Winsock provider entries. This is not fixed yet.
 - **LiberNT fixes:** NekoNT's patched LiberNT DLLs ([`third_party/libernt-patches`](third_party/libernt-patches/README.md))
   are not published yet. The build uses the image's own `wininet`, `msafd`, `iphlpapi`, `comdlg32`, `kernel32`, `ntdll` and
   `cfgmgr32`, so programs that need those fixes may fail.
@@ -109,6 +111,9 @@ Known limits:
 
 For LiberNT development, `python3 mksysroot.py /path/to/LiberNT/output-Clang-amd64-debug` still makes a tree from a local
 build, but only the pinned image is known to work with this version of NekoNT.
+
+Maintainers build the patched DLL archive with
+[`tools/build-libernt-overlay.sh`](tools/build-libernt-overlay.sh) from LiberNT's source at the pinned commit.
 
 [`manager/tools/package-release.sh`](manager/tools/package-release.sh) bundles the manager, the binaries and a system tree into
 a tarball. The tree is made fresh from the pinned image: nothing from your own `sysroot`, `apps` or `seed` folders is shipped,

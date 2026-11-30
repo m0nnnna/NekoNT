@@ -154,3 +154,33 @@ the viewer is started only after the program itself asks for a window or a DC. `
 
 `tests/winpos_run.sh` (64- and 32-bit placement and metrics, viewer started only for a drawing program) failed before
 the fix. `w11_api` now passes **72 of 72**. No person has checked a real Wayland window.
+
+## Task 8: the patched DLL archive
+
+Downloads (owner approved): LiberNT's source archive for the pinned commit (it records that commit id; SHA-256
+`6fc5ea3e1bd7a3cab0537d803201ccd6dd492a831c6a46d7b423ef2dba337f04`) and `llvm-20261015-ubuntu-22.04-x86_64.tar.xz`
+(matches its published SHA-256). LiberNT's toolchain installer was not run. Configure and build ran with networking
+blocked (`unshare --net`) and a private `HOME`.
+
+**Two faults in applying the patches, both reporting success:**
+
+1. From a folder inside another git repository, `git apply` skipped every file. `apply.sh` now stops git at the
+   folder's parent.
+2. `git apply` moved one of 0007's three changes into `CM_Get_Device_Interface_Alias_ExW`, which has the same lines
+   (the build failed there). `apply.sh` now refuses any change that does not fit at its stated lines, and checks all
+   patches before applying any. 0003, 0004, 0006 and 0007 are rebased; every change was checked to be in its intended
+   function. **The earlier "all seven apply" results did not show that.**
+
+`tools/build-libernt-overlay.sh` then made `nekont-libernt-overlay-8e478a2.zip` (3.3 MB, 13 DLLs, SHA-256
+`6fc0f1d41c72f99e54dd451b5a5f939b5375f40970bd20a756993074a3316ef9`; a rebuild may not give the same bytes). Each DLL has the
+CPU type, export names and imported DLLs of the image's own. In a test clone with a `file://` lock, the tree held all 13,
+and the host tests, window, placement, 32-bit and Vulkan tests passed, with `w11_api` 72 of 72.
+**No patched behavior has been tested.** The archive is not published; `OVERLAY_URL` is still empty.
+
+## Open: no networking in built trees
+
+`socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)` fails with 10022, 64- and 32-bit, with stock and patched DLLs. `msafd.dll` is
+never loaded; `ws2_32` finds no entry under `WinSock2\Parameters\Protocol_Catalog9\Catalog_Entries`. In LiberNT's source
+those entries come from `media/inf/nettcpip.inf`, which the old setup loaded with `mkreg.py`; `mksysroot.py` does not.
+The image has `Windows/inf/nettcpip.inf`. **Not proven:** that loading it fixes sockets. No earlier test opened one, so
+neither the acceptance run nor the review caught this. Other entries `mkreg.py` supplied have not been compared either.
