@@ -1,0 +1,280 @@
+--- a/dll/win32/kernel32/kernel32.spec
++++ b/dll/win32/kernel32/kernel32.spec
+@@ -466,8 +466,10 @@
+ @ stdcall GetCurrentDirectoryA(long ptr)
+ @ stdcall GetCurrentDirectoryW(long ptr)
+ @ stdcall -version=0x602+ GetCurrentApplicationUserModelId(ptr ptr)
++@ stdcall -version=0x602+ GetCurrentPackageFamilyName(ptr ptr)
+ @ stdcall -version=0x602+ GetCurrentPackageFullName(ptr ptr)
+ @ stdcall -version=0x602+ GetCurrentPackageId(ptr ptr)
++@ stdcall -version=0x602+ GetCurrentPackagePath(ptr ptr)
+ @ stdcall -norelay GetCurrentProcess()
+ @ stdcall -norelay GetCurrentProcessId()
+ @ stdcall GetCurrentProcessorNumber() ntdll.RtlGetCurrentProcessorNumber
+@@ -599,6 +601,7 @@
+ @ stdcall GetOEMCP()
+ @ stdcall GetOverlappedResult(long ptr ptr long)
+ @ stdcall -version=0x602+ GetOverlappedResultEx(long ptr ptr long long)
++@ stdcall -version=0x603+ GetPackageApplicationIds(ptr ptr ptr ptr)
+ @ stdcall -version=0x602+ GetPackageFamilyName(long ptr ptr) kernelbase.GetPackageFamilyName
+ @ stdcall -version=0x602+ GetPackageFamilyNameFromToken(ptr ptr ptr) kernelbase.GetPackageFamilyNameFromToken
+ @ stdcall -version=0x602+ GetPackageFullNameFromToken(ptr ptr ptr) kernelbase.GetPackageFullNameFromToken
+@@ -946,6 +949,7 @@
+ @ stdcall OpenJobObjectW(long long wstr)
+ @ stdcall OpenMutexA(long long str)
+ @ stdcall OpenMutexW(long long wstr)
++@ stdcall -version=0x602+ OpenPackageInfoByFullName(wstr long ptr)
+ @ stdcall -version=0x600+ OpenPrivateNamespaceA(ptr str)
+ @ stdcall -version=0x600+ OpenPrivateNamespaceW(ptr wstr)
+ @ stdcall OpenProcess(long long long)
+@@ -959,6 +963,8 @@
+ @ stdcall OpenWaitableTimerW(long long wstr)
+ @ stdcall OutputDebugStringA(str)
+ @ stdcall OutputDebugStringW(wstr)
++@ stdcall -version=0x602+ PackageFamilyNameFromFullName(wstr ptr ptr)
++@ stdcall -version=0x602+ PackageIdFromFullName(wstr long ptr ptr)
+ @ stdcall PeekConsoleInputA(ptr ptr long ptr) kernelbase.PeekConsoleInputA
+ @ stdcall PeekConsoleInputW(ptr ptr long ptr) kernelbase.PeekConsoleInputW
+ @ stdcall PeekNamedPipe(long ptr long ptr ptr ptr)
+--- a/dll/win32/kernel32/kernel32_vista/Packages.c
++++ b/dll/win32/kernel32/kernel32_vista/Packages.c
+@@ -6,6 +6,10 @@
+  */
+ 
+ #include "k32_vista.h"
++#include <appmodel.h>
++
++/* NekoNT: no package is installed and no process has a package identity, and these answer accordingly. */
++typedef struct _PACKAGE_INFO_REFERENCE *PACKAGE_INFO_REFERENCE;
+ 
+ LONG
+ WINAPI
+@@ -42,3 +46,228 @@
+ 
+     return APPMODEL_ERROR_NO_PACKAGE;
+ }
++
++/* Splits Name_Version_Architecture_ResourceId_PublisherId. Only ResourceId may be empty. */
++#define FULL_NAME_FIELDS 5
++#define PUBLISHER_ID_LENGTH 13
++
++static const struct
++{
++    PCWSTR Name;
++    UINT32 Code;
++} PackageArchitectures[] =
++{
++    { L"x86", PROCESSOR_ARCHITECTURE_INTEL },
++    { L"x64", PROCESSOR_ARCHITECTURE_AMD64 },
++    { L"arm", PROCESSOR_ARCHITECTURE_ARM },
++    { L"arm64", PROCESSOR_ARCHITECTURE_ARM64 },
++    { L"neutral", PROCESSOR_ARCHITECTURE_NEUTRAL },
++};
++
++static BOOL
++ParsePackageFullName(
++    _In_ PCWSTR FullName,
++    _Out_writes_(FULL_NAME_FIELDS) PCWSTR *Fields,
++    _Out_writes_(FULL_NAME_FIELDS) UINT32 *Lengths,
++    _Out_writes_(4) USHORT *Version,
++    _Out_ UINT32 *Architecture)
++{
++    PCWSTR Current;
++    UINT32 Count = 0, Index, Value = 0, Digits = 0, Parts = 0;
++
++    Fields[0] = FullName;
++    for (Current = FullName; ; Current++)
++    {
++        if (*Current != L'_' && *Current)
++            continue;
++        Lengths[Count] = (UINT32)(Current - Fields[Count]);
++        if (++Count == FULL_NAME_FIELDS || !*Current)
++            break;
++        Fields[Count] = Current + 1;
++    }
++    if (Count != FULL_NAME_FIELDS || *Current)
++        return FALSE;
++    if (Lengths[0] < 3 || Lengths[0] > 50 || Lengths[3] > 30 || Lengths[4] != PUBLISHER_ID_LENGTH)
++        return FALSE;
++
++    /* four numbers separated by dots */
++    for (Index = 0; Index <= Lengths[1]; Index++)
++    {
++        WCHAR Char = Index < Lengths[1] ? Fields[1][Index] : L'.';
++
++        if (Char >= L'0' && Char <= L'9')
++        {
++            Value = Value * 10 + (Char - L'0');
++            if (++Digits > 5 || Value > 0xFFFF)
++                return FALSE;
++        }
++        else
++        {
++            if (Char != L'.' || !Digits || Parts == 4)
++                return FALSE;
++            Version[Parts++] = (USHORT)Value;
++            Value = Digits = 0;
++        }
++    }
++    if (Parts != 4)
++        return FALSE;
++
++    for (Index = 0; Index < ARRAYSIZE(PackageArchitectures); Index++)
++    {
++        if (wcslen(PackageArchitectures[Index].Name) == Lengths[2] &&
++            !_wcsnicmp(Fields[2], PackageArchitectures[Index].Name, Lengths[2]))
++        {
++            *Architecture = PackageArchitectures[Index].Code;
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++static PWSTR
++CopyField(
++    _Out_ PWSTR Destination,
++    _In_reads_(Length) PCWSTR Source,
++    _In_ UINT32 Length)
++{
++    CopyMemory(Destination, Source, Length * sizeof(WCHAR));
++    Destination[Length] = UNICODE_NULL;
++    return Destination + Length + 1;
++}
++
++LONG
++WINAPI
++PackageFamilyNameFromFullName(
++    _In_ PCWSTR packageFullName,
++    _Inout_ UINT32 *packageFamilyNameLength,
++    _Out_writes_opt_(*packageFamilyNameLength) PWSTR packageFamilyName)
++{
++    PCWSTR Fields[FULL_NAME_FIELDS];
++    UINT32 Lengths[FULL_NAME_FIELDS], Architecture, Needed;
++    USHORT Version[4];
++
++    if (!packageFullName || !packageFamilyNameLength || (!packageFamilyName && *packageFamilyNameLength) ||
++        !ParsePackageFullName(packageFullName, Fields, Lengths, Version, &Architecture))
++    {
++        return ERROR_INVALID_PARAMETER;
++    }
++
++    /* Name_PublisherId */
++    Needed = Lengths[0] + 1 + PUBLISHER_ID_LENGTH + 1;
++    if (*packageFamilyNameLength < Needed)
++    {
++        *packageFamilyNameLength = Needed;
++        return ERROR_INSUFFICIENT_BUFFER;
++    }
++    *packageFamilyNameLength = Needed;
++    CopyField(packageFamilyName, Fields[0], Lengths[0]);
++    packageFamilyName[Lengths[0]] = L'_';
++    CopyField(packageFamilyName + Lengths[0] + 1, Fields[4], PUBLISHER_ID_LENGTH);
++    return ERROR_SUCCESS;
++}
++
++/* The publisher's full name is only known for an installed package, so it stays NULL. */
++LONG
++WINAPI
++PackageIdFromFullName(
++    _In_ PCWSTR packageFullName,
++    _In_ const UINT32 flags,
++    _Inout_ UINT32 *bufferLength,
++    _Out_writes_bytes_opt_(*bufferLength) BYTE *buffer)
++{
++    PCWSTR Fields[FULL_NAME_FIELDS];
++    UINT32 Lengths[FULL_NAME_FIELDS], Architecture, Needed;
++    USHORT Version[4];
++    PACKAGE_ID *Id = (PACKAGE_ID *)buffer;
++    PWSTR Text;
++
++    UNREFERENCED_PARAMETER(flags);
++
++    if (!packageFullName || !bufferLength || (!buffer && *bufferLength) ||
++        !ParsePackageFullName(packageFullName, Fields, Lengths, Version, &Architecture))
++    {
++        return ERROR_INVALID_PARAMETER;
++    }
++
++    Needed = sizeof(*Id) + (Lengths[0] + 1 + Lengths[3] + 1 + PUBLISHER_ID_LENGTH + 1) * sizeof(WCHAR);
++    if (*bufferLength < Needed)
++    {
++        *bufferLength = Needed;
++        return ERROR_INSUFFICIENT_BUFFER;
++    }
++    *bufferLength = Needed;
++    ZeroMemory(Id, sizeof(*Id));
++    Id->processorArchitecture = Architecture;
++    Id->version.Major = Version[0];
++    Id->version.Minor = Version[1];
++    Id->version.Build = Version[2];
++    Id->version.Revision = Version[3];
++    Text = (PWSTR)(Id + 1);
++    Id->name = Text;
++    Text = CopyField(Text, Fields[0], Lengths[0]);
++    Id->resourceId = Text;
++    Text = CopyField(Text, Fields[3], Lengths[3]);
++    Id->publisherId = Text;
++    CopyField(Text, Fields[4], PUBLISHER_ID_LENGTH);
++    return ERROR_SUCCESS;
++}
++
++LONG
++WINAPI
++GetCurrentPackageFamilyName(
++    _Inout_ UINT32 *packageFamilyNameLength,
++    _Out_writes_opt_(*packageFamilyNameLength) PWSTR packageFamilyName)
++{
++    UNREFERENCED_PARAMETER(packageFamilyName);
++
++    return packageFamilyNameLength ? APPMODEL_ERROR_NO_PACKAGE : ERROR_INVALID_PARAMETER;
++}
++
++LONG
++WINAPI
++GetCurrentPackagePath(
++    _Inout_ UINT32 *pathLength,
++    _Out_writes_opt_(*pathLength) PWSTR path)
++{
++    UNREFERENCED_PARAMETER(path);
++
++    return pathLength ? APPMODEL_ERROR_NO_PACKAGE : ERROR_INVALID_PARAMETER;
++}
++
++LONG
++WINAPI
++OpenPackageInfoByFullName(
++    _In_ PCWSTR packageFullName,
++    _Reserved_ const UINT32 reserved,
++    _Out_ PACKAGE_INFO_REFERENCE *packageInfoReference)
++{
++    PCWSTR Fields[FULL_NAME_FIELDS];
++    UINT32 Lengths[FULL_NAME_FIELDS], Architecture;
++    USHORT Version[4];
++
++    UNREFERENCED_PARAMETER(reserved);
++
++    if (!packageFullName || !packageInfoReference ||
++        !ParsePackageFullName(packageFullName, Fields, Lengths, Version, &Architecture))
++    {
++        return ERROR_INVALID_PARAMETER;
++    }
++    return ERROR_NOT_FOUND;
++}
++
++/* OpenPackageInfoByFullName never gives out a reference, so none passed here can be valid. */
++LONG
++WINAPI
++GetPackageApplicationIds(
++    _In_ PACKAGE_INFO_REFERENCE packageInfoReference,
++    _Inout_ UINT32 *bufferLength,
++    _Out_writes_bytes_opt_(*bufferLength) BYTE *buffer,
++    _Out_opt_ UINT32 *count)
++{
++    UNREFERENCED_PARAMETER(packageInfoReference);
++    UNREFERENCED_PARAMETER(bufferLength);
++    UNREFERENCED_PARAMETER(buffer);
++    UNREFERENCED_PARAMETER(count);
++
++    return ERROR_INVALID_PARAMETER;
++}

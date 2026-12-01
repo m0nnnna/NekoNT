@@ -501,7 +501,7 @@ static int sem_take(struct sstate *s)
     return 0;
 }
 static u64 mut_me(void) { u64 t; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(t)); return (u64)getpid() << 32 | (u32)t; }
-struct handle { int type; int fd; char path[512]; u32 attrs; u8 *base; struct pe pe; int signaled; char **dnames; int dn, dpos; char dpat[260]; int dstarted; int pid, ctl, exited; u32 exit_status; u64 child_peb, child_peb32; int inherit; int delete_on_close; u64 secsize; int secanon; int *sigp; int async; u64 iocp, iocp_key; int imptoken; int fdsock; struct mstate *ms; void *rk_hive; u32 rk_cell, rk_gen; u32 gacc; int gaccv, nodacl; int skipcp; int xpl, pnowait;  u64 nsid; int nsfd; struct sstate *ss;};
+struct handle { int type; int fd; char path[512]; u32 attrs; u8 *base; struct pe pe; int signaled; char **dnames; int dn, dpos; char dpat[260]; int dstarted; int pid, ctl, exited; u32 exit_status; u64 child_peb, child_peb32; int inherit; int delete_on_close; u64 secsize; int secanon; int *sigp; int async; u64 iocp, iocp_key; int imptoken; int fdsock; struct mstate *ms; void *rk_hive; u32 rk_cell, rk_gen; u32 gacc; int gaccv, nodacl; int skipcp; int xpl, pnowait, given;  u64 nsid; int nsfd; struct sstate *ss;};
 #define MAXH 32768
 #define INJ_BASE 24576  /* handle indices >= INJ_BASE are chosen by a parent that duplicates an object into this process (see inject_handle) */
 #define H_RESV 15       /* injected slot reserved by the parent (written into this process's htab with process_vm_writev) until its inj_msg is drained */
@@ -1215,7 +1215,7 @@ static int spawn_child(const char *img, const u8 *params_in, u32 plen, const u8 
     int sp[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp)) return -1;
     int fp[2]; if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, fp)) return -1;
     if (spawn_inherit_all) H_EACH(i, 4) if (i < INJ_BASE && sync_type(htab[i].type) && htab[i].inherit) sync_share(&htab[i]);
-    H_EACH(i, 4) if (i < INJ_BASE && htab[i].type == H_FILE && htab[i].inherit) h_share(&htab[i]);
+    H_EACH(i, 4) if (i < INJ_BASE && htab[i].type == H_FILE && htab[i].inherit) { h_share(&htab[i]); if (spawn_inherit_all) htab[i].given = 1; }   /* a pipe instance given to a child outlives this handle: see NtClose */
     const char *vwhy = NULL; const char *bin = vkd_pick(img, self_exe, &vwhy);   /* which build runs this program (NT_DIRECT) */
     pid_t pid = fork();
     if (pid == 0) {
@@ -1225,6 +1225,9 @@ static int spawn_child(const char *img, const u8 *params_in, u32 plen, const u8 
           for (int i = 0; i < 3; i++) if (tmp[i] >= 0) dup2(tmp[i], i); dup2(cs, 100); dup2(cf, 101);
           for (int i = 0; i < 3; i++) if (tmp[i] >= 0) close(tmp[i]); close(cs); close(cf); }
         { static char lst[32768]; int ln = 0; lst[0] = 0; static int kf[1024]; int nk = 0; kf[nk++] = 100; kf[nk++] = 101;
+          /* an inheritable real handle to ourselves has no host fd: send our pid in the size field, the child makes a handle to its parent */
+          if (spawn_inherit_all) H_EACH(i, 4) if (i < INJ_BASE && htab[i].type == H_PROCESS && htab[i].inherit && htab[i].pid == getppid() && ln < (int)sizeof lst - 128)
+              ln += snprintf(lst + ln, sizeof lst - ln, "%d:-1:%d:%d:0:0:0:0:0,", i, H_PROCESS, (int)getppid());
           /* files and sections first, so that many sync objects cannot crowd them out */
           for (int pass = 0; pass < 2; pass++) H_EACH(i, 4) {
               if (!(pass ? spawn_inherit_all && i < INJ_BASE && sync_type(htab[i].type) : htab[i].type == H_FILE || htab[i].type == H_SECTION)) continue;
@@ -1918,11 +1921,11 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         u32 n = strlen(nm), need = 0x68 + n * 2 + 2; if (c->a[4]) *(u32 *)c->a[4] = need; if (len < need) return ST_INFO_LEN;
         memset(b, 0, 0x68); *(u16 *)b = n * 2; *(u16 *)(b + 2) = n * 2 + 2; *(u64 *)(b + 8) = (u64)(b + 0x68); *(u32 *)(b + 0x54) = 0x1f01ff; b[0x5a] = idx;
         for (u32 i = 0; i < n; i++) ((u16 *)(b + 0x68))[i] = nm[i]; ((u16 *)(b + 0x68))[n] = 0; return ST_OK; }
-    if (IS("NtQueryObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); u8 *b = (u8 *)c->a[2]; if (!h) return ST_INVALID_HANDLE; if (c->a[4]) *(u32 *)c->a[4] = 2; if ((u32)c->a[3] < 2) return ST_INFO_LEN; b[0] = h->inherit ? 1 : 0; b[1] = 0; return ST_OK; }
-    if (IS("NtSetInformationObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); if (!h) return ST_INVALID_HANDLE; if ((u32)c->a[3] < 2) return ST_INFO_LEN; h->inherit = ((u8 *)c->a[2])[0] != 0; return ST_OK; }
+    if (IS("NtQueryObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); if (h && h_is_selfproc(H2I(c->a[0]))) h = &htab[H2I(c->a[0])]; u8 *b = (u8 *)c->a[2]; if (!h) return ST_INVALID_HANDLE; if (c->a[4]) *(u32 *)c->a[4] = 2; if ((u32)c->a[3] < 2) return ST_INFO_LEN; b[0] = h->inherit ? 1 : 0; b[1] = 0; return ST_OK; }
+    if (IS("NtSetInformationObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); if (h && h_is_selfproc(H2I(c->a[0]))) h = &htab[H2I(c->a[0])]; if (!h) return ST_INVALID_HANDLE; if ((u32)c->a[3] < 2) return ST_INFO_LEN; h->inherit = ((u8 *)c->a[2])[0] != 0; return ST_OK; }
     { int rh; NTSTATUS rs = reg_syscall(name, c->a, &rh); if (rh) return rs; }
     if (IS("NtClose") && h_is_selfproc(H2I(A(0)))) { htab[H2I(A(0))].type = H_NONE; return ST_OK; }
-    if (IS("NtClose")) { struct handle *h = h_get(A(0)); if (!h || h == &htab[MAXH-1] || h == &htab[MAXH-2]) { if (++hc_closebad % 50 == 1 && getenv("NT_HSTAT")) { int ix = H2I(A(0)); fprintf(stderr, "[hstat] closebad h=%#llx idx=%d type=%d tag=%s\n", (unsigned long long)A(0), ix, ix > 0 && ix < MAXH ? htab[ix].type : -1, ix > 0 && ix < MAXH && h_tag[ix] ? h_tag[ix] : "-"); } return ST_INVALID_HANDLE; } if (h->delete_on_close) { char dp[1100]; if (!nt_to_host(h->path, dp, sizeof dp)) { if (h->type == H_DIR) rmdir(dp); else unlink(dp); } h->delete_on_close = 0; } if (afd_isafd(h)) afd_cancel(h); if (h->type == H_FILE) pio_cancel(h, 0); if (h->type == H_FILE && h->xpl) { int k = xpl_slot((int)(h - htab)); if (k >= 0) { close(npipes[k].cfd); npipes[k].name[0] = 0; } xpl_release(h); } dpend_on_close(h); h_unarm(h); if (h->fd >= 0) close(h->fd); ns_drop(h); h->type = H_NONE; return ST_OK; }
+    if (IS("NtClose")) { struct handle *h = h_get(A(0)); if (!h || h == &htab[MAXH-1] || h == &htab[MAXH-2]) { if (++hc_closebad % 50 == 1 && getenv("NT_HSTAT")) { int ix = H2I(A(0)); fprintf(stderr, "[hstat] closebad h=%#llx idx=%d type=%d tag=%s\n", (unsigned long long)A(0), ix, ix > 0 && ix < MAXH ? htab[ix].type : -1, ix > 0 && ix < MAXH && h_tag[ix] ? h_tag[ix] : "-"); } return ST_INVALID_HANDLE; } if (h->delete_on_close) { char dp[1100]; if (!nt_to_host(h->path, dp, sizeof dp)) { if (h->type == H_DIR) rmdir(dp); else unlink(dp); } h->delete_on_close = 0; } if (afd_isafd(h)) afd_cancel(h); if (h->type == H_FILE) pio_cancel(h, 0); if (h->type == H_FILE && h->xpl) { int k = xpl_slot((int)(h - htab)); if (k >= 0) { if (h->given) npipes[k].hidx = 0; else { close(npipes[k].cfd); npipes[k].name[0] = 0; } } xpl_release(h); }   /* a child holds the server end: the name stays open for clients */ dpend_on_close(h); h_unarm(h); if (h->fd >= 0) close(h->fd); ns_drop(h); h->type = H_NONE; return ST_OK; }
     if (IS("NtFsControlFile") && (u32)A(5) == 0x110018 && h_get(A(0)) && h_get(A(0))->type == H_OTHER && !strcasecmp(h_get(A(0))->path, "\\Device\\NamedPipe\\")) {
         NTSTATUS r = npipe_wait((const u8 *)A(6), (u32)A(7)); PTR("wait -> %#x\n", r); if (A(4)) put_iosb(A(4), r, 0); return r; }
     if (IS("NtFsControlFile") && h_get(A(0)) && h_get(A(0))->type == H_FILE && !strncasecmp(h_get(A(0))->path, "\\Device\\NamedPipe", 16)) {
@@ -1932,7 +1935,22 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         else if (code == 0x110004 && h_get(A(0))->xpl) { xpl_disconnect(h_get(A(0))); r = ST_OK; }
         else if (code == 0x110008) r = (NTSTATUS)0xC00000B2;               /* FSCTL_PIPE_LISTEN: client already connected (socketpair) */
         else if (code == 0x11400C) r = pipe_peek(h_get(A(0)), (u8 *)A(8), (u32)A(9), &info);   /* FSCTL_PIPE_PEEK */
-        else if (code == 0x110004 || code == 0x110018 || code == 0x11C017) r = ST_OK;  /* disconnect / wait / transceive */
+        else if (code == 0x11C017) {   /* FSCTL_PIPE_TRANSCEIVE (TransactNamedPipe): write the request, then wait for and read the reply */
+            struct handle *th = h_get(A(0)); int tfd = th->fd; const u8 *in = (const u8 *)A(6); u32 inl = (u32)A(7), outl = (u32)A(9), done = 0; u8 *out = (u8 *)A(8); ssize_t rn = -1;
+            if (tfd < 0 || (inl && !in) || (outl && !out)) r = ST_INVALID_PARAM;
+            else {
+                while (done < inl) { ssize_t w = write(tfd, in + done, inl - done); if (w < 0 && errno == EINTR) continue; if (w <= 0) break; done += (u32)w; }
+                if (done < inl) r = errno == EPIPE ? (NTSTATUS)0xC00000B1 : ST_ACCESS_DENIED;   /* STATUS_PIPE_CLOSING */
+                else if (outl) {
+                    struct pollfd tp = { tfd, POLLIN, 0 };
+                    for (i64 bo = 0; poll(&tp, 1, 0) == 0; ) { if (ut_multi()) { ntk_watch_reset(); ntk_watch_fd(tfd); ut_sleep_bo(&bo, 0, 0, 20000); } else usleep(1000); pio_poll(); }
+                    do rn = read(tfd, out, outl); while (rn < 0 && errno == EINTR);
+                    if (rn <= 0) r = (NTSTATUS)0xC000014B;   /* STATUS_PIPE_BROKEN: the server closed without answering */
+                    else info = (u64)rn;
+                } }
+            PTR("transceive %s in=%u out=%u -> %#x n=%zd\n", th->path, inl, outl, r, rn);
+            if (r == ST_OK) { put_iosb_inline(th, A(4), 0, info); pio_complete(th, A(1), A(3), 0, info); return ST_OK; } }
+        else if (code == 0x110004 || code == 0x110018) r = ST_OK;  /* disconnect / wait */
         else { if (getenv("NT_UNIMPL")) fprintf(stderr, "[unimpl] pipe fsctl %#x\n", code); r = ST_OK; }
         if (A(4)) put_iosb(A(4), r, info);
         return r; }
@@ -2117,6 +2135,15 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             if (f) { size_t n = fread(sb, 1, sizeof sb - 1, f); sb[n] = 0; fclose(f); char *p = strrchr(sb, ')'); if (p) { int fld = 2; for (p++; *p && fld < 22; p++) if (*p == ' ') { fld++; if (fld == 14) ut = strtoull(p + 1, 0, 10); if (fld == 15) kt = strtoull(p + 1, 0, 10); if (fld == 22) st0 = strtoull(p + 1, 0, 10); } } }
             memset(buf, 0, 32); struct timespec cts = { (time_t)(btime + st0 / hz), (long)(st0 % hz) * (1000000000L / hz) };
             *(u64 *)buf = nt_time(cts); *(u64 *)(buf + 16) = kt * (10000000ull / hz); *(u64 *)(buf + 24) = ut * (10000000ull / hz); if (ret) *ret = 32; return ST_OK; }
+        if (cls == 38) { /* ProcessCycleTime: PROCESS_CYCLE_TIME_INFORMATION {AccumulatedCycles, CurrentCycleCount} (QueryProcessCycleTime). Chromium's browser
+                           process asks for its own and aborts on failure. No cycle counter is reachable per process: CPU time at a nominal 3 GHz. */
+            if (len < 16) return ST_INFO_LEN; struct handle *ph = h_get(A(0)); int pid = ph && ph != &htab[MAXH-1] && ph->type == H_PROCESS && ph->pid > 0 ? ph->pid : getpid(); u64 ns = 0;
+            if (pid == getpid()) { struct timespec ts; if (!clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts)) ns = (u64)ts.tv_sec * 1000000000ull + ts.tv_nsec; }
+            else { char pth[64], sb[1024]; u64 ut = 0, kt = 0; long hz = sysconf(_SC_CLK_TCK); snprintf(pth, sizeof pth, "/proc/%d/stat", pid); FILE *f = fopen(pth, "r");
+                if (!f) return ST_ACCESS_DENIED;
+                size_t n = fread(sb, 1, sizeof sb - 1, f); sb[n] = 0; fclose(f); char *p = strrchr(sb, ')'); if (p) { int fld = 2; for (p++; *p && fld < 15; p++) if (*p == ' ') { fld++; if (fld == 14) ut = strtoull(p + 1, 0, 10); if (fld == 15) kt = strtoull(p + 1, 0, 10); } }
+                ns = (ut + kt) * (1000000000ull / hz); }
+            ((u64 *)buf)[0] = ((u64 *)buf)[1] = ns * 3; if (ret) *ret = 16; return ST_OK; }
         if (cls == 36) { if (len < 4) return ST_INFO_LEN; *(u32 *)buf = 0x5eed1234; if (ret) *ret = 4; return ST_OK; }
         if (cls == 26) { if (len < 8) return ST_INFO_LEN; { struct handle *ph = h_get(A(0)); *(u64 *)buf = ph && ph != &htab[MAXH-1] && ph->type == H_PROCESS && ph->pid > 0 ? ph->child_peb32 : (u64)peb32; } if (ret) *ret = 8; return ST_OK; }   /* ProcessWow64Information: the PEB32 */
         if (cls == 29) { *(u32 *)buf = 0; if (ret) *ret = 4; return ST_OK; }
@@ -2731,7 +2758,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         u64 cpid = *(u64 *)A(3); H_EACH(i, 1) if (htab[i].type == H_PROCESS && htab[i].pid > 0 && NTID(htab[i].pid) == cpid) {
             int n = h_alloc(H_PROCESS); if (!n) return ST_NO_MEMORY; htab[n] = htab[i]; htab[n].inherit = 0; *(u64 *)A(0) = I2H(n); return ST_OK; } }
     if (IS("NtOpenProcess") && A(0) && A(3)) { u64 cpid = *(u64 *)A(3); if (getenv("NT_UNIMPL")) fprintf(stderr, "[unimpl] NtOpenProcess cid=%llu self=%llu ppid=%llu\n", (unsigned long long)cpid, (unsigned long long)NTID(getpid()), (unsigned long long)NTID(getppid()));
-        if (cpid == NTID(getpid())) { int n = h_alloc(H_PROCESS); if (!n) return ST_NO_MEMORY; htab[n].pid = h_mypid(); htab[n].fd = -1; htab[n].ctl = -1; htab[n].exit_status = 0x103; *(u64 *)A(0) = I2H(n); return ST_OK; }   /* a real handle, not -1 (callers test for INVALID_HANDLE_VALUE) */
+        if (cpid == NTID(getpid())) { int n = h_alloc(H_PROCESS); if (!n) return ST_NO_MEMORY; htab[n].pid = h_mypid(); htab[n].fd = -1; htab[n].ctl = -1; htab[n].exit_status = 0x103; htab[n].inherit = A(2) && (((struct objattr *)A(2))->attrs & 2); *(u64 *)A(0) = I2H(n); return ST_OK; }   /* a real handle, not -1 (callers test for INVALID_HANDLE_VALUE) */
         if (child_mode && cpid == NTID(getppid())) { int n = h_alloc(H_PROCESS); if (!n) return ST_NO_MEMORY; htab[n].pid = getppid(); htab[n].exit_status = 0x103; htab[n].ctl = -1; *(u64 *)A(0) = I2H(n); return ST_OK; }
         if (cpid && !(cpid & 3) && peer_proc_image((int)(cpid / 4), NULL, 0, NULL)) { int n = h_alloc(H_PROCESS); if (!n) return ST_NO_MEMORY; htab[n].pid = (int)(cpid / 4); htab[n].exit_status = 0x103; htab[n].ctl = -1; *(u64 *)A(0) = I2H(n); return ST_OK; } }
     if (IS("NtOpenProcess") || IS("NtOpenThread")) return ST_ACCESS_DENIED;
@@ -2773,7 +2800,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         struct handle *src = h_get(A(1)); u64 *out = (u64 *)A(3); if ((u32)A(6) & 1) hc_dupcs++;
         if (!src) return ST_INVALID_HANDLE; if (!out) { if (((u32)A(6) & 1) && src < &htab[MAXH-2] && src->type != H_OTHER) { dpend_on_close(src); h_unarm(src); if (src->fd >= 0) close(src->fd); ns_drop(src); src->type = H_NONE; } return ST_OK; }
         { struct handle *tp0 = h_get(A(2)); if (tp0 && tp0 != &htab[MAXH-1]) PTR("dup xproc src=0x%lx type=%d fd=%d path=%.60s\n", (unsigned long)A(1), src->type, src->fd, src->path); }
-        if (src >= &htab[MAXH-2]) { int i = h_alloc(src == &htab[MAXH-1] ? H_PROCESS : H_THREAD); if (src == &htab[MAXH-1] && i) { htab[i].pid = h_mypid(); htab[i].ctl = -1; htab[i].exit_status = 0x103; } *out = I2H(i); return ST_OK; }
+        if (src >= &htab[MAXH-2]) { int i = h_alloc(src == &htab[MAXH-1] ? H_PROCESS : H_THREAD); if (src == &htab[MAXH-1] && i) { htab[i].pid = h_mypid(); htab[i].ctl = -1; htab[i].exit_status = 0x103; } if (i) htab[i].inherit = ((u32)A(5) & 2) ? 1 : 0; *out = I2H(i); return ST_OK; }
         if (src->type == H_SECTION && src->nodacl && src->gaccv && !((u32)A(6) & 2) && !((u32)A(4) & 0x02000000)
             && (sec_map_generic((u32)A(4)) & ~src->gacc & ~(0x100000u | 0x20000 | 0x40000))) return (NTSTATUS)0xC0000022;   /* see sd_empty_dacl */
         { struct handle *tp = h_get(A(2)); if (tp && tp != &htab[MAXH-1] && tp->type == H_PROCESS && tp->pid > 0 && src->type == H_EVENT) ev_share(src);   /* cross-process event: shared memfd page */
@@ -4232,6 +4259,7 @@ int main(int argc, char **argv)
       while (il && *il) { int idx = 0, fd = 0, ty = H_FILE, sa = 0; unsigned long ss = 0; unsigned at = 0; int fl = 0; unsigned ga = 0; unsigned long ns = 0; char *e; idx = strtol(il, &e, 10); if (*e != ':') break; fd = strtol(e + 1, &e, 10);
           if (*e == ':') { ty = strtol(e + 1, &e, 10); if (*e == ':') { ss = strtoul(e + 1, &e, 10); if (*e == ':') { sa = strtol(e + 1, &e, 10); if (*e == ':') { at = strtoul(e + 1, &e, 10); if (*e == ':') { fl = strtol(e + 1, &e, 10); if (*e == ':') { ga = strtoul(e + 1, &e, 10); if (*e == ':') ns = strtoul(e + 1, &e, 10); } } } } } }
           if (idx > 3 && idx < INJ_BASE && htab[idx].type == H_NONE) { if (idx >= h_top) h_top = idx + 1; h_share(&htab[idx]); htab[idx].type = ty; htab[idx].fd = fd; htab[idx].inherit = 1; htab[idx].secsize = ss; htab[idx].secanon = sa; htab[idx].attrs = at; htab[idx].async = fl & 1; htab[idx].gaccv = (fl >> 2) & 1; htab[idx].nodacl = (fl >> 3) & 1; htab[idx].gacc = ga; if (fl & 2) snprintf(htab[idx].path, sizeof htab[idx].path, "\\Device\\NamedPipe\\inherited");
+              if (ty == H_PROCESS) { htab[idx].pid = (int)ss; htab[idx].ctl = -1; htab[idx].exit_status = 0x103; htab[idx].secsize = 0; }
               if (sync_type(ty)) { u8 *b = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
                   if (b == MAP_FAILED) { close(fd); htab[idx].type = H_NONE; }
                   else { if (ty == H_EVENT) htab[idx].base = b; else if (ty == H_SEMA) htab[idx].ss = (struct sstate *)b; else { htab[idx].ms = (struct mstate *)b; htab[idx].signaled = 1; }

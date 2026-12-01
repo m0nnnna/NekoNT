@@ -29,3 +29,7 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
   not run, so no name resolved, localhost included. When the RPC reports the service unavailable, localhost is now answered
   directly and other addresses are looked up with the file's own Query_Main (it sends DNS queries to the configured server; it
   does not read the hosts file). Modeled on the fallback in LiberNT's newer dnsapi; drop when the pinned release has it.
+- 0009-kernel32-package-queries: kernel32 lacked six app-package functions that WebView2 imports (its updater would not load:
+  PackageIdFromFullName). Names are parsed; no package is installed here, so the current-process queries report no package,
+  OpenPackageInfoByFullName reports not found and GetPackageApplicationIds rejects every reference. Newer LiberNT exports all
+  six; drop when the pinned release has them. Test: tests/pkgname_run.sh. Not yet in the published patched DLL archive.
