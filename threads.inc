@@ -6,7 +6,8 @@
    Services: NtCreateThread / NtCreateThreadEx (this process), NtTerminateThread, Suspend/Resume, OpenThread, QueryInformationThread, Alert/WaitForAlertByThreadId,
    NtYieldExecution, NtDelayExecution, and real blocking NtWaitForSingleObject/MultipleObjects (events, semaphores, mutants with owners, threads) once a second thread exists. */
 #include <sys/auxv.h>
-struct uthread { greg_t *volatile regs; u32 tid; u8 *teb; volatile int exited; u32 status; volatile int alert; volatile int suspended; volatile int kill_req; volatile int fw; volatile int in_user; greg_t dregs[NGREG]; int is_main; struct nthread *nth; u8 ctx[0x4d0]; u8 itcb[0x28]; volatile u32 waker;
+struct uthread { greg_t *volatile regs; u32 tid; u8 *teb; volatile int exited; u32 status; volatile int alert; volatile int suspended; volatile int kill_req; volatile int fw; volatile int in_user; greg_t dregs[NGREG]; int is_main; struct nthread *nth; u8 *et; int et_refs, et_gone; volatile int exiting;   /* the ETHREAD ntlayer made for it (NULL: never freed), see ut_ethread_ref */
+    u8 ctx[0x4d0]; u8 itcb[0x28]; volatile u32 waker;
 #ifdef NT_VKD
     volatile int drv;   /* direct driver calls: 1 inside; written only by the thread itself (vkd_gate.inc vkd_set_drv) */
     volatile int drv_counted;   /* process exit counted it as exited while it was inside (under vkd_exit_lk) */
@@ -170,6 +171,9 @@ static void ut_register_main(void)
     ut_slice_start = ntk_now100();
 }
 void ut_exit(u32 status);
+static void ntk_w32_thread_exit(void);   /* ntk.inc */
+static void et_free(u8 *et); static void ut_ethread_drop(struct uthread *u);
+static __thread void *ut_leave[5];   /* in ut_tramp: where this thread goes to end (__builtin_setjmp: the fortified longjmp refuses to leave the signal stack for the thread's own) */
 static int ut_multi(void) { return ut_alive > 1; }
 /* give the baton away for one slice; returns with the baton again (and acts on a pending kill request). Parallel mode (NtYieldExecution, Sleep(0)):
    guest code already runs without the baton, so there is no slice to hand over; Windows/Wine just yield the CPU and return in ~1 us. The old
@@ -181,13 +185,13 @@ static void ut_yield(void)
     if (ntk_par() && ntk_held && me && ntk_nthreads > 1 && !ys) { ntk_timers_poll(); ntk_baton_release(me); sched_yield(); ntk_baton_acquire(me); }
     else ntk_yield();
     ut_slice_start = ntk_now100();
-    struct uthread *u = ut_cur(); if (u && u->kill_req && !u->is_main) ut_exit(0xC000013A);
+    struct uthread *u = ut_cur(); if (u && u->kill_req && !u->is_main && !u->exiting) ut_exit(0xC000013A);
 }
 /* time slice: called from every syscall; hands the baton over after ~2 ms so busy threads do not starve their neighbours */
 static void ut_preempt(void)
 {
     if (ut_alive < 2) return; i64 n = ntk_now100(); if (n - ut_slice_start < 20000) return;
-    if (ntk_par()) { ut_slice_start = n; ntk_timers_poll(); struct uthread *u = ut_cur(); if (u && u->kill_req && !u->is_main) ut_exit(0xC000013A); return; }   /* the baton is dropped on every return to user mode: nothing to hand over */
+    if (ntk_par()) { ut_slice_start = n; ntk_timers_poll(); struct uthread *u = ut_cur(); if (u && u->kill_req && !u->is_main && !u->exiting) ut_exit(0xC000013A); return; }   /* the baton is dropped on every return to user mode: nothing to hand over */
     if (!ntk_contended()) { ut_slice_start = n; ntk_timers_poll(); return; }   /* nobody wants the baton: keep running */
     ut_yield();
 }
@@ -205,7 +209,7 @@ static void ut_sleep_bo_nx(i64 *bo, int timed, i64 deadline, i64 cap)   /* witho
 static void ut_sleep_bo(i64 *bo, int timed, i64 deadline, i64 cap)
 {
     ut_sleep_bo_nx(bo, timed, deadline, cap);
-    struct uthread *u = ut_cur(); if (u && u->kill_req && !u->is_main) ut_exit(0xC000013A);
+    struct uthread *u = ut_cur(); if (u && u->kill_req && !u->is_main && !u->exiting) ut_exit(0xC000013A);
 }
 /* user-mode preemption. ut_preempt only runs on syscalls, so guest code that spins without any (Firefox's Socket Thread at shutdown: IsNetTearingDown()
    makes DoPollIteration skip Poll(), and the loop only takes uncontended SRW locks/critical sections) keeps the baton forever and starves the thread
@@ -269,16 +273,73 @@ static void ut_finish_process(u32 status) { jobs_on_exit(); dpend_flush(); reg_s
 void ut_exit(u32 status)
 {
     struct uthread *u = ut_cur(); if (!u) ut_finish_process(status);
-    u->status = status; u->exited = 1; ut_alive--;
-    if (trace) fprintf(stderr, "[ut] thread %u exits status %#x (alive %d)\n", u->tid, status, ut_alive);
-    if (ut_alive <= 0) ut_finish_process(u->is_main ? status : 0);
+    if (u->is_main) {
+        u->status = status; u->exited = 1; ut_alive--;
+        if (trace) fprintf(stderr, "[ut] main thread %u exits status %#x (alive %d)\n", u->tid, status, ut_alive);
+        if (ut_alive <= 0) ut_finish_process(status);
+        ntk_kick_all(); ntk_baton_release(ntk_tls_me); for (;;) pause();   /* the main thread ended but other threads keep the process alive; it keeps its nt_tmap entry: signals can still land here */
+    }
+    /* the thread ends in ut_tramp, on its pthread's own stack: this may be running on the guest stack (a kill acted on in the suspend
+       signal handler) or on one about to be freed, and only a return from there lets glibc reuse the host thread's stack and malloc
+       arena. The baton stays held. */
+    u->status = status; u->exiting = 1;
+    sigset_t all; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, NULL);
+    __builtin_longjmp(ut_leave, 1);
+}
+/* What the NT kernel frees when a thread ends: its TEB, the stacks it made itself, and the stack kernel32 / ntdll made when they ask for
+   that on the way out (ExitThread and RtlExitUserThread set the TEB flag; LiberNT's PspExitThread frees TEB.DeallocationStack then).
+   A WoW64 thread sets that flag in each TEB it exits through; the 32-bit stack its kernel32 made is freed by the same rule.
+   A thread killed from outside keeps its stacks: other threads can still be reading them (SRW lock waiters are queued on their stacks).
+   So does a stack the thread is no longer using as its own (it exits while running a fiber). */
+#define TEB_FREE_STACK 0x1745   /* TEB64 byte RtlExitUserThread sets in the pinned image's ntdll */
+#define TEB32_FREE_STACK 0xf75  /* the same in TEB32, set by SysWOW64\ntdll.dll */
+static void ut_vm_release(u64 base) { u64 b = base, n = 0; vm_op('F', &b, &n, 0x8000 /* MEM_RELEASE */, 0, NULL); }
+/* only a whole reservation: the guest may have freed it already */
+static void ut_release_stack(u64 base) { for (int i = 0; i < nresv; i++) if (resvs[i].base == base) { ut_vm_release(base); return; } }
+static void ut_free_memory(struct uthread *u)
+{
+    u8 *tb = u->teb; if (!tb) return;
+    int self = !u->kill_req;
+    u64 stk = *(u64 *)(tb + 0x1478), stk32 = wow64 ? *(u32 *)(tb + 0x2000 + 0xe0c) : 0;
+    if (self && tb[TEB_FREE_STACK] && stk) ut_release_stack(stk);
+    if (self && stk32 && tb[0x2000 + TEB32_FREE_STACK]) ut_release_stack(stk32);
+    for (int i = 0; i < nresv; ) {
+        u64 b = resvs[i].base;
+        if (resvs[i].owner != u->tid) { i++; continue; }
+        resvs[i].owner = 0;
+        if (b == (u64)tb || (self && (b == stk || b == stk32))) { ut_vm_release(b); i = 0; }   /* the table was reordered */
+    }
+    u->teb = NULL;
+}
+/* the rest of a thread's exit, on the pthread's own stack with the signal stack armed again and the baton held; drops the baton */
+static void ut_gone(struct uthread *u, const sigset_t *mask)
+{
+    struct nthread *me = ntk_tls_me;
+    /* as PspExitThread does, for a thread that was killed too: win32k destroys what the thread still owns and forgets it. Left out,
+       other threads go on sending messages to its windows. Nothing here is inside win32k: a kill is acted on at a system call or in
+       an NT wait, at most from a window procedure, as ExitThread there is. It runs before the thread counts as ended. */
+    if (ut_alive > 1 && ntk_w32_thread) {
+        pthread_attr_t at; void *sb = NULL; size_t ssz = 0; pthread_getattr_np(pthread_self(), &at); pthread_attr_getstack(&at, &sb, &ssz); pthread_attr_destroy(&at);
+        *(u64 *)(u->teb + 0x08) = (u64)sb + ssz; *(u64 *)(u->teb + 0x10) = (u64)sb;   /* win32k's exception handling checks these: we are on this stack now */
+        pthread_sigmask(SIG_SETMASK, mask, NULL);   /* kernel code takes faults */
+        ntk_w32_thread_exit();
+        sigset_t all; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, NULL);
+        ntk_w32_thread = 0;
+    }
+    u->exited = 1; ut_alive--;
+    if (trace) fprintf(stderr, "[ut] thread %u exits status %#x (alive %d)\n", u->tid, u->status, ut_alive);
+    if (ut_alive <= 0) ut_finish_process(0);
     ntk_kick_all();
-    if (u->is_main) { ntk_baton_release(ntk_tls_me); for (;;) pause(); }   /* keeps its nt_tmap entry: signals can still land here */     /* the main thread ended but other threads keep the process alive */
-    ntk_kick_all(); ntk_nthreads--; nt_tmap_self(0, 1); ntk_baton_release(ntk_tls_me);
+    nt_tmap_self(0, 1); sud_selector = ALLOW; syscall(SYS_arch_prctl, ARCH_SET_GS, 0);
+    ut_free_memory(u);
+    teb = me->teb = NULL;
+    u->et_gone = 1; ut_ethread_drop(u);
+    if (me->efd > 0) { close(me->efd); me->efd = 0; }   /* from its turns in ntk_sleep */
+    ntk_cb_free();
+    ntk_nthreads--; ntk_baton_release(me);
 #ifdef NT_VKD
     vkd_thread_exit();
 #endif
-    syscall(SYS_exit, 0);
 }
 struct ut_start { struct uthread *ut; struct nthread *nth; };
 static void *ut_tramp(void *a)
@@ -290,6 +351,14 @@ static void *ut_tramp(void *a)
 #endif
     ut_me = ut; u8 *t = ut->teb; me->teb = t; me->ethread = (u8 *)(*(u64 *)(t + 0x188));
     syscall(SYS_arch_prctl, ARCH_SET_GS, t); syscall(SYS_arch_prctl, ARCH_GET_FS, &me->fs_base); teb = t; sud_selector = ALLOW; nt_tmap_self((u64)t, 0);
+    sigset_t mask; pthread_sigmask(SIG_SETMASK, NULL, &mask);
+    if (__builtin_setjmp(ut_leave)) {   /* from ut_exit */
+        sud_selector = ALLOW; stack_t again = { as, SS_AUTODISARM, asz }; sigaltstack(&again, NULL);   /* disarmed if we left a signal handler */
+        ut_gone(ut_me, &mask);
+        prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+        stack_t off = { NULL, SS_DISABLE, 0 }; sigaltstack(&off, NULL); munmap(as, asz); alt_lo = alt_hi = 0; nt_dtop = 0;
+        return NULL;
+    }
     if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)&__executable_start, (unsigned long)((char *)&etext - (char *)&__executable_start), &sud_selector)) fprintf(stderr, "[ut] SUD enable failed: %s\n", strerror(errno));
     ntk_baton_acquire(me); ut_slice_start = ntk_now100();
     for (i64 bo = 0; ut->suspended; ) { ntk_watch_reset(); ut_sleep_bo(&bo, 0, 0, 0); }
@@ -307,22 +376,55 @@ static void *ut_tramp(void *a)
 }
 static u8 *ut_wow_stk; static u64 ut_wow_ssz; static u32 ut_wow_start, ut_wow_arg;   /* NtCreateThreadEx -> ut_create hand-off for a 32-bit thread (baton-serialised) */
 static int ut_wow_ctx; static u32 ut_wow_eip, ut_wow_eax, ut_wow_ebx, ut_wow_esp, ut_wow_lo, ut_wow_hi;   /* NtCreateThread with a 32-bit context (cs 0x23): psthread.c PspCreateWow64ThreadFromContext */
+/* the ETHREAD of a user thread. NT_ETGUARD=1 (diagnostic, tests/thread_gone_run.sh): each gets its own pages at ET_GUARD_BASE and
+   becomes inaccessible when freed, never reused, so an access after that faults at an address that names it */
+#define ET_SIZE 0x2000
+#define ET_GUARD_BASE 0x6e0000000000ull
+static int et_guard(void) { static int on = -1; if (on < 0) on = getenv("NT_ETGUARD") != NULL; return on; }
+static u8 *et_alloc(void)
+{
+    if (!et_guard()) return calloc(1, ET_SIZE);
+    static u64 next = ET_GUARD_BASE; u8 *m = mmap((void *)next, ET_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0); next += ET_SIZE + 0x1000;
+    return m == MAP_FAILED ? NULL : m;
+}
+static void et_free(u8 *et)
+{
+    if (!et_guard()) { free(et); return; }
+    mprotect(et, ET_SIZE, PROT_NONE); fprintf(stderr, "[ethread] freed %p\n", et);
+}
+/* As on Windows, an ETHREAD outlives its thread while it is referenced. win32k references the one of each thread it knows and lets
+   go when it deletes its THREADINFO, which can be after the thread has gone (another thread held on to it). Called under the baton.
+   A count that goes below zero keeps the record for good. */
+static void ut_ethread_drop(struct uthread *u)
+{
+    if (!u->et_gone || u->et_refs || !u->et) return;
+    et_free(u->et); u->et = NULL; u->nth->ethread = NULL;
+}
+static int ut_ethread_ref(void *o, int by)   /* 0: o is not a user thread's ETHREAD */
+{
+    if (!o) return 0;
+    for (int i = 0; i < nuthreads; i++) { struct uthread *u = uthreads[i]; if (u->et == o) { u->et_refs += by; ut_ethread_drop(u); return 1; } }
+    return 0;
+}
+static u64 ut_kstk;   /* NtCreateThread(Ex) -> ut_create: the 64-bit stack ntlayer itself made for the new thread */
 static NTSTATUS ut_create(u64 *phandle, u64 *cid, const u8 *ctx, const u8 *itcb, int susp)
 {
     ut_register_main(); if (nuthreads >= UT_MAX) return ST_NO_MEMORY;
     struct uthread *ut = calloc(1, sizeof *ut); memcpy(ut->ctx, ctx, 0x4d0); memcpy(ut->itcb, itcb, 0x28); ut->tid = ut_next_tid; ut_next_tid += 4; ut->suspended = susp; ut->nth = calloc(1, sizeof(struct nthread));
     if (getenv("NT_UTLOG")) fprintf(stderr, "[utlog] tid %u itcb %#llx %#llx %#llx %#llx %#llx rip=%#llx rcx=%#llx rsp=%#llx susp=%d\n", ut->tid, *(unsigned long long *)itcb, *(unsigned long long *)(itcb + 8), *(unsigned long long *)(itcb + 0x10), *(unsigned long long *)(itcb + 0x18), *(unsigned long long *)(itcb + 0x20), *(unsigned long long *)(ctx + 0xf8), *(unsigned long long *)(ctx + 0x80), *(unsigned long long *)(ctx + 0x98), susp);
     /* the TEB is created here, not in the new thread: kernel32's CreateRemoteThread reads TebBaseAddress right away and stores the activation-context stack pointer into it */
-    u8 *tb; if (wow64) tb = wow_low(0x4000); else { tb = mmap(0, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); resv_add((u64)tb, 0x4000); } ut->teb = tb;
+    u8 *tb; if (wow64) tb = wow_low(0x4000); else { tb = mmap(0, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); resv_add((u64)tb, 0x4000); } ut->teb = tb; resv_own((u64)tb, ut->tid);
     *(u64 *)(tb + 0x30) = (u64)tb; *(u64 *)(tb + 0x60) = (u64)peb; *(u64 *)(tb + 0x40) = NTID(getpid()); *(u64 *)(tb + 0x48) = ut->tid;
     *(u64 *)(tb + 0x08) = *(u64 *)(ut->itcb + 0x10); *(u64 *)(tb + 0x10) = *(u64 *)(ut->itcb + (*(u64 *)(ut->itcb + 0x20) ? 0x20 : 0x18));   /* StackLimit = the whole reservation: stacks are mapped readable/writable up front and no guard page ever moves StackLimit down, so the committed limit would make SEH reject every frame once the stack grows past it */ *(u64 *)(tb + 0x1478) = *(u64 *)(ut->itcb + 0x20);
     *(u16 *)(tb + 0x1258) = 0; *(u16 *)(tb + 0x125a) = 522; *(u64 *)(tb + 0x1260) = (u64)(tb + 0x1268);
+    if (ut_kstk) { resv_own(ut_kstk, ut->tid); ut_kstk = 0; }
     if (!wow64) stkz_arm(*(u64 *)(tb + 0x10), *(u64 *)(tb + 0x08));   /* ntlayer.c: inaccessible bottom page + STATUS_STACK_OVERFLOW zone */
-    { u8 *et = calloc(1, 0x2000); *(u64 *)(tb + 0x188) = (u64)et; }
+    ut->et = et_alloc(); *(u64 *)(tb + 0x188) = (u64)ut->et;
     if (wow64) {   /* TEB32 always; the CPU area (32-bit RtlUserThreadStart(eax = start, ebx = arg)) only for a 32-bit start address (psthread.c:640) */
         u8 *s32 = ut_wow_stk; u64 ssz = ut_wow_ssz;
         if (ut_wow_ctx) { wow_init_teb32(tb, (u8 *)(u64)ut_wow_lo, (u8 *)(u64)ut_wow_hi, (u32)NTID(getpid()), ut->tid); u64 top64 = *(u64 *)(tb + 0x08); wow_init_cpu(tb, &top64, ut_wow_eip, ut_wow_eax, ut_wow_ebx, ut_wow_esp); *(u64 *)(tb + 0x08) = top64; ut_wow_ctx = 0; }
         else { if (!s32) { ssz = 0x10000; s32 = wow_low(ssz); }
+        resv_own((u64)s32, ut->tid);
         wow_init_teb32(tb, s32, s32 + ssz, (u32)NTID(getpid()), ut->tid); }
         if (ut_wow_stk) { u64 top64 = *(u64 *)(tb + 0x08); wow_init_cpu(tb, &top64, (u32)(u64)find_export(ntdll32_img, "RtlUserThreadStart"), ut_wow_start, ut_wow_arg, (u32)(u64)(s32 + ssz - 12)); *(u64 *)(tb + 0x08) = top64; }
         ut_wow_stk = NULL; }
@@ -459,7 +561,7 @@ static void ut_poke(struct uthread *u)
     if (ntk_held) ntk_kick((const void *)&u->fw);
 }
 /* a pending NtTerminateThread of this (non-main) thread: exit now (takes the baton for ut_exit) */
-static void ut_kill_check(struct uthread *u) { if (u->kill_req && !u->is_main) { if (!ntk_held) nt_baton_enter(); ut_exit(0xC000013A); } }
+static void ut_kill_check(struct uthread *u) { if (u->kill_req && !u->is_main && !u->exiting) { if (!ntk_held) nt_baton_enter(); ut_exit(0xC000013A); } }
 /* NtTerminateProcess(NULL, status): RtlExitUserProcess calls it before LdrShutdownProcess so that DLL_PROCESS_DETACH runs with every other thread
    gone (a DLL joining its workers there returns at once on Windows). Kill requests go to all other non-main uthreads (they die at their next
    syscall, wait wake-up or preemption tick); then wait, baton dropped, up to 500 ms for them to exit. NT_EXITKEEP=1: old no-op. */
@@ -642,7 +744,7 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
                 /* the 32-bit state on the caller's 32-bit stack; the native side gets its own 64-bit stack starting at 64-bit RtlUserThreadStart (LdrInitializeThunk -> Wow64LdrpInitialize takes over) */
                 ut_wow_ctx = 1; ut_wow_eip = (u32)*(u64 *)(ctx + 0xf8); ut_wow_eax = (u32)*(u64 *)(ctx + 0x78); ut_wow_ebx = (u32)*(u64 *)(ctx + 0x90); ut_wow_esp = (u32)*(u64 *)(ctx + 0x98);
                 ut_wow_hi = (u32)*(u64 *)(itcb + 0x10); ut_wow_lo = (u32)*(u64 *)(itcb + (*(u64 *)(itcb + 0x20) ? 0x20 : 0x18));
-                u64 ssz = 1 << 20; u8 *stk = mmap(0, ssz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (stk == MAP_FAILED) { ut_wow_ctx = 0; return ST_NO_MEMORY; } resv_add((u64)stk, ssz);
+                u64 ssz = 1 << 20; u8 *stk = mmap(0, ssz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (stk == MAP_FAILED) { ut_wow_ctx = 0; return ST_NO_MEMORY; } resv_add((u64)stk, ssz); ut_kstk = (u64)stk;
                 memset(itcb, 0, sizeof itcb); *(u64 *)(itcb + 0x10) = (u64)stk + ssz; *(u64 *)(itcb + 0x18) = (u64)stk; *(u64 *)(itcb + 0x20) = (u64)stk;
                 u64 sp = ((u64)stk + ssz - 0x1000) & ~0xfull; sp -= 0x28; *(u64 *)sp = 0; memset(ctx, 0, sizeof ctx);
                 *(u32 *)(ctx + 0x30) = 0x10000f; *(u32 *)(ctx + 0x34) = 0x1f80; *(u64 *)(ctx + 0x80) = ut_wow_eax; *(u64 *)(ctx + 0x88) = ut_wow_ebx; *(u64 *)(ctx + 0xf8) = (u64)find_export(ntdll_img, "RtlUserThreadStart"); *(u64 *)(ctx + 0x98) = sp;
@@ -657,7 +759,7 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
             if (ssz < (64 << 10)) ssz = 64 << 10;
             if (getenv("NT_STKLOG")) fprintf(stderr, "[stk] NtCreateThreadEx start=%#llx commit=%#llx max=%#llx -> reserve %#llx\n", (unsigned long long)start, (unsigned long long)UA(8), (unsigned long long)UA(9), (unsigned long long)ssz);
             if (UA(8) >= ssz) ssz = (UA(8) + 0xfffff) & ~0xfffffull;   /* as RtlpCreateUserStack: a commit size (CreateThread's dwStackSize without STACK_SIZE_PARAM_IS_A_RESERVATION) >= the reserve grows the reserve to it, rounded to 1 MB */ ssz = (ssz + 0xfff) & ~0xfffull;
-            u8 *stk = mmap(0, ssz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (stk == MAP_FAILED) return ST_NO_MEMORY; resv_add((u64)stk, ssz);
+            u8 *stk = mmap(0, ssz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (stk == MAP_FAILED) return ST_NO_MEMORY; resv_add((u64)stk, ssz); ut_kstk = (u64)stk;
             *(u64 *)(itcb + 0x10) = (u64)stk + ssz; *(u64 *)(itcb + 0x18) = (u64)stk; *(u64 *)(itcb + 0x20) = (u64)stk;
             u64 *ustart = find_export(ntdll_img, "RtlUserThreadStart"); u64 sp = ((u64)stk + ssz - 0x1000) & ~0xfull; sp -= 0x28; *(u64 *)sp = 0;
             *(u32 *)(ctx + 0x30) = 0x10000f; *(u32 *)(ctx + 0x34) = 0x1f80; *(u64 *)(ctx + 0x80) = start; *(u64 *)(ctx + 0x88) = arg; *(u64 *)(ctx + 0xf8) = (u64)ustart; *(u64 *)(ctx + 0x98) = sp;
@@ -668,7 +770,7 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
         if (getenv("NT_EXITTRACE")) { struct uthread *cu = ut_cur(); fprintf(stderr, "[exit] NtTerminateThread h=%#llx status=%#x cur=%u%s\n", (unsigned long long)UA(0), status, cu ? cu->tid : 0, cu ? (cu->is_main ? " main" : "") : " NOT-UTHREAD"); }
         if (UA(0) == 0 || (h && h == &htab[MAXH-2])) { ut_register_main(); ut_exit(status); return 0; }     /* NULL and the -2 pseudo handle both mean the calling thread */
         struct uthread *u = ut_of_handle(h);
-        if (u) { if (u->tid == ut_cur_tid()) ut_exit(status); u->status = status; u->kill_req = 1; u->suspended = 0; ntk_kick((const void *)&u->kill_req); ut_poke(u); return ST_OK; }
+        if (u) { if (u->tid == ut_cur_tid()) ut_exit(status); if (u->exiting) return ST_OK; u->status = status; u->kill_req = 1; u->suspended = 0; ntk_kick((const void *)&u->kill_req); ut_poke(u); return ST_OK; }
         if (!nuthreads) { *handled = 0; return 0; }                         /* single-threaded old behaviour */
         return ST_INVALID_HANDLE; }
     if (SCIS(name, "NtResumeThread") || SCIS(name, "NtSuspendThread")) {

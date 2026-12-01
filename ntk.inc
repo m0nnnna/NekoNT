@@ -526,9 +526,9 @@ K(MmIsAddressValid)(void *a) { int fd = open("/dev/null", O_WRONLY); int ok = wr
 K(ExQueueWorkItem)(void *w, u32 q) { return 0; }
 K(InbvCheckDisplayOwnership)(void) { return 0; }
 K(InbvQueryBootScreen)(void) { return 0; }
-static void ntk_sec_ref(void *o, int by);   /* only sections are freed when their references run out */
-K(ObfReferenceObject)(void *o) { ntk_sec_ref(o, 1); return 1; }
-K(ObfDereferenceObject)(void *o) { ntk_sec_ref(o, -1); return 1; }
+static void ntk_obj_ref(void *o, int by);   /* only sections and threads are freed when their references run out */
+K(ObfReferenceObject)(void *o) { ntk_obj_ref(o, 1); return 1; }
+K(ObfDereferenceObject)(void *o) { ntk_obj_ref(o, -1); return 1; }
 K(ExSystemTimeToLocalTime)(u64 *s, u64 *l) { *l = *s; return 0; }
 
 
@@ -542,6 +542,8 @@ static void ntk_sec_ref(void *o, int by)
     if (!k || k->magic != 0x4B534543 || (k->refs += by) > 0) return;
     k->magic = 0; close(k->fd); free(k);
 }
+static int ut_ethread_ref(void *o, int by);   /* threads.inc */
+static void ntk_obj_ref(void *o, int by) { if (!ut_ethread_ref(o, by)) ntk_sec_ref(o, by); }   /* a thread's first: reading it as a section would not do */
 /* the views mapped here, to know their sizes at unmap time; if the list cannot grow, a view just stays mapped */
 static struct kview { u64 base, size; } *ntk_views; static int ntk_nviews, ntk_views_cap;
 static void ntk_view_add(u64 base, u64 size)
@@ -623,14 +625,14 @@ K(ObReferenceObjectByHandle)(u64 handle, u32 acc, u64 type, u32 mode, u64 *obj, 
     struct handle *hh = h_get(handle);
     if (!hh) return ST_INVALID_HANDLE;
     if (hh == &htab[MAXH-1]) { *obj = (u64)ntk_eprocess; return 0; }
-    if (hh == &htab[MAXH-2]) { *obj = (u64)ntk_ethread; return 0; }
+    if (hh == &htab[MAXH-2]) { *obj = (u64)ntk_ethread; ntk_obj_ref(ntk_ethread, 1); return 0; }
     if (hh->type == H_FILE && hh->fd >= 0) { if (!hh->base) { hh->base = calloc(1, 0x100); *(u32 *)hh->base = 0x4B46494C; *(int *)(hh->base + 8) = dup(hh->fd); h_share(hh); } *obj = (u64)hh->base; return 0; }
     if (hh->type == H_EVENT) { if (!hh->base) { hh->base = calloc(1, 64); hh->base[0] = hh->attrs == 1; *(u32 *)(hh->base + 4) = hh->signaled; hh->base[2] = 6; } *obj = (u64)hh->base; return 0; }
-    if (hh->attrs == 0x4B4F && hh->base) { *obj = (u64)hh->base; ntk_sec_ref(hh->base, 1); return 0; }
+    if (hh->attrs == 0x4B4F && hh->base) { *obj = (u64)hh->base; ntk_obj_ref(hh->base, 1); return 0; }
     return ST_INVALID_HANDLE;
 }
-K(ObReferenceObjectByPointer)(u64 obj, u32 acc, u64 type, u32 mode) { ntk_sec_ref((void *)obj, 1); return 0; }
-K(ObOpenObjectByPointer)(u64 obj, u32 attrs, void *state, u32 acc, u64 type, u32 mode, u64 *handle) { struct kobj *h = (struct kobj *)obj - 1; *handle = I2H(ntk_handle_for(h, obj)); ntk_sec_ref((void *)obj, 1); /* closing the handle does not drop this: the section is kept */ return 0; }
+K(ObReferenceObjectByPointer)(u64 obj, u32 acc, u64 type, u32 mode) { ntk_obj_ref((void *)obj, 1); return 0; }
+K(ObOpenObjectByPointer)(u64 obj, u32 attrs, void *state, u32 acc, u64 type, u32 mode, u64 *handle) { struct kobj *h = (struct kobj *)obj - 1; *handle = I2H(ntk_handle_for(h, obj)); ntk_obj_ref((void *)obj, 1); /* closing the handle does not drop this: the section is kept */ return 0; }
 K(ObOpenObjectByName)(struct objattr *oa, u64 type, u32 mode, void *state, u32 acc, void *pc, u64 *handle)
 {
     char n[128]; get_objname(oa, n, sizeof n);
@@ -663,8 +665,9 @@ K(PsGetProcessWin32WindowStation)(u8 *proc) { return *(u64 *)(proc + 0x2C8); }
 K(PsLookupProcessByProcessId)(u64 pid, u64 *proc) { *proc = (u64)ntk_eprocess; return 0; }
 K(PsLookupThreadByThreadId)(u64 tid, u64 *th)
 {
-    if ((u32)tid == (u32)ntk_cur_ntid()) { *th = (u64)ntk_ethread; return 0; }
-    struct nthread *n = ut_nth_by_ntid((u32)tid); if (n && n->ethread) { *th = (u64)n->ethread; return 0; }
+    /* referenced for the caller, which lets go with ObDereferenceObject */
+    if ((u32)tid == (u32)ntk_cur_ntid()) { *th = (u64)ntk_ethread; ntk_obj_ref(ntk_ethread, 1); return 0; }
+    struct nthread *n = ut_nth_by_ntid((u32)tid); if (n && n->ethread) { *th = (u64)n->ethread; ntk_obj_ref(n->ethread, 1); return 0; }
     *th = 0; return 0xC000000B;   /* STATUS_INVALID_CID */
 }
 static u8 ntk_token[0x400];
@@ -1090,13 +1093,15 @@ static void ntk_gdi_flush(void)
 #include <setjmp.h>
 static __thread jmp_buf ntk_cbjb[16]; static __thread int ntk_cbdepth;
 static __thread u64 ntk_cb_res, ntk_cb_len; static __thread NTSTATUS ntk_cb_st;
+static __thread u8 *ntk_cb_rb[16]; static __thread u64 ntk_cb_rbn[16];   /* copies of callback results, one per depth */
+static void ntk_cb_free(void) { for (int i = 0; i < 16; i++) { free(ntk_cb_rb[i]); ntk_cb_rb[i] = NULL; ntk_cb_rbn[i] = 0; } }
 static NTSTATUS ntk_cb_return(u64 res, u64 len, NTSTATUS st)
 {
     if (ntk_cbdepth <= 0) return (NTSTATUS)0xC0000001;
     ntk_gdi_flush();
     /* Copy the result out of the callee's (about to be abandoned) user stack frame: NT's NtCallbackReturn does the same, and the kernel
        caller reads the result only after running more code on this stack. */
-    { static __thread u8 *rb[16]; static __thread u64 rbn[16]; int d = ntk_cbdepth - 1;
+    { int d = ntk_cbdepth - 1; u8 **rb = ntk_cb_rb; u64 *rbn = ntk_cb_rbn;
       if (res && len) { if (rbn[d] < len) { rb[d] = realloc(rb[d], len + 16); rbn[d] = len + 16; } memcpy(rb[d], (void *)res, len); res = (u64)rb[d]; } }
     ntk_cb_res = res; ntk_cb_len = len; ntk_cb_st = st;
     longjmp(ntk_cbjb[ntk_cbdepth - 1], 1);
@@ -1104,8 +1109,11 @@ static NTSTATUS ntk_cb_return(u64 res, u64 len, NTSTATUS st)
 static int ntk_main_depth;   /* main thread: how deep ntk_syscall is nested; zero while a user callback runs */
 static int ntk_is_main_thread(void);
 static void ut_cb_user_enter(void); static void ut_cb_kernel_enter(void);   /* threads.inc: SuspendThread around user callbacks */
+static __thread int ntk_exiting;   /* this thread is in its win32k exit callout */
 K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
 {
+    /* a thread that is ending runs no more of the program's code (it may have been terminated) */
+    if (ntk_exiting) { if (trace) fprintf(stderr, "[ntk] KeUserModeCallback(%u) while exiting: refused\n", api); if (out) *out = 0; if (outlen) *outlen = 0; return (NTSTATUS)0xC000004B /* STATUS_THREAD_IS_TERMINATING */; }
     u64 *tbl = *(u64 **)(peb + 0x58);
     if (!tbl) { if (trace) fprintf(stderr, "[ntk] KeUserModeCallback(%u): no callback table\n", api); return ST_NOTIMPL; }
     void *fn = (void *)tbl[api];
@@ -1564,6 +1572,13 @@ static void ntk_session_start(void)
             fprintf(stderr, "[ntk] NtUserInitialize -> %#x\n", (u32)r); if (r == 0) ntk_session_setup(); break;
         }
     }
+}
+static void ntk_w32_thread_exit(void)
+{
+    if (!ntk_callouts) return;
+    ntk_exiting = 1; ntk_cbdepth = 0;
+    NTSTATUS MS (*tc)(void *, u32) = ((void **)ntk_callouts)[1]; if (!tc) return;
+    NTSTATUS st = tc(ntk_ethread, 1 /* PsW32ThreadCalloutExit */); if (trace) fprintf(stderr, "[ntk] thread exit callout -> %#x (w32thread=%#lx)\n", (u32)st, ntk_w32_thread);
 }
 typedef u64 MS (*kfn16)(u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64);
 #include "clipboard.inc"

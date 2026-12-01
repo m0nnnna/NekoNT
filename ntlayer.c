@@ -97,11 +97,13 @@ static const char *sc_key(const char *n) { for (int i = 0; i < 8192; i++) if (sy
 static u32 sysnum_max;
 
 #define RESV_MAX 32768
-struct resv { u64 base, size; int view; };   /* view: created by NtMapViewOfSection (data/pagefile section), so NtUnmapViewOfSection really unmaps it */
+struct resv { u64 base, size; int view; u32 owner; };   /* view: created by NtMapViewOfSection (data/pagefile section), so NtUnmapViewOfSection really unmaps it.
+   owner: the id of the NT thread ntlayer made this TEB or stack for, freed when that thread exits (threads.inc); 0 for everything else */
 static struct resv resvs[RESV_MAX]; static int nresv;
-static void resv_add(u64 b, u64 sz) { for (int i = 0; i < nresv; i++) if (resvs[i].base == b) { resvs[i].size = sz; return; } if (nresv < RESV_MAX) { int j = nresv++; resvs[j].base = b; resvs[j].size = sz; resvs[j].view = 0; } }
+static void resv_add(u64 b, u64 sz) { for (int i = 0; i < nresv; i++) if (resvs[i].base == b) { resvs[i].size = sz; return; } if (nresv < RESV_MAX) { int j = nresv++; resvs[j].base = b; resvs[j].size = sz; resvs[j].view = 0; resvs[j].owner = 0; } }
 static void resv_add_view(u64 b, u64 sz) { resv_add(b, sz); for (int i = nresv - 1; i >= 0; i--) if (resvs[i].base == b) { resvs[i].view = 1; break; } }
 static int resv_contains(u64 lo, u64 hi) { for (int i = 0; i < nresv; i++) if (lo >= resvs[i].base && hi <= resvs[i].base + resvs[i].size) return 1; return 0; }
+static void resv_own(u64 b, u32 tid) { for (int i = 0; i < nresv; i++) if (resvs[i].base == b) { resvs[i].owner = tid; return; } }
 static void resv_del(u64 b) { for (int i = 0; i < nresv; i++) if (resvs[i].base == b) { resvs[i] = resvs[--nresv]; return; } }
 
 /* ---------------- low (below-4GB) placement for WoW64 ----------------
