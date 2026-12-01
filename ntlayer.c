@@ -1963,8 +1963,9 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (code != 0x120003) { if (getenv("NT_UNIMPL")) fprintf(stderr, "[unimpl] \\Device\\Tcp ioctl %#x\n", code); return (NTSTATUS)0xC0000010; }
         u32 need = 0; int n = tdi_query((u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &need);
         if (n < 0) { if (getenv("NT_UNIMPL") && A(7) >= 20) { u32 *q = (u32 *)A(6); fprintf(stderr, "[unimpl] tdi_query ent=%#x inst=%u cls=%#x id=%#x\n", q[0], q[1], q[2], q[4]); } if (iosb) { iosb[0] = 0xC000000D; iosb[1] = 0; } return (NTSTATUS)0xC000000D; }
-        NTSTATUS st = need > (u32)n ? (NTSTATUS)0x80000005 : ST_OK;
-        if (iosb) { iosb[0] = (u32)st; iosb[1] = st ? need : (u32)n; } return st; }
+        /* Too small a buffer is still success, with the size needed, as LiberNT's tcpip.sys answers (info.c InfoCopyOut): the pinned
+           release's tdilib asks the size with no buffer and gives up on any failure status (wshtcpip then failed every bind). */
+        if (iosb) { iosb[0] = ST_OK; iosb[1] = need > (u32)n ? need : (u32)n; } return ST_OK; }
     if (IS("NtDeviceIoControlFile")) { u64 *iosb = (u64 *)A(4); u64 info = 0; NTSTATUS st; if (aud_kind_of(h_get(A(0)))) st = aud_ioctl(h_get(A(0)), A(1), A(4), (u32)A(5), (u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &info); else if (!idev_ioctl(h_get(A(0)), (u32)A(5), (u8 *)A(8), (u32)A(9), &info, &st)) st = console_ioctl(A(0), (u32)A(5), (u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &info);
         if (st != ST_NOTIMPL && iosb) { *(i32 *)iosb = (i32)st; iosb[1] = info; } return st; }
     if (IS("NtFsControlFile") && (u32)A(5) == 0x900a8) { put_iosb(A(4),0xC0000275,0); return 0xC0000275; }
@@ -4054,6 +4055,11 @@ static void wow_main_setup(u8 *ctx)
     for (int i = 0; i < 9; i++) *(u32 *)(p32 + 0x4c + 4 * i) = *(u32 *)(pp + 0x88 + 4 * i);
     wow_ustr(pp, 0xb0, p32, 0x70, pool, &poff); wow_ustr(pp, 0xc0, p32, 0x78, pool, &poff); wow_ustr(pp, 0xd0, p32, 0x80, pool, &poff); wow_ustr(pp, 0xe0, p32, 0x88, pool, &poff);
     *(u32 *)(p32 + 0x10) = (u32)*(u64 *)(pp + 0x10);
+    /* The environment (Environment +0x48, EnvironmentSize +0x290; native size at +0x3f0): a copy of the native one below 4 GB. Older
+       wow64.dll builds only edit the one they find here (without it msvcrt faults in _env_init); builds from LiberNT 25b26debdda on
+       clear both fields and make their own from the native one. */
+    { u64 envsz = *(u64 *)(pp + 0x3f0); u8 *envp = (u8 *)*(u64 *)(pp + 0x80);
+      if (envp && envsz) { *(u32 *)(p32 + 0x48) = (u32)(u64)wow_low_copy(envp, envsz); *(u32 *)(p32 + 0x290) = (u32)envsz; } }
     if (!*(u32 *)(peb32 + 0x10)) *(u32 *)(peb32 + 0x10) = (u32)(u64)p32;   /* keep the parameters a 32-bit parent already pushed (NtCreateProcessEx path) */
 
     /* 32-bit stack, TEB32, CPU area (main thread: 32-bit RtlUserThreadStart(eax = exe entry, ebx = PEB32)) */

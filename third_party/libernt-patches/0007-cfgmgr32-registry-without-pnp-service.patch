@@ -1,8 +1,8 @@
 diff --git a/dll/win32/cfgmgr32/cfgmgr.c b/dll/win32/cfgmgr32/cfgmgr.c
-index 052833b..09c0b07 100644
+index 51fffd9..a5333b0 100644
 --- a/dll/win32/cfgmgr32/cfgmgr.c
 +++ b/dll/win32/cfgmgr32/cfgmgr.c
-@@ -3346,6 +3346,105 @@ CfgmgrGetDevNodeRegistryPropertyA(
+@@ -3079,6 +3079,105 @@ CfgmgrGetDevNodeRegistryPropertyA(
  }
  
  
@@ -108,7 +108,7 @@ index 052833b..09c0b07 100644
  /***********************************************************************
   * CM_Get_DevNode_Registry_Property_ExW [SETUPAPI.@]
   */
-@@ -3419,7 +3518,7 @@ CfgmgrGetDevNodeRegistryPropertyW(
+@@ -3152,7 +3251,7 @@ CfgmgrGetDevNodeRegistryPropertyW(
      }
      RpcExcept(EXCEPTION_EXECUTE_HANDLER)
      {
@@ -117,7 +117,7 @@ index 052833b..09c0b07 100644
      }
      RpcEndExcept;
  
-@@ -5198,7 +5297,11 @@ CM_Locate_DevNode_ExW(
+@@ -4832,7 +4931,11 @@ CM_Locate_DevNode_ExW(
              }
              RpcExcept(EXCEPTION_EXECUTE_HANDLER)
              {

@@ -25,3 +25,7 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
   RPC, which NekoNT does not run, so SetupAPI listed no devices at all; WoW then cannot learn the graphics driver version. When the RPC call
   raises, both now answer from the registry's Enum key (where CM_Get_Device_ID_List and SetupAPI read anyway). Unchanged where the service
   runs. Build for tests with tools/wowbench/build-cfgmgr32.sh, which does not touch the LiberNT tree.
+- 0008-dnsapi-lookup-without-the-dns-client-service: DnsQuery_W only asked the DNS Client service over RPC, which NekoNT does
+  not run, so no name resolved, localhost included. When the RPC reports the service unavailable, localhost is now answered
+  directly and other addresses are looked up with the file's own Query_Main (it sends DNS queries to the configured server; it
+  does not read the hosts file). Modeled on the fallback in LiberNT's newer dnsapi; drop when the pinned release has it.

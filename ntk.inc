@@ -36,6 +36,8 @@ static u32 *ntk_pubgen;
 static void ntk_scanout_publish(void);   /* copies the framebuf shadow's dirty rect to scan-out under the fb seqlock (see ntk_shadow_hook) */
 #define NTK_PUB() do { if (ntk_pubgen) { ntk_scanout_publish(); __atomic_add_fetch(ntk_pubgen, 1, __ATOMIC_RELEASE); } } while (0)
 /* ---------------- NT kernel shim: hosts LiberNT's win32k.sys in-process ---------------- */
+#include "w32ksyms.inc"
+static struct w32k_syms ntk_syms;   /* addresses in this tree's win32k.sys, loaded by ntk_boot before it is */
 typedef u64 MS (*kfn16_t)(u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64);
 struct kmod { char name[64]; u8 *base; struct pe pe; };
 static struct kmod kmods[8]; static int nkmods;
@@ -59,7 +61,7 @@ static i64 ntk_sync_driver(u32 flags)   /* returns the time spent in win32k (100
     u8 *w = NULL; for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, "win32k.sys")) w = kmods[i].base;
     if (!w || !ntk_booted) return 0;
     i64 t1 = ntk_now100();
-    ((void MS (*)(u32))(w + 0x113780))(flags);
+    ((void MS (*)(u32))(w + ntk_syms.sync_driver))(flags);
     i64 t2 = ntk_now100();
     NTK_PUB();
     if (lp_state > 0) lp_after_sync(t1, t2);
@@ -123,10 +125,10 @@ static void ntk_master_timer(void)
     if (!ntk_is_main_thread()) return;
     u8 *w = NULL; for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, "win32k.sys")) w = kmods[i].base;
     if (!w) return;
-    u8 *mt = *(u8 **)(w + 0x2669e8); if (getenv("NT_TIMERLOG")) { static int n; if (n++ % 2000 == 0) fprintf(stderr, "[ntk] master_timer poll mt=%p sig=%u\n", mt, mt ? *(u32 *)(mt + 4) : 9); } if (!mt || !*(u32 *)(mt + 4)) return;
+    u8 *mt = *(u8 **)(w + ntk_syms.master_timer); if (getenv("NT_TIMERLOG")) { static int n; if (n++ % 2000 == 0) fprintf(stderr, "[ntk] master_timer poll mt=%p sig=%u\n", mt, mt ? *(u32 *)(mt + 4) : 9); } if (!mt || !*(u32 *)(mt + 4)) return;
     *(u32 *)(mt + 4) = 0;
-    void MS (*enter_shared)(void) = (void *)(w + 0x9fdd0), MS (*enter_excl)(void) = (void *)(w + 0x9f920), MS (*leave)(void) = (void *)(w + 0x9fab0);
-    u32 MS (*process)(u32) = (void *)(w + 0xb8930);
+    void MS (*enter_shared)(void) = (void *)(w + ntk_syms.enter_shared), MS (*enter_excl)(void) = (void *)(w + ntk_syms.enter_excl), MS (*leave)(void) = (void *)(w + ntk_syms.leave);
+    u32 MS (*process)(u32) = (void *)(w + ntk_syms.process_timers);
     enter_shared(); if (!process(0)) { leave(); enter_excl(); process(1); } leave();
     ntk_sync_driver(0x80);
 }
@@ -752,7 +754,10 @@ static void ntk_scanout_publish(void)
     else for (i32 y = t; y < b; y++) memcpy(dst + (size_t)y * delta + bl, src + (size_t)y * delta + bl, br - bl);
     ntk_fb_seq_end();
 }
-/* Spawn the viewer lazily, once the driver has published something other than the initial fill (the Firefox launcher process never draws). */
+/* Spawn the viewer lazily, once the program itself has asked for a window or a DC and the driver has published something other than the
+   initial fill (the Firefox launcher process never draws). The session sets the display up for every process, so what is published
+   alone does not tell. */
+static int ntk_app_draws;
 static int ntk_viewer_up; static pid_t ntk_viewer_pid;
 /* The viewer's end of the input socket closed: it died (it SIGTERMs us when the user closes it). An EOF socket stays readable, so leaving
    it in the poller's set spins every sleeping thread through ppoll; drop it, reap the viewer, and let ntk_viewer_maybe start a new one. */
@@ -767,7 +772,7 @@ static void ntk_input_lost(void)
 }
 static void ntk_viewer_maybe(void)
 {
-    if (ntk_viewer_up || !ntk_fb || !getenv("NT_PRESENT")) return;
+    if (ntk_viewer_up || !ntk_app_draws || !ntk_fb || !getenv("NT_PRESENT")) return;
     u32 *p = (u32 *)ntk_fb; u32 base = getenv("NT_FBINIT") ? 0x90909090 : 0;
     /* a 32 px grid (8k samples at 3840x2160): the desktop paint or the first window covers it, and only every 32nd row's pages get
        touched (reading a memfd hole allocates the page) in processes that never draw */
@@ -1473,12 +1478,29 @@ static void ntk_session_setup(void)
       for (u32 id = 0x1000; id < 0x1000 + ntk_ssdt_limit && id < 8192; id++) if (sysnames[id] && !strcmp(sysnames[id], "NtUserLoadKeyboardLayoutEx")) {
           u64 r = ((kfn16_t)ntk_ssdt[id - 0x1000])(0, 0, 0, 0, (u64)&us, 0x04090409, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
           fprintf(stderr, "[ntk] NtUserLoadKeyboardLayoutEx(00000409) -> %#lx\n", r); break; } }
+    /* Set up the display now. win32k does it on demand, at the program's first window or screen DC (co_IntGraphicsCheck); on Windows
+       the session's own windows come first, so a program finds it done. Left to the program's first window, win32k placed that window
+       before it had attached a monitor (at 0,0, as 800x600), and GetSystemMetrics said 640x480 until then. win32k drops this
+       process's claim on the display again when the process exits. BOOL FASTCALL co_IntGraphicsCheck(BOOL Create), USER lock held. */
+    { u8 *w = NULL; for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, "win32k.sys")) w = kmods[i].base;
+      if (w) { void MS (*enter_excl)(void) = (void *)(w + ntk_syms.enter_excl), MS (*leave)(void) = (void *)(w + ntk_syms.leave);
+          u32 MS (*graphics_check)(u32) = (void *)(w + ntk_syms.graphics_check);
+          enter_excl(); u32 ready = graphics_check(1); leave(); fprintf(stderr, "[ntk] display set up -> %u\n", ready); } }
+    ntk_app_draws = 0;   /* DCs that user32's callbacks asked for during the setup are not the program drawing */
 }
 static int ntk_booted;
 static void ntk_boot(void)
 {
     ntk_booted = 1;
-    ntk_eprocess = calloc(1, 0x2000); ntk_ethread = calloc(1, 0x2000); *(u64 *)(teb + 0x188) = (u64)ntk_ethread; ntk_threads_register_main();
+    ntk_eprocess = calloc(1, 0x2000);
+    /* EPROCESS.Peb (+0x2e0 in the pinned LiberNT release; recheck when the pin moves): its win32k reads
+       PsGetCurrentProcess()->Peb->ProcessParameters when it places a top-level window (IntFixWindowCoordinates) */
+    *(u64 *)((u8 *)ntk_eprocess + 0x2e0) = (u64)peb;
+    ntk_ethread = calloc(1, 0x2000); *(u64 *)(teb + 0x188) = (u64)ntk_ethread; ntk_threads_register_main();
+    { char list[1200], image[1200], why[6000];
+      snprintf(list, sizeof list, "%s/win32k.syms", sysroot);
+      if (nt_to_host("c:\\windows\\system32\\win32k.sys", image, sizeof image)) { fprintf(stderr, "[ntk] cannot find win32k.sys in sysroot\n"); ntk_booted = -1; return; }
+      if (w32k_syms_load(list, image, &ntk_syms, why, sizeof why)) { fprintf(stderr, "[ntk] %s\n", why); ntk_booted = -1; return; } }
     ntk_init_dbg(); w32k_img = ntk_load("win32k.sys", 1);
     if (!w32k_img) return;
     if (getenv("NT_LISTSTUBS")) ntk_list_stubs();
@@ -1524,6 +1546,9 @@ static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
         if (ntk_hdesk) { u64 ok = ntk_call("NtUserSetThreadDesktop", 1, ntk_hdesk, 0, 0, 0, 0, 0); if (trace) fprintf(stderr, "[ntk] user thread attached to the desktop -> %#lx\n", ok); } }
     u32 idx = id - 0x1000; if (idx >= ntk_ssdt_limit) return (NTSTATUS)0xC000001C;
     kfn16 f = (kfn16)ntk_ssdt[idx];
+    if (!ntk_app_draws && id < 8192 && sysnames[id] && (!strcmp(sysnames[id], "NtUserCreateWindowEx") || !strcmp(sysnames[id], "NtUserGetDC") ||
+        !strcmp(sysnames[id], "NtUserGetDCEx") || !strcmp(sysnames[id], "NtUserGetWindowDC") || !strcmp(sysnames[id], "NtGdiOpenDCW")))
+        ntk_app_draws = 1;
     /* Mouse-look (see idev_relmode_update): record the app's SetCursorPos (NtUserCallTwoParam routine 0x6f TWOPARAM_ROUTINE_SETCURSORPOS)
        and ClipCursor in the cursor block. No input poll on the warp call itself: a move the raw input thread applied between the app's
        GetCursorPos and its SetCursorPos(centre) would be overwritten, losing camera motion (measured: 8 of 20 moves). The RIT is its own

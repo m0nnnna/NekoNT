@@ -7,10 +7,9 @@ boost.asio (Battle.net WebServer, make_address) binds what it parses and
 got WSAEADDRNOTAVAIL for every port.
 ---
 diff --git a/dll/win32/msafd/misc/dllmain.c b/dll/win32/msafd/misc/dllmain.c
-index 57d8c31d2d..31da4f4540 100644
 --- a/dll/win32/msafd/misc/dllmain.c
 +++ b/dll/win32/msafd/misc/dllmain.c
-@@ -4311,8 +4311,8 @@ WSPStringToAddress(IN LPWSTR AddressString,
+@@ -3674,8 +3674,8 @@
              *lpAddressLength = sizeof(*sockaddr);
              memset(lpAddress, 0, sizeof(*sockaddr));
              sockaddr->sin_family = AF_INET;
@@ -20,4 +19,4 @@ index 57d8c31d2d..31da4f4540 100644
 +            sockaddr->sin_port = htons(port);
          }
      }
-     else if (AddressFamily == AF_INET6)
+ 

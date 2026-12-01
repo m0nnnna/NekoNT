@@ -11,8 +11,7 @@ including `ntdll.dll`, `kernel32.dll` and `win32k.sys`. It catches their NT syst
 process. There is no virtual machine and no kernel module.
 
 > [!WARNING]
-> NekoNT is experimental. It is developed and tested on one machine, there are no packaged releases yet, and building it takes
-> manual work. Expect programs to fail.
+> NekoNT is experimental. It is developed and tested on one machine, and there are no packaged releases yet. Expect programs to fail.
 
 ## What it does
 
@@ -60,107 +59,71 @@ For GPU work there are two paths:
 
 ## Building from source
 
-These steps come from the development setup and **have not been tried on a second machine**. Some scripts still contain paths
-specific to that machine, so you may need to edit them.
+`build.sh` downloads one pinned, prebuilt [LiberNT](https://github.com/LiberNT/LiberNT) image and NekoNT's
+[patched LiberNT DLLs](https://github.com/m0nnnna/NekoNT/releases/tag/libernt-overlay-8e478a2-1), compiles NekoNT and makes the
+Windows system tree. You do not build LiberNT.
 
-### Requirements
+> [!NOTE]
+> This build is new and has only been run on one Ubuntu 26.04 machine.
 
-- x86-64 Linux with Syscall User Dispatch (kernel 5.11 or later; older kernels lack it)
-- A Wayland desktop, and a Vulkan driver for GPU use
-- GCC, Python 3 and Git
-- MinGW-w64 (`x86_64-w64-mingw32-gcc` and `g++`)
-- Wayland client libraries, `wayland-scanner` and `wayland-protocols`
-- Vulkan headers, loader and registry (`vk.xml`)
-- A built amd64 [LiberNT](https://github.com/LiberNT/LiberNT) tree
-- For the app manager: CMake 3.21+ and Qt 6.5+
-- Optional, for DXVK and vkd3d-proton: a Proton-GE install named `Proton-GE Latest` in Steam's `compatibilitytools.d`
-
-### 1. Prepare LiberNT
-
-Apply [NekoNT's patches](third_party/libernt-patches/README.md) to your LiberNT checkout, then build LiberNT:
+You need x86-64 Linux with Syscall User Dispatch (kernel 5.11 or later), a Wayland desktop, a Vulkan driver for GPU use, and
+about 4 GB of free disk space. On Ubuntu:
 
 ```bash
-third_party/libernt-patches/apply.sh /path/to/LiberNT
-```
-
-If a patch is reported as `CANNOT apply`, upstream LiberNT has probably changed since the patch was written.
-
-### 2. Build the core
-
-```bash
-third_party/libernt-cmlib/build.sh
+sudo apt install build-essential libc6-dev python3 git curl 7zip pkg-config libwayland-bin libwayland-dev wayland-protocols libvulkan-dev gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
 ```
 
 ```bash
-gcc -O1 -g -w -static -no-pie -Wl,-Ttext-segment=0x7b000000 -o ntlayer ntlayer.c cmlib.o
+./build.sh
 ```
 
-### 3. Build the window viewer
-
-Generate the Wayland protocol files, then compile:
-
-```bash
-P=$(pkg-config --variable=pkgdatadir wayland-protocols)
-for spec in \
-  stable/xdg-shell/xdg-shell:xdg-shell \
-  stable/viewporter/viewporter:viewporter \
-  stable/presentation-time/presentation-time:presentation-time \
-  stable/linux-dmabuf/linux-dmabuf-v1:linux-dmabuf-v1 \
-  unstable/xdg-decoration/xdg-decoration-unstable-v1:xdg-decoration \
-  staging/xdg-activation/xdg-activation-v1:xdg-activation-v1 \
-  unstable/relative-pointer/relative-pointer-unstable-v1:relative-pointer \
-  unstable/pointer-constraints/pointer-constraints-unstable-v1:pointer-constraints
-do
-  wayland-scanner client-header "$P/${spec%%:*}.xml" "${spec##*:}-client.h"
-  wayland-scanner private-code "$P/${spec%%:*}.xml" "${spec##*:}-code.c"
-done
-```
-
-```bash
-gcc -O2 -w -Wno-incompatible-pointer-types -o ntview-wl ntview-wl.c *-code.c -lwayland-client -lpthread
-```
-
-### 4. Build the GPU parts
-
-```bash
-gpu/build.sh
-```
-
-This builds `ntgpu`, the 64-bit Vulkan driver `nekovk.dll` and several test programs. The 32-bit driver is built only if the
-script finds its i686 toolchain. Edit the `CC32` and `L` paths in the script to match your system.
-
-To build the direct-driver variant as well, run `tools/wowbench/build-nekont.sh`. It writes its own copies of the binaries to
-`tools/wowbench/build/`. The matching driver DLLs come from `gpu/build-nekovk.sh`, which also needs the 32-bit toolchain.
-
-### 5. Create the Windows system tree
-
-Pass the path of your LiberNT build output:
-
-```bash
-python3 mksysroot.py /path/to/LiberNT/output-Clang-amd64-debug
-```
-
-> [!CAUTION]
-> This deletes and recreates `sysroot/c`. Do not keep anything of your own in it.
-
-### 6. Try it
+If anything is missing, the script lists all of it and stops. It installs nothing itself. Then try it:
 
 ```bash
 NT_QUIET=1 ./ntlayer "$PWD/sysroot" 'C:\windows\system32\cmd.exe' /c ver
 ```
 
-### App manager (optional)
+| Option | What it adds | Extra Ubuntu packages |
+|---|---|---|
+| `--manager` | The Qt app manager (CMake 3.21+, Qt 6.5+) | `cmake qt6-base-dev qt6-declarative-dev` |
+| `--direct` | The direct Vulkan driver variant, in `tools/wowbench/build/` | `glslang-tools` |
+| `--tests` | The Windows test programs | `g++-mingw-w64-x86-64` |
+| `--fresh-sysroot` | Makes the system tree again (see below) | |
 
-```bash
-cmake -S manager -B manager/build -DCMAKE_BUILD_TYPE=Release
-```
+> [!CAUTION]
+> Your installed programs live in `sysroot/c`. A later `./build.sh` keeps that tree. `--fresh-sysroot` **erases it**, so copy
+> what you want to keep first. Registry changes made by those programs are set aside as `sysroot/registry.journal.old-<time>`.
+> If the pinned image changes, the build stops and asks for this flag.
 
-```bash
-cmake --build manager/build
-```
+Known limits:
 
-[`manager/tools/package-release.sh`](manager/tools/package-release.sh) bundles the manager, the binaries and the system tree into
-a tarball.
+- **LiberNT fixes:** the patched DLLs replace the image's `ntdll`, `kernel32`, `wininet`, `msafd`, `iphlpapi`, `comdlg32`,
+  `cfgmgr32` and `dnsapi` ([what each patch does](third_party/libernt-patches/README.md)). They are an experimental
+  pre-release: only the `msafd` address fix and name lookup (`dnsapi`) have been tested directly.
+- **Name lookup:** lookups go to your DNS server; `localhost` and this computer's name are answered directly. From the code,
+  other entries you add to the tree's `hosts` file are not read, and only address lookups work.
+- **Optional, for DXVK and vkd3d-proton:** a Proton-GE install named `Proton-GE Latest` in Steam's `compatibilitytools.d`,
+  present when the system tree is made.
+- **32-bit Vulkan needs the GPU bridge:** the image has no 32-bit software Vulkan driver, so a 32-bit Vulkan program finds a
+  driver only with `NT_GPU=1` (the app manager's GPU setting).
+- **Older setups:** a system tree or app-manager prefix made from your own LiberNT build, before `build.sh`, has no
+  `win32k.syms`, so this version will not run window programs in it. `ntlayer` also now assumes the pinned image's internal
+  layout.
+
+For LiberNT development, `python3 mksysroot.py /path/to/LiberNT/output-Clang-amd64-debug` still makes a tree from a local
+build, but only the pinned image is known to work with this version of NekoNT.
+
+Maintainers build the patched DLL archive with
+[`tools/build-libernt-overlay.sh`](tools/build-libernt-overlay.sh) from LiberNT's source at the pinned commit.
+
+[`manager/tools/package-release.sh`](manager/tools/package-release.sh) bundles the manager, the binaries and a system tree into
+a tarball. The tree is made fresh from the pinned image: nothing from your own `sysroot`, `apps` or `seed` folders is shipped,
+apart from the COM registrations in `sysroot/registry.d/regsvr.db`.
+
+The package's `licenses/` folder holds LiberNT's license texts, the patches and a notice saying where the source is; the script
+needs the patched-DLL archive for these. When you publish a package, offer LiberNT's source archive beside it (the script prints
+its name). The notice does not cover files you add from elsewhere, such as DXVK and vkd3d-proton from a Proton-GE install, the
+Visual C++ runtime or Mesa payloads: check their terms yourself.
 
 ## The `nekont` command
 

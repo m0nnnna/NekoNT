@@ -253,6 +253,23 @@ static void reg_seed_roots(void)
     }
     fclose(f); free(der); if (trace) fprintf(stderr, "[reg] %d host root certificates seeded\n", n);
 }
+/* LiberNT's vulkan-1 uses the first driver under ...\Khronos\Vulkan\Drivers that negotiates, in the key's value order, and the hives of
+   LiberNT's prebuilt image already list its software driver there, ahead of anything added later. So where the GPU bridge is listed
+   (registry.d/05-nekovk.db), move the other values behind it. nekovk declines without NT_GPU, and the loader then goes on to them. */
+static void reg_vk_bridge_first(const char *key, const char *manifest)
+{
+    rk_t k; u16 mine[300]; u32 nb = reg_w16(manifest, mine, 300); unsigned r;
+    if (reg_open(key, 0, &k) || rk_query_value(k, mine, nb, 2, NULL, 0, &r) == (int)ST_NOT_FOUND) return;
+    struct { u16 name[300]; u32 nb, type, len; u8 data[64]; } other[16]; int n = 0;
+    u8 info[1024];
+    for (unsigned i = 0; n < 16 && !rk_enum_value(k, i, 1, info, sizeof info, &r); i++) {   /* KEY_VALUE_FULL_INFORMATION */
+        u32 type = *(u32 *)(info + 4), off = *(u32 *)(info + 8), len = *(u32 *)(info + 12), nlen = *(u32 *)(info + 16);
+        if (nlen > sizeof other[0].name || len > sizeof other[0].data || (nlen == nb && !memcmp(info + 20, mine, nb))) continue;
+        memcpy(other[n].name, info + 20, nlen); other[n].nb = nlen; other[n].type = type; other[n].len = len; memcpy(other[n].data, info + off, len); n++;
+    }
+    for (int i = 0; i < n; i++) rk_delete_value(k, other[i].name, other[i].nb);
+    for (int i = 0; i < n; i++) rk_set_value(k, other[i].name, other[i].nb, other[i].type, other[i].data, other[i].len);
+}
 static void reg_init(void)
 {
     if (reg_ready) return; reg_ready = 1;
@@ -263,6 +280,7 @@ static void reg_init(void)
         while ((de = readdir(d)) && nn < 64) if (strstr(de->d_name, ".db")) snprintf(names[nn++], 256, "registry.d/%s", de->d_name);
         closedir(d); for (int i = 0; i < nn; i++) for (int j = i + 1; j < nn; j++) if (strcmp(names[i], names[j]) > 0) { char t[256]; memcpy(t, names[i], 256); memcpy(names[i], names[j], 256); memcpy(names[j], t, 256); }
         for (int i = 0; i < nn; i++) reg_load_file(names[i], 1); } }
+    reg_vk_bridge_first("\\Registry\\Machine\\SOFTWARE\\Khronos\\Vulkan\\Drivers", "C:\\windows\\system32\\nekovk_icd.json");
     regj_init();   /* what programs wrote in earlier runs */
     /* dynamic / ntlayer-specific values */
     for (const struct regent *e = regtab; e->key; e++) { u32 type = e->type;
