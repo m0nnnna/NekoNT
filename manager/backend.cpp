@@ -17,6 +17,12 @@
 #include <QTimer>
 #include <QPointer>
 #include <QtEndian>
+#include <QRegularExpression>
+#include <QElapsedTimer>
+#include <QClipboard>
+#include <QGuiApplication>
+#include <csignal>
+#include <unistd.h>
 
 static QString dataHome() { return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/nekont"; }
 static QString stateHome() { return QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) + "/nekont"; }
@@ -136,11 +142,18 @@ QProcessEnvironment Backend::buildEnv(const QVariantMap &app) const {
     auto env = QProcessEnvironment::systemEnvironment();
     env.insert("NT_WIN32K", "1"); env.insert("NT_W32K_SESSION", "1");
     env.insert("NT_PRESENT", "1"); env.insert("NT_VIEWER", binDir());
-    if (!m_settings["debug"].toBool()) env.insert("NT_QUIET", "1");
+    if (!m_settings["debug"].toBool() && !app["_verbose"].toBool()) env.insert("NT_QUIET", "1");
     else env.insert("NT_SLOWCALL", "500");
     auto opt = [&](const char *k) { return app.contains(k) ? app[k].toBool() : m_settings[k].toBool(); };
     if (opt("gpu")) env.insert("NT_GPU", "1");
     if (opt("gpu") && opt("dxvk")) env.insert("NT_DXVK", "1");
+    // The direct Vulkan driver (ntlayer-direct) runs the programs named in NT_DIRECT. Per app: the program the app starts, or the ones listed
+    // (a launcher such as Battle.net starts the game, so it lists Wow.exe). Needs the GPU option.
+    if (opt("gpu") && app["direct"].toBool()) {
+        QString exes = app["directExes"].toString().split(QRegularExpression("[,;\\s]+"), Qt::SkipEmptyParts).join(',');
+        if (exes.isEmpty()) { const QString e = app["exe"].toString(); exes = e.mid(e.lastIndexOf('\\') + 1); }
+        if (!exes.isEmpty()) env.insert("NT_DIRECT", exes);
+    }
     if (!m_settings["audio"].toBool()) env.insert("NT_AUDIO", "none");
     if (!m_settings["relmouse"].toBool()) env.insert("NT_RELMOUSE", "0");
     if (!m_settings["seamless"].toBool()) env.insert("NT_VIEW_DESKTOP", "1");
@@ -268,23 +281,50 @@ void Backend::runNt(const QString &id, const QString &ntExe, const QString &args
     QString log = logDir() + "/" + id + ".log";
     p->setStandardOutputFile(log); p->setStandardErrorFile(log, QIODevice::Append);
     QStringList a{prefixDir(), ntExe}; if (!args.isEmpty()) a << args.split(' ', Qt::SkipEmptyParts);
-    m_procs[id] = p;
+    const QString name = installer ? tr("The installer") : app["name"].toString();
+    m_procs[id] = p; m_stopped.remove(id); m_startedMs[id] = QDateTime::currentMSecsSinceEpoch();
     if (installer) { m_before = scanExes(); m_busy = true; emit busyChanged(); m_scanTimer->start(); }
-    connect(p, &QProcess::finished, this, [=](int code, QProcess::ExitStatus) {
-        m_procs.remove(id); p->deleteLater();
-        if (installer) m_scanTimer->stop();
+    auto cleanup = [=] { m_procs.remove(id); m_startedMs.remove(id); p->deleteLater();
+                         if (installer) { m_scanTimer->stop(); m_busy = false; emit busyChanged(); } };
+    // ntlayer itself could not be started (missing, not executable): finished() is not emitted then
+    connect(p, &QProcess::errorOccurred, this, [=](QProcess::ProcessError e) {
+        if (e != QProcess::FailedToStart) return;
+        const QString why = p->errorString(); cleanup();
+        setStatus(tr("%1 could not be started.").arg(name));
+        emit appFailed(id, name, -1, false, 0, tr("ntlayer could not be started: %1\nLooked in: %2").arg(why, binDir()));
+        emit appsChanged();
+    });
+    connect(p, &QProcess::finished, this, [=](int code, QProcess::ExitStatus st) {
+        const int secs = int((QDateTime::currentMSecsSinceEpoch() - m_startedMs.value(id)) / 1000);
+        const bool byUser = m_stopped.remove(id);
+        cleanup();
         const int found = scanShortcuts();
         if (installer) {
             m_newExes = (scanExes() - m_before).values();
-            m_newExes.sort(); m_busy = false; emit busyChanged();
+            m_newExes.sort();
             emit installFinished(m_newExes);
             if (!found) setStatus(tr("Installer finished (%1 new programs found).").arg(m_newExes.size()));
         } else if (!found) setStatus(code == 0 ? tr("Closed.") : tr("Exited with code %1. See Diagnostics for the log.").arg(code));
+        const bool crashed = st == QProcess::CrashExit;
+        if (!byUser && (crashed || code != 0)) {
+            setStatus(tr("%1 stopped unexpectedly.").arg(name));
+            emit appFailed(id, name, code, crashed, secs, failureDetails(id));
+        }
         emit appExited(id, code); emit appsChanged();
     });
     p->start(binDir() + "/ntlayer", a);
     setStatus(tr("Running..."));
     emit appsChanged();
+}
+
+// The lines of an app's log that say what went wrong (the log is nearly empty unless verbose logging is on).
+QString Backend::failureDetails(const QString &id) const {
+    static const QRegularExpression interesting("\\[fatal\\]|SEGV|WATCHDOG|unimplemented|cannot |can't |not found|failed|error|exception|crash", QRegularExpression::CaseInsensitiveOption);
+    QStringList hits;
+    for (const QString &l : logTail(id, 400).split('\n'))
+        if (l != "<SEGV>" && interesting.match(l).hasMatch()) hits << l.trimmed().left(240);
+    if (hits.size() > 14) hits = hits.mid(hits.size() - 14);
+    return hits.join('\n');
 }
 
 void Backend::installExe(const QString &setupPath) {
@@ -326,10 +366,49 @@ void Backend::launch(const QString &id) {
 // registry), and exits hard itself after NT_TERM_GRACE (8 s). Kill only if it is still around well after that.
 void Backend::stop(const QString &id) {
     auto *p = m_procs.value(id); if (!p) return;
+    m_stopped.insert(id);
     p->terminate();
     QPointer<QProcess> w(p);
     QTimer::singleShot(15000, this, [w] { if (w && w->state() != QProcess::NotRunning) w->kill(); });
 }
+
+void Backend::launchVerbose(const QString &id) {
+    for (const auto &e : m_apps) { auto m = e.toMap();
+        if (m["id"] == id) { m["_verbose"] = true; QFile::remove(logDir() + "/" + id + ".log"); runNt(id, m["exe"].toString(), m["args"].toString(), m, false); return; } }
+}
+
+// Every process of this user whose program is one of nekoNT's, found by what /proc/<pid>/exe points at (the processes rename themselves, so
+// their names say nothing). Not only the ones this manager started.
+static QList<qint64> nekontPids() {
+    static const QSet<QString> ours{"ntlayer", "ntlayer-direct", "ntgpu", "ntview-wl", "ntview"};
+    QList<qint64> r;
+    for (const QString &d : QDir("/proc").entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        bool num = false; const qint64 pid = d.toLongLong(&num);
+        if (!num || pid == QCoreApplication::applicationPid()) continue;
+        QString exe = QFile::symLinkTarget("/proc/" + d + "/exe");
+        if (exe.endsWith(" (deleted)")) exe.chop(10);                    // a binary replaced while it runs
+        if (!ours.contains(exe.mid(exe.lastIndexOf('/') + 1))) continue;
+        if (QFileInfo("/proc/" + d).ownerId() != getuid()) continue;
+        r << pid;
+    }
+    return r;
+}
+int Backend::nekontProcessCount() const { return int(nekontPids().size()); }
+int Backend::killAll() {
+    QList<qint64> pids = nekontPids();
+    for (auto it = m_procs.begin(); it != m_procs.end(); ++it) m_stopped.insert(it.key());   // their ending is not a failure
+    for (qint64 pid : pids) ::kill(pid_t(pid), SIGKILL);
+    for (int i = 0; i < 40 && !nekontPids().isEmpty(); ++i) QThread::msleep(50);   // up to 2 s for the kernel to reap them
+    if (nekontPids().isEmpty()) {   // nothing left that could use them: the named-object folders a killed run leaves behind
+        const QString pat = QString("nekont-ns-%1-*").arg(getuid());
+        for (const QString &d : QDir("/dev/shm").entryList({pat}, QDir::Dirs | QDir::NoDotAndDotDot)) QDir("/dev/shm/" + d).removeRecursively();
+    }
+    setStatus(pids.isEmpty() ? tr("No nekoNT processes were running.") : tr("Stopped %1 nekoNT processes.").arg(pids.size()));
+    emit appsChanged();
+    return int(pids.size());
+}
+bool Backend::directAvailable() const { return QFileInfo(binDir() + "/ntlayer-direct").isExecutable(); }
+void Backend::copyText(const QString &t) const { if (auto *cb = QGuiApplication::clipboard()) cb->setText(t); }
 
 QString Backend::logTail(const QString &id, int lines) const {
     QFile f(logDir() + "/" + id + ".log");
@@ -381,6 +460,7 @@ QVariantList Backend::runChecks() const {
     auto add = [&](const QString &n, bool ok, const QString &d) { r << QVariantMap{{"name", n}, {"ok", ok}, {"detail", d}}; };
     for (const char *b : {"ntlayer", "ntview-wl", "ntgpu"})
         add(QString("Component: %1").arg(b), QFileInfo(binDir() + "/" + b).isExecutable(), binDir());
+    add("Component: ntlayer-direct (optional)", true, directAvailable() ? binDir() : tr("not installed: the per-app Direct option has no effect"));
     add("Windows runtime files", QFileInfo(runtimeDir() + "/c").isDir(), runtimeDir());
     QFile v("/proc/version"); v.open(QIODevice::ReadOnly);
     add("Linux kernel", true, QString::fromUtf8(v.readAll()).section(' ', 2, 2));

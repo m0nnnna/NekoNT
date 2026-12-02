@@ -33,6 +33,11 @@ public:
     Q_INVOKABLE void setAppOption(const QString &id, const QString &key, const QVariant &v);
     Q_INVOKABLE void launch(const QString &id);
     Q_INVOKABLE void stop(const QString &id);
+    Q_INVOKABLE void launchVerbose(const QString &id);   // once, with verbose logging: what the "this didn't work" dialog offers
+    Q_INVOKABLE int killAll();                           // SIGKILL every nekoNT process of this user, whoever started it; returns how many
+    Q_INVOKABLE int nekontProcessCount() const;
+    Q_INVOKABLE bool directAvailable() const;            // ntlayer-direct is installed beside ntlayer
+    Q_INVOKABLE void copyText(const QString &t) const;
     Q_INVOKABLE bool isRunning(const QString &id) const { return m_procs.contains(id); }
     Q_INVOKABLE QString logTail(const QString &id, int lines = 200) const;
     Q_INVOKABLE void openLogs() const;
@@ -53,6 +58,8 @@ signals:
     void installFinished(const QStringList &newExes);
     void reportReady(const QString &path);
     void appExited(const QString &id, int code);
+    // an app (or installer) died instead of closing: exit code, whether it crashed, seconds it ran, and the lines of its log worth reading
+    void appFailed(const QString &id, const QString &name, int code, bool crashed, int seconds, const QString &details);
 
 private:
     QString binDir() const;       // ntlayer, ntview-wl, ntgpu
@@ -73,6 +80,9 @@ private:
     QVariantMap m_settings;
     QString m_status; bool m_busy = false;
     QHash<QString, QProcess *> m_procs;
+    QHash<QString, qint64> m_startedMs;   // when each running app started (ms since epoch)
+    QSet<QString> m_stopped;              // apps the user stopped or killed: their exit is not a failure
+    QString failureDetails(const QString &id) const;
     QSet<QString> m_before; QStringList m_newExes;
     QStringList m_dismissed;      // lower-cased exe paths of auto-added apps the user removed (not re-added)
     class QTimer *m_scanTimer = nullptr;
