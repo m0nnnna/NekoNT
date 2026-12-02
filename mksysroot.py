@@ -105,7 +105,8 @@ print(n, 'files linked/copied into', root)
 # makes programs such as Notepad++ fall back to relative paths)
 for d in ['Users/Default/Desktop', 'Users/Default/Documents', 'Users/Default/Downloads', 'Users/Default/Music', 'Users/Default/Pictures', 'Users/Default/Videos', 'Users/Default/AppData/Roaming/Microsoft/Windows/Start Menu/Programs',
           'Users/Default/AppData/Roaming/Microsoft/Windows/Templates', 'Users/Default/AppData/Local/Temp', 'Users/Default/AppData/Local/Microsoft/Windows/INetCache', 'Users/Public/Desktop', 'Users/Public/Documents',
-          'ProgramData/Microsoft/Windows/Start Menu/Programs', 'Program Files/Common Files', 'Windows/Temp']:
+          'ProgramData/Microsoft/Windows/Start Menu/Programs', 'Program Files/Common Files', 'Windows/Temp',
+          'Users/Default/AppData/LocalLow', 'Users/Default/Saved Games']:   # Unity's persistentDataPath is empty without LocalLow
     os.makedirs(ci_path(root, d), exist_ok=True)
 # third-party test applications: every directory under apps/ is copied to C:\<name> (e.g. apps/npp -> C:\npp; downloaded, not part of this repo's sources)
 apps = os.path.join(repo, 'apps')
