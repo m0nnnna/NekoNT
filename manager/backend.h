@@ -5,6 +5,7 @@
 #include <QProcess>
 #include <QHash>
 #include <QSet>
+#include <QNetworkAccessManager>
 
 // Everything the QML UI needs: app library, launching, installing, diagnostics.
 class Backend : public QObject {
@@ -15,6 +16,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(bool runtimeReady READ runtimeReady NOTIFY appsChanged)
+    Q_PROPERTY(QVariantMap install READ install NOTIFY installChanged)     // where nekoNT is installed and what is running
+    Q_PROPERTY(QVariantMap update READ update NOTIFY updateChanged)        // the latest release found, and the progress of getting it
 public:
     explicit Backend(QObject *parent = nullptr);
     QVariantList apps() const { return m_apps; }
@@ -23,6 +26,8 @@ public:
     QString status() const { return m_status; }
     bool busy() const { return m_busy; }
     bool runtimeReady() const;
+    QVariantMap install() const;
+    QVariantMap update() const { return m_update; }
 
     // library
     Q_INVOKABLE void addPortable(const QString &exePath, const QString &name);   // run an .exe from a host folder (mapped as D:)
@@ -42,6 +47,11 @@ public:
     Q_INVOKABLE QString logTail(const QString &id, int lines = 200) const;
     Q_INVOKABLE void openLogs() const;
     Q_INVOKABLE void openDrives() const;   // the prefix's dosdevices folder (drive letter symlinks)
+    // installing and updating nekoNT itself (the release package this manager came in; ~/.local/opt/nekont)
+    Q_INVOKABLE void installHere();          // copy the package this manager runs from into the install folder, with the launchers and menu entry
+    Q_INVOKABLE void checkForUpdates();      // ask GitHub's releases for a newer package (only when asked)
+    Q_INVOKABLE void installUpdate();        // download it, check its SHA256, unpack it beside the install and swap; the old one is kept
+    Q_INVOKABLE void rollbackUpdate();       // swap the kept old install back
     // settings / diagnostics
     Q_INVOKABLE void setSetting(const QString &key, const QVariant &v);
     Q_INVOKABLE QVariantList runChecks() const;
@@ -57,6 +67,8 @@ signals:
     void busyChanged();
     void installFinished(const QStringList &newExes);
     void reportReady(const QString &path);
+    void installChanged();
+    void updateChanged();
     void appExited(const QString &id, int code);
     // an app (or installer) died instead of closing: exit code, whether it crashed, seconds it ran, and the lines of its log worth reading
     void appFailed(const QString &id, const QString &name, int code, bool crashed, int seconds, const QString &details);
@@ -83,6 +95,13 @@ private:
     QHash<QString, qint64> m_startedMs;   // when each running app started (ms since epoch)
     QSet<QString> m_stopped;              // apps the user stopped or killed: their exit is not a failure
     QString failureDetails(const QString &id) const;
+    QString installRoot() const;     // NEKONT_INSTALL_DIR, else ~/.local/opt/nekont
+    QString packageRoot() const;     // the folder with bin/ and share/ that this manager runs from
+    void setUpdate(const QVariantMap &patch);
+    void failUpdate(const QString &why);
+    void finishInstall(const QString &fromDir);   // launchers and menu entry for the install folder
+    QNetworkAccessManager m_net;
+    QVariantMap m_update;
     QSet<QString> m_before; QStringList m_newExes;
     QStringList m_dismissed;      // lower-cased exe paths of auto-added apps the user removed (not re-added)
     class QTimer *m_scanTimer = nullptr;

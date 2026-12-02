@@ -19,7 +19,7 @@ ApplicationWindow {
                 anchors.fill: parent; anchors.margins: 12; spacing: 6
                 Label { text: "nekoNT"; font.pixelSize: 24; font.bold: true; color: "#e0559a"; Layout.bottomMargin: 14 }
                 Repeater {
-                    model: ["Library", "Add / Install", "Diagnostics", "Settings"]
+                    model: ["Library", "Add / Install", "Diagnostics", "Settings", "Install / Update"]
                     delegate: Button {
                         Layout.fillWidth: true; text: modelData; flat: true
                         highlighted: pages.currentIndex === index
@@ -41,6 +41,7 @@ ApplicationWindow {
                 AddPage { onDone: pages.currentIndex = 0 }
                 DiagnosticsPage {}
                 SettingsPage {}
+                UpdatePage {}
             }
             Rectangle {
                 Layout.fillWidth: true; Layout.preferredHeight: 28; color: "#0f1116"

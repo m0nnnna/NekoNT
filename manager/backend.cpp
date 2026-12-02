@@ -23,6 +23,10 @@
 #include <QGuiApplication>
 #include <csignal>
 #include <unistd.h>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QCryptographicHash>
+#include <functional>
 
 static QString dataHome() { return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/nekont"; }
 static QString stateHome() { return QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) + "/nekont"; }
@@ -479,4 +483,196 @@ void Backend::exportReport() {
     QProcess::execute("cp", {"-r", logDir(), tmp + "/logs"});
     QProcess::execute("tar", {"-czf", out, "-C", tmp, "."});
     emit reportReady(out); setStatus(tr("Report saved: %1").arg(out));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// Installing and updating nekoNT itself. A release package (manager/tools/package-release.sh) is a folder with bin/, share/nekont/runtime,
+// the nekont and nekont-manager launchers and nekont.desktop; the install is that folder at ~/.local/opt/nekont. The Windows environment
+// (the prefix) is not part of it and is never touched: programs, settings and saves stay where they are.
+QString Backend::installRoot() const {
+    const QString e = qEnvironmentVariable("NEKONT_INSTALL_DIR");
+    return e.isEmpty() ? QDir::homePath() + "/.local/opt/nekont" : QDir::cleanPath(e);
+}
+QString Backend::packageRoot() const { return QDir(binDir() + "/..").canonicalPath(); }
+QVariantMap Backend::install() const {
+    const QString ic = QFileInfo(installRoot()).canonicalFilePath();
+    return QVariantMap{{"version", QString(NEKONT_VERSION)}, {"installRoot", installRoot()}, {"runningFrom", packageRoot()},
+        {"installed", QFileInfo(installRoot() + "/bin/nekont-manager").exists()},
+        {"runningInstalled", !ic.isEmpty() && ic == packageRoot()},
+        {"hasOld", QFileInfo(installRoot() + ".old").isDir()}};
+}
+void Backend::setUpdate(const QVariantMap &patch) { for (auto it = patch.begin(); it != patch.end(); ++it) m_update[it.key()] = it.value(); emit updateChanged(); }
+void Backend::failUpdate(const QString &why) { setUpdate({{"state", "error"}, {"error", why}, {"busy", false}}); setStatus(why); emit installChanged(); }
+
+static QList<int> versionParts(const QString &v) { QList<int> r; for (const QString &p : v.split('.')) r << p.toInt(); while (r.size() < 3) r << 0; return r; }
+static bool versionNewer(const QString &a, const QString &b) { return versionParts(a) > versionParts(b); }
+static bool isPackageDir(const QString &d) { return QFileInfo(d + "/bin/nekont-manager").exists() && QFileInfo(d + "/share/nekont/runtime/c").isDir(); }
+
+// launchers in ~/.local/bin and the menu entry, pointing at dir
+void Backend::finishInstall(const QString &dir) {
+    const QString bin = QDir::homePath() + "/.local/bin";
+    QDir().mkpath(bin);
+    for (const char *n : {"nekont", "nekont-manager"}) {
+        const QString link = bin + "/" + n, target = dir + "/" + n;
+        const QFileInfo li(link);
+        if (li.isSymLink() || !li.exists()) { QFile::remove(link); QFile::link(target, link); }   // a regular file of that name is the user's
+    }
+    const QString apps = QStandardPaths::writableLocation(QStandardPaths::ApplicationsLocation);
+    QDir().mkpath(apps);
+    QFile d(apps + "/nekont.desktop");
+    if (d.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        d.write(QString("[Desktop Entry]\nType=Application\nName=nekoNT\nComment=Run Windows programs\nExec=%1/nekont-manager\nTerminal=false\nCategories=Utility;\n").arg(dir).toUtf8());
+}
+
+// the new folder is next to the install, so the swap is two renames; the old install stays as <install>.old until the next swap
+static bool swapIn(const QString &fresh, const QString &root, QString *err) {
+    const QString old = root + ".old";
+    if (QFileInfo(old).exists()) QDir(old).removeRecursively();
+    const bool had = QFileInfo(root).exists();
+    if (had && !QDir().rename(root, old)) { *err = "could not move the current install aside"; return false; }
+    if (!QDir().rename(fresh, root)) { if (had) QDir().rename(old, root); *err = "could not put the new install in place"; return false; }
+    return true;
+}
+static void runAsync(QObject *parent, const QString &prog, const QStringList &args, std::function<void(int, const QString &)> done) {
+    auto *p = new QProcess(parent);
+    QObject::connect(p, &QProcess::finished, parent, [=](int code, QProcess::ExitStatus st) {
+        const QString out = QString::fromLocal8Bit(p->readAllStandardOutput()) + QString::fromLocal8Bit(p->readAllStandardError());
+        p->deleteLater(); done(st == QProcess::NormalExit ? code : -1, out); });
+    QObject::connect(p, &QProcess::errorOccurred, parent, [=](QProcess::ProcessError e) { if (e == QProcess::FailedToStart) { const QString s = p->errorString(); p->deleteLater(); done(-1, s); } });
+    p->start(prog, args);
+}
+
+void Backend::installHere() {
+    if (m_busy) return;
+    if (!m_procs.isEmpty()) { setStatus(tr("Close running apps first.")); return; }
+    const QString src = packageRoot(), root = installRoot();
+    if (!isPackageDir(src)) { setStatus(tr("This manager is not running from a nekoNT package (no bin/ and share/nekont/runtime next to it).")); return; }
+    if (QFileInfo(root).canonicalFilePath() == src) { setStatus(tr("Already installed at %1.").arg(root)); return; }
+    const QString fresh = root + ".new";
+    QDir(fresh).removeRecursively(); QDir().mkpath(QFileInfo(root).absolutePath());
+    m_busy = true; emit busyChanged(); setStatus(tr("Installing nekoNT to %1...").arg(root));
+    runAsync(this, "cp", {"-a", "--reflink=auto", src, fresh}, [=](int code, const QString &out) {
+        m_busy = false; emit busyChanged();
+        QString err;
+        if (code != 0) { QDir(fresh).removeRecursively(); setStatus(tr("Could not copy nekoNT: %1").arg(out.trimmed())); return; }
+        if (!swapIn(fresh, root, &err)) { QDir(fresh).removeRecursively(); setStatus(tr("Install failed: %1.").arg(err)); return; }
+        finishInstall(root); emit installChanged();
+        setStatus(tr("Installed to %1. Start nekoNT from the menu or with the nekont command.").arg(root));
+    });
+}
+
+static QNetworkRequest apiRequest(const QUrl &u) {
+    QNetworkRequest r(u);
+    r.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    r.setRawHeader("Accept", "application/vnd.github+json");
+    r.setHeader(QNetworkRequest::UserAgentHeader, QString("nekont-manager/%1").arg(NEKONT_VERSION));
+    return r;
+}
+
+void Backend::checkForUpdates() {
+    if (m_update.value("state") == "checking" || m_update.value("busy").toBool()) return;
+    const QString url = qEnvironmentVariable("NEKONT_RELEASES_URL", "https://api.github.com/repos/m0nnnna/NekoNT/releases?per_page=30");
+    setUpdate({{"state", "checking"}, {"error", QString()}, {"busy", false}, {"progress", 0.0}});
+    setStatus(tr("Checking for a newer nekoNT..."));
+    QNetworkReply *r = m_net.get(apiRequest(QUrl(url)));
+    connect(r, &QNetworkReply::finished, this, [=] {
+        r->deleteLater();
+        if (r->error() != QNetworkReply::NoError) { failUpdate(tr("Could not reach the release list: %1").arg(r->errorString())); return; }
+        const QJsonDocument doc = QJsonDocument::fromJson(r->readAll());
+        const QJsonArray rel = doc.isArray() ? doc.array() : QJsonArray{doc.object()};
+        static const QRegularExpression pkg("^nekont-(\\d+\\.\\d+\\.\\d+)-linux-x86_64\\.tar\\.gz$");
+        QVariantMap best;
+        for (const QJsonValue &rv : rel) {
+            const QJsonObject o = rv.toObject(); if (o["draft"].toBool()) continue;
+            QString tarName, tarUrl, sumsUrl; qint64 size = 0;
+            for (const QJsonValue &av : o["assets"].toArray()) {
+                const QJsonObject a = av.toObject(); const QString n = a["name"].toString();
+                if (pkg.match(n).hasMatch()) { tarName = n; tarUrl = a["browser_download_url"].toString(); size = a["size"].toVariant().toLongLong(); }
+                else if (n == "SHA256SUMS") sumsUrl = a["browser_download_url"].toString();
+            }
+            if (tarName.isEmpty()) continue;
+            const QString v = pkg.match(tarName).captured(1);
+            if (!best.isEmpty() && !versionNewer(v, best["version"].toString())) continue;
+            best = {{"version", v}, {"tarName", tarName}, {"tarUrl", tarUrl}, {"sumsUrl", sumsUrl}, {"size", size},
+                    {"name", o["name"].toString()}, {"prerelease", o["prerelease"].toBool()}, {"notes", o["body"].toString().left(1200)}};
+        }
+        if (best.isEmpty()) { setUpdate({{"state", "none"}}); setStatus(tr("No nekoNT release with a Linux package has been published yet.")); return; }
+        best["state"] = versionNewer(best["version"].toString(), NEKONT_VERSION) ? "available" : "uptodate";
+        best["current"] = QString(NEKONT_VERSION);
+        setUpdate(best);
+        setStatus(best["state"] == "available" ? tr("nekoNT %1 is available.").arg(best["version"].toString()) : tr("nekoNT is up to date (%1).").arg(NEKONT_VERSION));
+    });
+}
+
+static QString sha256File(const QString &path) {
+    QFile f(path); if (!f.open(QIODevice::ReadOnly)) return QString();
+    QCryptographicHash h(QCryptographicHash::Sha256); while (!f.atEnd()) h.addData(f.read(1 << 20));
+    return QString::fromLatin1(h.result().toHex());
+}
+
+void Backend::installUpdate() {
+    if (m_update.value("state") != "available" || m_update.value("busy").toBool()) return;
+    if (!m_procs.isEmpty()) { setStatus(tr("Close running apps first.")); return; }
+    const QString ver = m_update["version"].toString(), tarName = m_update["tarName"].toString(), tarUrl = m_update["tarUrl"].toString(), sumsUrl = m_update["sumsUrl"].toString();
+    if (sumsUrl.isEmpty()) { failUpdate(tr("That release has no SHA256SUMS file, so the download cannot be checked. Not installing it.")); return; }
+    const QString work = stateHome() + "/update";
+    QDir(work).removeRecursively(); QDir().mkpath(work);
+    setUpdate({{"busy", true}, {"progress", 0.0}, {"error", QString()}});
+    setStatus(tr("Downloading nekoNT %1...").arg(ver));
+    QNetworkReply *sums = m_net.get(apiRequest(QUrl(sumsUrl)));
+    connect(sums, &QNetworkReply::finished, this, [=] {
+        sums->deleteLater();
+        if (sums->error() != QNetworkReply::NoError) { failUpdate(tr("Could not download SHA256SUMS: %1").arg(sums->errorString())); return; }
+        QString want;
+        for (const QString &l : QString::fromUtf8(sums->readAll()).split('\n')) {
+            const QStringList f = l.simplified().split(' ');
+            if (f.size() == 2 && QString(f[1]).remove('*') == tarName) want = f[0].toLower();
+        }
+        if (want.size() != 64) { failUpdate(tr("SHA256SUMS does not list %1. Not installing it.").arg(tarName)); return; }
+        const QString tar = work + "/" + tarName;
+        auto *file = new QFile(tar, this);
+        if (!file->open(QIODevice::WriteOnly)) { failUpdate(tr("Cannot write %1").arg(tar)); return; }
+        QNetworkReply *dl = m_net.get(apiRequest(QUrl(tarUrl)));
+        connect(dl, &QNetworkReply::readyRead, this, [=] { file->write(dl->readAll()); });
+        connect(dl, &QNetworkReply::downloadProgress, this, [=](qint64 got, qint64 total) { if (total > 0) setUpdate({{"progress", double(got) / double(total)}}); });
+        connect(dl, &QNetworkReply::finished, this, [=] {
+            dl->deleteLater(); file->write(dl->readAll()); file->close(); file->deleteLater();
+            if (dl->error() != QNetworkReply::NoError) { failUpdate(tr("The download failed: %1").arg(dl->errorString())); return; }
+            if (sha256File(tar) != want) { QFile::remove(tar); failUpdate(tr("The download does not match its SHA256 in SHA256SUMS. Not installing it.")); return; }
+            setStatus(tr("Checking and unpacking nekoNT %1...").arg(ver));
+            // only paths inside nekont-<version>/ are unpacked
+            runAsync(this, "tar", {"-tzf", tar}, [=](int code, const QString &list) {
+                const QString top = "nekont-" + ver + "/";
+                bool ok = code == 0 && !list.trimmed().isEmpty();
+                for (const QString &l : list.split('\n', Qt::SkipEmptyParts)) if (!l.startsWith(top) || l.contains("/../") || l.endsWith("/..")) { ok = false; break; }
+                if (!ok) { failUpdate(tr("The package has an unexpected layout. Not installing it.")); return; }
+                const QString root = installRoot(), parent = QFileInfo(root).absolutePath(), stage = parent + "/.nekont-update";
+                QDir(stage).removeRecursively(); QDir().mkpath(stage);
+                runAsync(this, "tar", {"-xzf", tar, "-C", stage, "--no-same-owner"}, [=](int code2, const QString &out) {
+                    const QString got = stage + "/nekont-" + ver;
+                    QString err;
+                    if (code2 != 0 || !isPackageDir(got)) { QDir(stage).removeRecursively(); failUpdate(tr("Unpacking failed: %1").arg(out.trimmed())); return; }
+                    const QString fresh = root + ".new"; QDir(fresh).removeRecursively();
+                    if (!QDir().rename(got, fresh) || !swapIn(fresh, root, &err)) { QDir(stage).removeRecursively(); QDir(fresh).removeRecursively(); failUpdate(tr("Install failed: %1.").arg(err.isEmpty() ? "could not move the package" : err)); return; }
+                    QDir(stage).removeRecursively(); QDir(work).removeRecursively();
+                    finishInstall(root);
+                    setUpdate({{"busy", false}, {"state", "installed"}, {"progress", 1.0}});
+                    emit installChanged();
+                    setStatus(tr("nekoNT %1 is installed. Restart the manager to use it. Your programs and settings are unchanged; the previous version is kept for roll back.").arg(ver));
+                });
+            });
+        });
+    });
+}
+
+void Backend::rollbackUpdate() {
+    const QString root = installRoot(), old = root + ".old", tmp = root + ".rolled";
+    if (!QFileInfo(old).isDir()) { setStatus(tr("There is no previous install to go back to.")); return; }
+    if (!m_procs.isEmpty()) { setStatus(tr("Close running apps first.")); return; }
+    QDir(tmp).removeRecursively();
+    if (QFileInfo(root).exists() && !QDir().rename(root, tmp)) { setStatus(tr("Could not move the current install aside.")); return; }
+    if (!QDir().rename(old, root)) { if (QFileInfo(tmp).exists()) QDir().rename(tmp, root); setStatus(tr("Could not restore the previous install.")); return; }
+    if (QFileInfo(tmp).exists()) QDir().rename(tmp, old);   // the version rolled back from becomes the kept one: rolling back twice returns to it
+    finishInstall(root); emit installChanged();
+    setStatus(tr("Went back to the previous nekoNT. Restart the manager."));
 }

@@ -104,6 +104,8 @@ exec "$(dirname "$(readlink -f "$0")")/bin/nekont" "$@"
 L
 chmod +x "$OUT/nekont"
 tar -C "$REPO/dist" -czf "$REPO/dist/nekont-$VER-linux-x86_64.tar.gz" "nekont-$VER"
-echo "wrote $REPO/dist/nekont-$VER-linux-x86_64.tar.gz"
+# the manager's updater checks a download against this before it unpacks it: publish it as the release asset "SHA256SUMS" (one line per asset)
+(cd "$REPO/dist" && sha256sum "nekont-$VER-linux-x86_64.tar.gz" > SHA256SUMS)
+echo "wrote $REPO/dist/nekont-$VER-linux-x86_64.tar.gz and $REPO/dist/SHA256SUMS (publish both)"
 echo "When you publish it, offer LiberNT's source beside it: $SOURCE_FILE"
 echo "  (https://github.com/LiberNT/LiberNT/archive/$LIBERNT_COMMIT.tar.gz)"
