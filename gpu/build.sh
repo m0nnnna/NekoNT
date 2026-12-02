@@ -27,6 +27,8 @@ x86_64-w64-mingw32-gcc -O2 -o ../tests/connto.exe ../tests/connto.c -lws2_32   #
 x86_64-w64-mingw32-gcc -O1 -mwindows -o ../tests/mlook.exe ../tests/mlook.c -luser32 -lgdi32   # mouse-look test, run with NT_INJECT_SCRIPT=tests/mlook.scr (not GPU, same reason)
 x86_64-w64-mingw32-gcc -O2 -o ../tests/d3dheavy.exe ../tests/d3dheavy.c -luser32 -lgdi32   # synthetic heavy D3D9 scene (bridge throughput under DXVK)
 x86_64-w64-mingw32-gcc -O1 -mwindows -o ../tests/modes.exe ../tests/modes.c -luser32 -lgdi32 -ld3d9   # display modes: EnumDisplaySettings / D3D9 adapter modes / ChangeDisplaySettings round trip -> C:\modes.txt
+x86_64-w64-mingw32-gcc -O2 -mwindows -o ../tests/d3d9.exe ../tests/w11/d3d9.c -luser32 -lgdi32 -ld3d9   # D3D9 basics (tests/gpu_regress.sh)
+x86_64-w64-mingw32-gcc -O2 -mwindows -o ../tests/d3d11.exe ../tests/w11/d3d11.c -luser32 -lgdi32 -ld3d11 -ldxgi -luuid -ldxguid   # D3D11 under DXVK
 x86_64-w64-mingw32-g++ -O2 -static -mwindows -o ../tests/d3d12.exe ../tests/w11/d3d12.cpp -luser32 -lgdi32   # D3D12 under vkd3d-proton: render, readback, swapchain -> argv[1]
 # the 32-bit (WoW64) builds of the tests, same sources
 $CC32 -O2 -Wall -Iout/inc -o ../tests/vkfill32.exe ../tests/vkfill.c

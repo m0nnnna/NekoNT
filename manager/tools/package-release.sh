@@ -18,6 +18,10 @@ for b in ntlayer ntview-wl ntgpu; do
   install -m755 "$REPO/$b" "$OUT/bin/"
 done
 strip --strip-unneeded "$OUT/bin/"* 2>/dev/null || true
+# The direct Vulkan driver variant (./build.sh --direct, tools/wowbench/build/), shipped as built: programs listed in NT_DIRECT run in it. Without it NT_DIRECT does
+# nothing, and the 3D programs that need it (World of Warcraft: DXR, so its SM6 shaders) stay on the bridge.
+if [ -x "$REPO/tools/wowbench/build/ntlayer-direct" ]; then install -m755 "$REPO/tools/wowbench/build/ntlayer-direct" "$OUT/bin/"
+else echo "warning: no ntlayer-direct (run ./build.sh --direct): the package ships without the direct Vulkan driver"; fi
 
 # Runtime sysroot: a new tree from the image, then only its own parts, with links to files in this checkout dereferenced.
 IMAGE=$("$REPO/tools/fetch-libernt.sh" "$REPO/third_party/libernt.lock" "$REPO/.cache/libernt")
