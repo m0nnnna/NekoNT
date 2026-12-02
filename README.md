@@ -98,7 +98,7 @@ NT_QUIET=1 ./ntlayer "$PWD/sysroot" 'C:\windows\system32\cmd.exe' /c ver
 Known limits:
 
 - **LiberNT fixes:** the patched DLLs replace the image's `ntdll`, `kernel32`, `wininet`, `msafd`, `iphlpapi`, `comdlg32`,
-  `cfgmgr32` and `dnsapi` ([what each patch does](third_party/libernt-patches/README.md)). They are an experimental
+  `cfgmgr32`, `mswsock` and `dnsapi` ([what each patch does](third_party/libernt-patches/README.md)). They are an experimental
   pre-release: only the `msafd` address fix and name lookup (`dnsapi`) have been tested directly.
 - **Name lookup:** lookups go to your DNS server; `localhost` and this computer's name are answered directly. From the code,
   other entries you add to the tree's `hosts` file are not read, and only address lookups work.

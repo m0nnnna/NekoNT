@@ -1,0 +1,22 @@
+From: NekoNT
+Subject: [PATCH] [MSWSOCK] gethostname for host names longer than 15 characters
+
+NSP_GetHostNameHeapAllocW (what gethostname and the host-name lookup use) asked GetComputerNameExW for the DNS host name in a
+buffer of MAX_COMPUTERNAME_LENGTH + 1 = 16 characters. That is NetBIOS's limit; a DNS host name may be much longer, and one of
+16 or more characters made gethostname fail with WSAEFAULT, so programs that look up their own name got nothing (an empty name:
+getaddrinfo 11001). The buffer now holds a DNS name.
+---
+diff --git a/dll/win32/mswsock/nsplookup.c b/dll/win32/mswsock/nsplookup.c
+index f4ddacd..0a10c51 100644
+--- a/dll/win32/mswsock/nsplookup.c
++++ b/dll/win32/mswsock/nsplookup.c
+@@ -541,7 +541,8 @@ NSP_GetHostNameHeapAllocW(_Out_ WCHAR** hostname)
+ {
+     WCHAR* name;
+     HANDLE hHeap = GetProcessHeap();
+-    DWORD bufCharLen = MAX_COMPUTERNAME_LENGTH + 1;
++    /* A DNS host name has up to 255 characters; MAX_COMPUTERNAME_LENGTH (15) is NetBIOS's limit and does not apply to it. */
++    DWORD bufCharLen = 256;
+     DWORD bufByteLen = bufCharLen * sizeof(WCHAR);
+ 
+     name = HeapAlloc(hHeap, 0, bufByteLen);
