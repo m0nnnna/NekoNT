@@ -29,6 +29,7 @@ fi
 # direct driver call tests (tests/vkd_*.c), 64-bit
 for t in vkd_threads vkd_mem; do x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-parameter -I"$OUT/inc" -o "$OUT/tests/$t.exe" "$G/../tests/$t.c"; done
 x86_64-w64-mingw32-gcc -O2 -Wall -I"$OUT/inc" -o "$OUT/tests/vkd_queue.exe" "$G/../tests/vkd_queue.c" -lgdi32
+x86_64-w64-mingw32-gcc -O2 -Wall -Wno-unused-parameter -I"$OUT/inc" -o "$OUT/tests/vkd_accel.exe" "$G/../tests/vkd_accel.c"
 x86_64-w64-mingw32-gcc -O2 -I"$OUT/inc" -o "$OUT/tests/vkpresent.exe" "$G/../tests/vkpresent.c" -lgdi32
 x86_64-w64-mingw32-gcc -O2 -I"$OUT/inc" -o "$OUT/tests/vkd_child.exe" "$G/../tests/vkd_child.c"
 $CC32 -O2 -I"$OUT/inc" -o "$OUT/tests/vkd_child32.exe" "$G/../tests/vkd_child.c"

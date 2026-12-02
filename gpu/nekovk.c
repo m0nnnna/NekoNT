@@ -399,18 +399,19 @@ VKAPI_ATTR VkResult VKAPI_CALL W_vkWaitSemaphores(VkDevice device, const VkSemap
     return G_vkWaitSemaphores(device, wi, timeout);
 }
 
-/* extension lists: only extensions the bridge can marshal (vkb_exts, generated) are reported */
+/* extension lists: only extensions the bridge can marshal (vkb_exts, generated) are reported; direct mode adds those it can carry without marshalling (vkd_exts) */
 static int is_ext(const char *n, const char *x) { return !strcmp(n, x); }
 static int ecmp(const void *k, const void *e) { return strcmp((const char *)k, *(const char *const *)e); }
 #define EXT_BODY(CALL) \
     uint32_t n = 0; VkResult res = CALL(&n, NULL); if (res != VK_SUCCESS) return res; \
     VkExtensionProperties *all = calloc(n + 2, sizeof *all); res = CALL(&n, all); \
     uint32_t k = 0, surf = 0; \
+    const char *const *xl = vkd_on ? vkd_exts : vkb_exts; size_t nx = 0; while (xl[nx]) nx++; \
     if (res != VK_SUCCESS && res != VK_INCOMPLETE) { free(all); return res; } \
     for (uint32_t i = 0; i < n; i++) { /* WSI: the host's surface/swapchain names are passed through; win32_surface is the guest's own */ \
         int s_ = is_ext(all[i].extensionName, VK_KHR_SURFACE_EXTENSION_NAME); surf |= s_; \
         if (s_ || is_ext(all[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) || \
-            bsearch(all[i].extensionName, vkb_exts, sizeof vkb_exts / sizeof *vkb_exts - 1, sizeof *vkb_exts, ecmp)) all[k++] = all[i]; \
+            bsearch(all[i].extensionName, xl, nx, sizeof *xl, ecmp)) all[k++] = all[i]; \
     } \
     if (surf) { VkExtensionProperties w_ = { VK_KHR_WIN32_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_SPEC_VERSION }; all[k++] = w_; \
         VkExtensionProperties c_ = { VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, VK_KHR_GET_SURFACE_CAPABILITIES_2_SPEC_VERSION }; all[k++] = c_; } \

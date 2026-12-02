@@ -72,6 +72,9 @@ fi
 if [ -n "$DIRECT" ] && [ -f "$DLL/tests/vkd_mem.exe" ] && want vkd_mem; then   # direct only: through the bridge, mapped memory is ntlayer's own
   if run vkd_mem vkd_mem 'C:\res.txt'; then s=$(summary vkd_mem); echo "vkd_mem|rc=$RC ${s:-no summary}"; fi
 fi
+if [ -n "$DIRECT" ] && [ -f "$DLL/tests/vkd_accel.exe" ] && want vkd_accel; then   # direct only: the bridge cannot carry VK_KHR_acceleration_structure
+  if run vkd_accel vkd_accel 'C:\res.txt'; then s=$(summary vkd_accel); echo "vkd_accel|rc=$RC ${s:-no summary}"; fi
+fi
 if [ -f "$DLL/tests/vkmt.exe" ]; then
   for t in vkmt vkmt32; do
     want $t || continue; run $t $t 'C:\res.txt' "${VKMT_THREADS:-8}" "${VKMT_ITERS:-200}" || continue; s=$(summary $t); echo "$t|rc=$RC ${s:-no summary}"

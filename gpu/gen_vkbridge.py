@@ -67,6 +67,8 @@ COND = {('VkWriteDescriptorSet', 'pImageInfo'): dtin(IMG_DT), ('VkWriteDescripto
         ('VkImageCreateInfo', 'pQueueFamilyIndices'): 's->sharingMode == VK_SHARING_MODE_CONCURRENT',
         ('VkPhysicalDeviceImageDrmFormatModifierInfoEXT', 'pQueueFamilyIndices'): 's->sharingMode == VK_SHARING_MODE_CONCURRENT',
         ('VkFramebufferCreateInfo', 'pAttachments'): '!(s->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT)'}
+# extensions only the direct driver carries (see the end of emit): their commands take pointers to pointers or unions of addresses
+DIRECT_EXTS = {'VK_KHR_acceleration_structure'}
 RET32 = {'VkResult', 'VkBool32', 'uint32_t', 'int32_t'}
 RET64 = {'uint64_t', 'VkDeviceAddress', 'VkDeviceSize'}
 
@@ -398,11 +400,24 @@ def emit(vk):
         if any(not (flat(s.name) or sup(s.name)) for s in e.structs): continue
         exts.append(e.name)
     P('VKB_FN const char *const vkb_exts[] = { %s, NULL };' % ', '.join('"%s"' % x for x in sorted(exts)))
+    # The direct driver runs the host driver in the program's own address space, so pointers (also pointers to pointers) are valid there and
+    # a command needs no marshalling, only its dispatchable handles unwrapped. Extensions whose commands the bridge cannot carry for that
+    # reason are reported only in direct mode (nekovk.c picks vkd_exts when it goes direct; 32-bit programs always have the bridge's list).
+    dcmds, dstructs, dexts = list(cmds), set(), set(exts)
+    for e in vk.extensions.values():
+        if e.name not in DIRECT_EXTS or e.name in exts: continue
+        dexts.add(e.name)
+        for x in e.commands:
+            if x.alias or x.name in supported_cmds or x.protect: continue
+            if any(p.type in ('VkSurfaceKHR', 'VkSwapchainKHR') for p in x.params): continue
+            dcmds.append(x)
+        dstructs.update(s.name for s in e.structs if not s.protect)
+    P('VKB_FN const char *const vkd_exts[] = { %s, NULL };' % ', '.join('"%s"' % x for x in sorted(dexts)))
     open(OUT, 'w').write('\n'.join(o) + '\n')
     if len(sys.argv) > 2:   # direct driver calls: the same commands, for ntlayer-direct (gpu/gen_vkd.py)
         sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))
         import gen_vkd
-        gen_vkd.emit(vk, cmds, aliases, WSI, WSI_OTHER, dict(kind=kind, st=st, flat=flat, sup=sup, lenexpr=lenexpr, guest_only=GUEST_ONLY), sys.argv[2])
+        gen_vkd.emit(vk, dcmds, aliases, WSI, WSI_OTHER, dict(kind=kind, st=st, flat=flat, sup=sup, lenexpr=lenexpr, guest_only=GUEST_ONLY, extra_structs=dstructs), sys.argv[2])
     print('vkb_gen.h: %d commands (%d unsupported), %d structs marshalled, %d extensions' % (len(cmds), len(unsup), len(structs), len(exts)), file=sys.stderr)
     if os.environ.get('VKB_VERBOSE'): print('unsupported:', ' '.join(unsup), file=sys.stderr)
 

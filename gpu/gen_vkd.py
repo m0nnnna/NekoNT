@@ -54,7 +54,7 @@ def emit(vk, cmds, aliases, wsi, wsi_other, h, outdir):
                 want(m.type)
         need.append(s.name)
 
-    carried = [s for s in vk.structs.values() if not s.protect and (flat(s.name) or sup(s.name))]
+    carried = [s for s in vk.structs.values() if not s.protect and (flat(s.name) or sup(s.name) or s.name in h['extra_structs'])]
     # a chain struct with a dispatchable handle must be one the hand-written code knows
     for s in carried:
         if s.sType and s.extends and has_dh(s.name) and s.name not in HAND_CHAIN:
