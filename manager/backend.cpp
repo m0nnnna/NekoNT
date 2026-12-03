@@ -155,7 +155,10 @@ QProcessEnvironment Backend::buildEnv(const QVariantMap &app) const {
     // (a launcher such as Battle.net starts the game, so it lists Wow.exe). Needs the GPU option.
     if (opt("gpu") && app["direct"].toBool()) {
         QString exes = app["directExes"].toString().split(QRegularExpression("[,;\\s]+"), Qt::SkipEmptyParts).join(',');
-        if (exes.isEmpty()) { const QString e = app["exe"].toString(); exes = e.mid(e.lastIndexOf('\\') + 1); }
+        if (exes.isEmpty()) {   // same default the Library page shows: Battle.net starts Wow.exe, anything else runs itself
+            const QString e = app["exe"].toString();
+            exes = e.contains("battle.net", Qt::CaseInsensitive) ? QStringLiteral("Wow.exe") : e.mid(e.lastIndexOf('\\') + 1);
+        }
         if (!exes.isEmpty()) env.insert("NT_DIRECT", exes);
     }
     if (!m_settings["audio"].toBool()) env.insert("NT_AUDIO", "none");
