@@ -32,8 +32,8 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
 - 0009-kernel32-package-queries: kernel32 lacked six app-package functions that WebView2 imports (its updater would not load:
   PackageIdFromFullName). Names are parsed; no package is installed here, so the current-process queries report no package,
   OpenPackageInfoByFullName reports not found and GetPackageApplicationIds rejects every reference. Newer LiberNT exports all
-  six; drop when the pinned release has them. Test: tests/pkgname_run.sh. Not yet in the published patched DLL archive.
+  six; drop when the pinned release has them. Test: tests/pkgname_run.sh. In the published patched DLL archive since revision 2.
 - 0010-mswsock-long-dns-hostname: gethostname (and the host-name lookup) read the DNS host name into a 16-character buffer, NetBIOS's
   limit, so a host name of 16 or more characters made it fail with WSAEFAULT and a program asking for its own name got an empty one
   (getaddrinfo 11001). The buffer now holds a DNS name. Test: tests/dns_run.sh with a long host name (it passes at 15 and fails
-  at 16 characters without this patch). Not yet in the published patched DLL archive.
+  at 16 characters without this patch). In the published patched DLL archive since revision 2.
