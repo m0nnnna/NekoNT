@@ -115,3 +115,46 @@ work, programs that need two processes to share windows do not.
   base, win32k's Zw* allocations go through the normal memory handler (commits `aaf26bb`, `0f9ab59`, `a5ab600`).
 - Debug aids: `NT_PROCLOG`, `NT_EXITTRACE`, SIGUSR2 thread dump (baton owner, kernel locks), Teams' own log, Chromium
   logging through `NTENV_WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`.
+
+## Progress (branch `shared-session`)
+
+Switch: `NT_SESSION=1` (default off; nothing changes without it). The first process creates the session arena, children
+inherit it as `NT_SESSION_FD`; checked with `NT_PROCLOG=1` ("created"/"joined the shared arena").
+
+Done and tested (gui_smoke 64/32-bit, thread_leak, unmap_inner pass with and without the switch; the two-process test
+xw.exe shows the child "joined"):
+1. The kernel pool arena (KPOOL_BASE, 16 GB) is a `MAP_SHARED` memfd with an allocator header (shared free lists and a
+   spin lock) at its start (`kphdr` in ntk.inc). Kept across `spawn_child`'s close_range.
+2. EPROCESS, ETHREAD, object bodies and their names are allocated in that arena in a session (`ntk_salloc`).
+3. The kernel-lock table (`ntk_locks`: ERESOURCEs, push locks, fast mutexes, including win32k's USER lock) lives in the
+   arena header, owners are tokens (pid << 32 | tid), table and owner changes are guarded by a spin lock, and a lock
+   whose owner process is gone is taken over.
+
+Still to do, in this order (each found by reading the code, not yet tried):
+4. Session registry in the arena header, with a three-state "win32k initialised" flag (0 none, 1 initialising, 2 ready,
+   decided by compare-and-swap, so it is whichever process first needs win32k, not the arena's creator): `ntk_ssdt`,
+   `ntk_ssdt_limit`, `ntk_sspt`, `ntk_callouts` (copy of the 0x88-byte table), the list of loaded kernel modules with
+   their bases (win32k.sys, ftfd.dll, hidparse.sys, framebuf.dll, kbdus.dll), the named kernel objects (`ntk_named`, the
+   window station and desktop), the framebuffer memfd and its address.
+5. Share each kernel module's writable sections: right after `ntk_load` map them over from the session memfd (first
+   process copies its bytes in; later processes only map). Load modules at the same bases in every process (force the
+   base from the registry). Put the stub page (`ntk_stubs`) at a fixed address so unresolved-import stubs agree.
+6. Attach path for a second process in `ntk_boot`/`ntk_session_start`: load the modules, replay the registry, do not
+   run DriverEntry, `NtUserInitialize`, `NtUserCreateWindowStation`/`Desktop` or the display setup; run only the process
+   and thread callouts, then open WinSta0 and Default by name (`NtUserOpenWindowStation`, `NtUserSetProcessWindowStation`,
+   `NtUserOpenDesktop`, `NtUserSetThreadDesktop`) and keep the handles.
+7. Process identity: `PsGetProcessId`, `PsGetThreadProcessId`, `PsGetThreadId` and `PsLookupProcessByProcessId` /
+   `PsLookupThreadByThreadId` currently answer for the calling process only (`ntk.inc`: `NTID(getpid())`, always the local
+   EPROCESS). They must read the pid and tid from the EPROCESS/ETHREAD instead (store them in the shared objects), and
+   the two lookups must search a process/thread table in the arena. Without this `GetWindowThreadProcessId` is wrong.
+8. Sections win32k creates (desktop heap, shared info, GDI table) are `ksec` objects with a process-local fd and
+   process-local mapping list; they need a session-wide name (an `shm_open` file) so another process can map the same
+   bytes at the same address, and the `ksec` struct itself in the arena.
+9. Framebuffer: map the session's framebuffer memfd at a fixed address in every process; only one process runs the
+   presenter (`ntk_viewer_up`) and publishes the window list.
+10. Replace the `KeAttachProcess`/`KeStackAttachProcess` stubs with real cross-process access for the 20 call sites
+    (`process_vm_readv/writev`, or a mapping), starting with window.c/message.c/hook.c.
+11. Process exit: process callout exit, thread exits, and release of locks and windows owned by the process.
+
+Test after 6 (the real spike goal): `xw.exe` process B sees `IsWindow=1`, a real thread id and process id, and
+`SetParent` succeeds; then post a message from B and see it arrive in A's window procedure.
