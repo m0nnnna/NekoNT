@@ -386,12 +386,14 @@ static int ut_wow_ctx; static u32 ut_wow_eip, ut_wow_eax, ut_wow_ebx, ut_wow_esp
 static int et_guard(void) { static int on = -1; if (on < 0) on = getenv("NT_ETGUARD") != NULL; return on; }
 static u8 *et_alloc(void)
 {
+    if (kp_fd >= 0) return ntk_salloc(ET_SIZE);
     if (!et_guard()) return calloc(1, ET_SIZE);
     static u64 next = ET_GUARD_BASE; u8 *m = mmap((void *)next, ET_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0); next += ET_SIZE + 0x1000;
     return m == MAP_FAILED ? NULL : m;
 }
 static void et_free(u8 *et)
 {
+    if (kp_fd >= 0) { kp_free(et); return; }
     if (!et_guard()) { free(et); return; }
     mprotect(et, ET_SIZE, PROT_NONE); fprintf(stderr, "[ethread] freed %p\n", et);
 }
@@ -422,7 +424,7 @@ static NTSTATUS ut_create(u64 *phandle, u64 *cid, const u8 *ctx, const u8 *itcb,
     *(u16 *)(tb + 0x1258) = 0; *(u16 *)(tb + 0x125a) = 522; *(u64 *)(tb + 0x1260) = (u64)(tb + 0x1268);
     if (ut_kstk) { resv_own(ut_kstk, ut->tid); ut_kstk = 0; }
     if (!wow64) stkz_arm(*(u64 *)(tb + 0x10), *(u64 *)(tb + 0x08));   /* ntlayer.c: inaccessible bottom page + STATUS_STACK_OVERFLOW zone */
-    ut->et = et_alloc(); *(u64 *)(tb + 0x188) = (u64)ut->et;
+    ut->et = et_alloc(); *(u64 *)(tb + 0x188) = (u64)ut->et; ntk_et_ident(ut->et, NTID(ut->tid));
     if (wow64) {   /* TEB32 always; the CPU area (32-bit RtlUserThreadStart(eax = start, ebx = arg)) only for a 32-bit start address (psthread.c:640) */
         u8 *s32 = ut_wow_stk; u64 ssz = ut_wow_ssz;
         if (ut_wow_ctx) { wow_init_teb32(tb, (u8 *)(u64)ut_wow_lo, (u8 *)(u64)ut_wow_hi, (u32)NTID(getpid()), ut->tid); u64 top64 = *(u64 *)(tb + 0x08); wow_init_cpu(tb, &top64, ut_wow_eip, ut_wow_eax, ut_wow_ebx, ut_wow_esp); *(u64 *)(tb + 0x08) = top64; ut_wow_ctx = 0; }

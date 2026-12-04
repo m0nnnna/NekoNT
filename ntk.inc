@@ -165,6 +165,7 @@ K(KeCancelTimer)(u8 *t) { int was = 0; for (int i = 0; i < 128; i++) if (ntk_tim
 extern char __executable_start, etext;
 struct nthread { pthread_t th; u8 *teb; u64 fs_base; u8 *ethread; u64 w32thread; u32 tid; void (*fn)(void); char name[24]; char sel; int park;
                  volatile int kw; int inpoll, efd, nw, wany, nfd; const void *w[64]; int fds[8]; };   /* ntk_sleep state */
+static void ntk_et_ident(u8 *et, u64 ntid);
 static void *ntk_salloc(u64 sz);   /* shared kernel-object allocation (kernel pool section below) */
 static pthread_mutex_t ntk_baton = PTHREAD_MUTEX_INITIALIZER;
 static struct nthread ntk_main_thread; static struct nthread *ntk_cur;
@@ -314,7 +315,7 @@ static void *ntk_thread_tramp(void *a)
     *(u64 *)(t + 0x30) = (u64)t; *(u64 *)(t + 0x60) = (u64)peb; *(u64 *)(t + 0x40) = NTID(getpid()); *(u64 *)(t + 0x48) = NTID(me->tid);
     *(u64 *)(t + 0x08) = (u64)sb + ssz; *(u64 *)(t + 0x10) = (u64)sb;
     *(u16 *)(t + 0x1258) = 0; *(u16 *)(t + 0x125a) = 522; *(u64 *)(t + 0x1260) = (u64)(t + 0x1268);
-    me->ethread = ntk_salloc(0x2000); *(u64 *)(t + 0x188) = (u64)me->ethread;
+    me->ethread = ntk_salloc(0x2000); *(u64 *)(t + 0x188) = (u64)me->ethread; ntk_et_ident(me->ethread, NTID(me->tid));
     syscall(SYS_arch_prctl, ARCH_SET_GS, t); syscall(SYS_arch_prctl, ARCH_GET_FS, &me->fs_base); teb = t; sud_selector = me->sel; nt_tmap_self((u64)t, 0);
     if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)&__executable_start, (unsigned long)((char *)&etext - (char *)&__executable_start), &sud_selector)) fprintf(stderr, "[ntk] SUD enable failed in thread: %s\n", strerror(errno));
     ntk_baton_acquire(me);
@@ -444,7 +445,25 @@ static void *ntk_make_stub(const char *name)
    process of a program tree maps the same bytes at the same address, which is the first step of one win32k session for all of them. A child
    inherits the memfd as NT_SESSION_FD. Without NT_SESSION the arena is private anonymous memory exactly as before. */
 #define KP_HDR 0x100000ull
-struct kphdr { u32 magic; volatile int alock; u8 *next; void *freel[64]; volatile int klock; struct klk locks[4096]; };
+#define KP_MODDATA (8ull << 24)   /* 8 module slots of 16 MB each follow the pool in the session file */
+#define KP_SECBASE (KPOOL_SIZE + KP_MODDATA)   /* then the section area: anonymous sections' bytes */
+#define KP_SECSIZE (4ull << 30)
+#define KP_SECVA   0x7ff200000000ull   /* the section area is mapped here in every process: kernel views of a section have the same address everywhere */
+#define KP_FVVA    0x7ff100000000ull   /* file-backed kernel views (fonts) */
+/* What the first process to bring up win32k publishes for the others (see ntk_publish_session / ntk_attach_session). */
+struct kreg {
+    volatile int w32state;   /* 0 nobody has started win32k, 1 one process is bringing it up, 2 it is up */
+    u64 ssdt, ssdt_limit, sspt; u8 callouts[0x100];
+    int nkm; struct { char name[64]; u64 base; } km[8];
+    int nnamed; u64 named[64];
+    u64 fb_addr; int fb_fd_num;
+    volatile u32 shinit[8];  /* per module slot: bit set once its writable sections were copied into the session file */
+    int nproc; struct { u64 ntid, ep; } proc[256];
+    int nthr; struct { u64 ntid, et; } thr[2048];
+    u64 secnext; int nsfree; struct { u64 off, size; } sfree[512];   /* section backing area: bump pointer and freed ranges */
+    int nfv; struct { char path[256]; u64 off, size, va; } fv[64]; u64 fvnext;   /* file-backed views win32k keeps in session space */
+};
+struct kphdr { u32 magic; volatile int alock; u8 *next; void *freel[64]; volatile int klock; struct klk locks[4096]; struct kreg reg; };
 static struct kphdr *kp_h;
 static u8 *kp_base;
 static int kp_in(const void *p) { return (u64)p >= KPOOL_BASE && (u64)p < KPOOL_BASE + KPOOL_SIZE; }
@@ -454,14 +473,39 @@ static void kp_map(void)
     if (shared) {
         const char *e = getenv("NT_SESSION_FD");
         if (e && (fd = atoi(e)) > 2 && lseek(fd, 0, SEEK_END) >= (off_t)KPOOL_SIZE) first = 0; else fd = -1;
-        if (fd < 0) { fd = (int)syscall(SYS_memfd_create, "nt-session", 0); if (fd < 0 || ftruncate(fd, KPOOL_SIZE)) { fprintf(stderr, "[ntk] cannot create the session arena\n"); _exit(96); } }
+        if (fd < 0) { fd = (int)syscall(SYS_memfd_create, "nt-session", 0); if (fd < 0 || ftruncate(fd, KP_SECBASE + KP_SECSIZE)) { fprintf(stderr, "[ntk] cannot create the session arena\n"); _exit(96); } }
     }
     kp_base = mmap((void *)KPOOL_BASE, KPOOL_SIZE, PROT_READ | PROT_WRITE, (shared ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS) | MAP_NORESERVE | MAP_FIXED_NOREPLACE, shared ? fd : -1, 0);
     if (kp_base != (u8 *)KPOOL_BASE) { fprintf(stderr, "[ntk] cannot reserve kernel pool arena\n"); _exit(96); }
     kp_h = (struct kphdr *)kp_base; kp_fd = shared ? fd : -1;
+    if (shared) { void *sv = mmap((void *)KP_SECVA, KP_SECSIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE | MAP_FIXED_NOREPLACE, fd, KP_SECBASE);
+        if (sv != (void *)KP_SECVA) { fprintf(stderr, "[ntk] cannot map the session section area\n"); _exit(96); } }
     if (first) { kp_h->magic = 0x4b50484b; kp_h->next = kp_base + KP_HDR; }
     if (shared) { ntk_locks = kp_h->locks; ntk_klock = &kp_h->klock; }
     if (shared) { char b[16]; snprintf(b, sizeof b, "%d", fd); setenv("NT_SESSION_FD", b, 1); if (getenv("NT_PROCLOG")) fprintf(stderr, "[session %d] %s the shared arena (fd %d)\n", (int)getpid(), first ? "created" : "joined", fd); }
+}
+/* identity of a process or thread, readable from any process: NT id, owning EPROCESS; tables in the session header */
+#define ET_PID 0x1000
+#define ET_TID 0x1008
+#define ET_EPROC 0x1010
+static void ntk_et_ident(u8 *et, u64 ntid)
+{
+    if (!et) return; *(u64 *)(et + ET_PID) = NTID(getpid()); *(u64 *)(et + ET_TID) = ntid; *(u64 *)(et + ET_EPROC) = (u64)ntk_eprocess;
+    if (kp_fd < 0 || !kp_h) return;
+    ntk_kl_acq(); struct kreg *r = &kp_h->reg; int i; for (i = 0; i < r->nthr && r->thr[i].ntid != ntid; i++) ; if (i < 2048) { r->thr[i].ntid = ntid; r->thr[i].et = (u64)et; if (i == r->nthr) r->nthr++; } ntk_kl_rel();
+}
+static void ntk_ep_ident(u8 *ep)
+{
+    if (!ep) return; *(u64 *)(ep + ET_PID) = NTID(getpid());
+    if (kp_fd < 0 || !kp_h) return;
+    ntk_kl_acq(); struct kreg *r = &kp_h->reg; int i; for (i = 0; i < r->nproc && r->proc[i].ntid != NTID(getpid()); i++) ; if (i < 256) { r->proc[i].ntid = NTID(getpid()); r->proc[i].ep = (u64)ep; if (i == r->nproc) r->nproc++; } ntk_kl_rel();
+}
+static u64 ntk_lookup_ident(int thread, u64 ntid)
+{
+    if (kp_fd < 0 || !kp_h) return 0; u64 r0 = 0; ntk_kl_acq(); struct kreg *r = &kp_h->reg;
+    if (thread) { for (int i = 0; i < r->nthr; i++) if (r->thr[i].ntid == ntid) r0 = r->thr[i].et; }
+    else for (int i = 0; i < r->nproc; i++) if (r->proc[i].ntid == ntid) r0 = r->proc[i].ep;
+    ntk_kl_rel(); return r0;
 }
 static void kp_lock(void) { while (__atomic_exchange_n(&kp_h->alock, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
 static void kp_unlock(void) { __atomic_store_n(&kp_h->alock, 0, __ATOMIC_RELEASE); }
@@ -544,16 +588,16 @@ K(PsGetThreadWin32Thread)(void *t) { struct nthread *n = NULL; if (t && t != ntk
 K(PsSetProcessWin32Process)(void *p, u64 w, u64 prev) { ntk_w32_process = w; return 0; }
 K(PsSetThreadWin32Thread)(void *t, u64 w, u64 prev) { ntk_w32_thread = w; if (t) *(u64 *)((u8 *)t + 0x1c8) = w; return 0; }
 K(IoGetCurrentProcess)(void) { return (u64)ntk_eprocess; }
-K(PsGetThreadProcess)(void *t) { return (u64)ntk_eprocess; }
+K(PsGetThreadProcess)(void *t) { return kp_fd >= 0 && t && *(u64 *)((u8 *)t + ET_EPROC) ? *(u64 *)((u8 *)t + ET_EPROC) : (u64)ntk_eprocess; }
 K(PsGetProcessPeb)(void *p) { return (u64)peb; }
 K(PsGetProcessPeb32)(void *p) { return wow64 ? (u64)peb32 : 0; }
 /* Non-NULL marks a WoW64 process. ntk_wow_pfn_init hides it during NtUserInitializeClientPfnArrays: the WoW64 app is also our only "csrss",
    so its (32-bit) user32 procs and module must become gpsi->apfnClient* / hModClient or win32k never registers the server classes (desktop, menu). */
 static int ntk_wow_pfn_init;
 K(PsGetProcessWow64Process)(void *p) { return wow64 && !ntk_wow_pfn_init ? (u64)peb32 : 0; }
-K(PsGetProcessId)(void *p) { return NTID(getpid()); }
-K(PsGetThreadId)(void *t) { u32 id; if (t && t != ntk_ethread && (id = ut_ntid_by_ethread(t, NULL))) return id; return ntk_cur_ntid(); }
-K(PsGetThreadProcessId)(void *t) { return NTID(getpid()); }
+K(PsGetProcessId)(void *p) { return kp_fd >= 0 && p && *(u64 *)((u8 *)p + ET_PID) ? *(u64 *)((u8 *)p + ET_PID) : NTID(getpid()); }
+K(PsGetThreadId)(void *t) { u32 id; if (t && t != ntk_ethread && (id = ut_ntid_by_ethread(t, NULL))) return id; if (kp_fd >= 0 && t && *(u64 *)((u8 *)t + ET_TID)) return *(u64 *)((u8 *)t + ET_TID); return ntk_cur_ntid(); }
+K(PsGetThreadProcessId)(void *t) { return kp_fd >= 0 && t && *(u64 *)((u8 *)t + ET_PID) ? *(u64 *)((u8 *)t + ET_PID) : NTID(getpid()); }
 K(PsGetProcessSessionId)(void *p) { return 1; }
 K(PsGetCurrentProcessSessionId)(void) { return 1; }
 K(ExGetPreviousMode)(void) { return 1; }
@@ -578,12 +622,28 @@ K(ExSystemTimeToLocalTime)(u64 *s, u64 *l) { *l = *s; return 0; }
 /* ---- sections (memfd-backed so kernel and user views alias) ----
    A section is freed when its last reference is dropped. A view stays mapped until it is unmapped, with or without the section.
    win32k makes one for every large bitmap, so keeping either grows a drawing program without limit. */
-struct ksec { u32 magic; int fd; u64 size; int filebacked, refs; };
+struct ksec { u32 magic; int fd; u64 size; int filebacked, refs; u64 off; int shared, fdpid; char path[256]; };
+/* section backing in a session: a range of the section area of the session file, same bytes and same kernel address in every process */
+static u64 ntk_sec_alloc(u64 sz)
+{
+    sz = (sz + 0xfff) & ~0xfffull; u64 off = ~0ull;
+    ntk_kl_acq(); struct kreg *r = &kp_h->reg;
+    for (int i = 0; i < r->nsfree; i++) if (r->sfree[i].size >= sz) { off = r->sfree[i].off; if (r->sfree[i].size == sz) r->sfree[i] = r->sfree[--r->nsfree]; else { r->sfree[i].off += sz; r->sfree[i].size -= sz; } break; }
+    if (off == ~0ull && r->secnext + sz <= KP_SECSIZE) { off = r->secnext; r->secnext += sz; }
+    ntk_kl_rel(); return off;
+}
+static void ntk_sec_free(u64 off, u64 sz)
+{
+    sz = (sz + 0xfff) & ~0xfffull; fallocate(kp_fd, 0x03 /* PUNCH_HOLE | KEEP_SIZE */, (off_t)(KP_SECBASE + off), (off_t)sz);
+    ntk_kl_acq(); struct kreg *r = &kp_h->reg; if (r->nsfree < 512) { r->sfree[r->nsfree].off = off; r->sfree[r->nsfree].size = sz; r->nsfree++; } ntk_kl_rel();
+}
 static void ntk_sec_ref(void *o, int by)
 {
     struct ksec *k = o;
     if (!k || k->magic != 0x4B534543 || (k->refs += by) > 0) return;
-    k->magic = 0; close(k->fd); free(k);
+    k->magic = 0;
+    if (k->shared) { if (!k->filebacked) ntk_sec_free(k->off, k->size); if (k->fd >= 0 && k->fdpid == getpid()) close(k->fd); kp_free(k); return; }
+    close(k->fd); free(k);
 }
 static int ut_ethread_ref(void *o, int by);   /* threads.inc */
 static void ntk_obj_ref(void *o, int by) { if (!ut_ethread_ref(o, by)) ntk_sec_ref(o, by); }   /* a thread's first: reading it as a section would not do */
@@ -600,6 +660,7 @@ static void ntk_view_add(u64 base, u64 size)
 }
 static u32 ntk_unmap_view(u64 base)
 {
+    if (kp_fd >= 0 && ((base >= KP_SECVA && base < KP_SECVA + KP_SECSIZE) || (base >= KP_FVVA && base < KP_FVVA + (1ull << 30)))) return 0;
     for (int i = ntk_nviews - 1; i >= 0; i--) if (ntk_views[i].base == base) {
         munmap((void *)base, ntk_views[i].size); ntk_views[i] = ntk_views[--ntk_nviews];
         resv_del(base); if (base < 0x100000000ull) low_freed(base);
@@ -609,23 +670,48 @@ static u32 ntk_unmap_view(u64 base)
 }
 K(MmCreateSection)(struct ksec **out, u32 acc, void *oa, i64p maxsz, u32 prot, u32 attr, u64 filehandle, u8 *fobj)
 {
-    struct ksec *k = calloc(1, sizeof *k); k->magic = 0x4B534543; k->refs = 1;
+    struct ksec *k = ntk_salloc(sizeof *k); k->magic = 0x4B534543; k->refs = 1; k->shared = kp_fd >= 0; k->fdpid = getpid();
     int ffd = -1;
     if (fobj && *(u32 *)fobj == 0x4B46494C) ffd = *(int *)(fobj + 8);
     else if (filehandle) { struct handle *fh = h_get(filehandle); if (fh && fh->fd >= 0) ffd = fh->fd; }
     if (ffd >= 0) {
-        struct stat st; fstat(ffd, &st); k->fd = dup(ffd); k->size = maxsz && *maxsz ? (u64)*maxsz : (u64)st.st_size; k->filebacked = 1; *out = k; return 0;
+        struct stat st; fstat(ffd, &st); k->fd = dup(ffd); k->size = maxsz && *maxsz ? (u64)*maxsz : (u64)st.st_size; k->filebacked = 1;
+        if (k->shared) { char lk[64]; snprintf(lk, sizeof lk, "/proc/self/fd/%d", ffd); ssize_t n = readlink(lk, k->path, sizeof k->path - 1); if (n > 0) k->path[n] = 0; }
+        *out = k; return 0;
     }
-    k->size = maxsz ? (u64)*maxsz : 0x1000; k->fd = memfd_create("ntsec", 0);
+    k->size = maxsz ? (u64)*maxsz : 0x1000;
+    if (k->shared) { k->fd = -1; k->off = ntk_sec_alloc(k->size); if (k->off == ~0ull) { kp_free(k); return ST_NO_MEMORY; } *out = k; return 0; }
+    k->fd = memfd_create("ntsec", 0);
     if (k->fd < 0 || ftruncate(k->fd, (k->size + 0xfff) & ~0xfffull)) { free(k); return ST_NO_MEMORY; }
     *out = k; return 0;
 }
-static u64 ntk_map_sec(struct ksec *k, u64 *pbase, u64 *psize, u64 off)
+static u64 ntk_map_sec(struct ksec *k, u64 *pbase, u64 *psize, u64 off, int kernel)
 {
     u64 sz = (psize && *psize ? *psize : k->size); sz = (sz + 0xfff) & ~0xfffull;
+    /* session, anonymous section: a kernel view is the section's own place in the shared area (same address in every process, nothing to map or
+       unmap); a user view maps its bytes from the session file wherever this process likes */
+    if (k->shared && !k->filebacked) {
+        if (kernel) { if (off + sz > ((k->size + 0xfff) & ~0xfffull)) return (u64)(u32)ST_NO_MEMORY; *pbase = KP_SECVA + k->off + off; if (psize) *psize = sz; return 0; }
+        void *m = wow64 ? low_mmap(sz, 0x80000000ull, PROT_READ | PROT_WRITE, MAP_SHARED, kp_fd, KP_SECBASE + k->off + off) : mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, kp_fd, KP_SECBASE + k->off + off);
+        if (m == MAP_FAILED) return (u64)(u32)ST_NO_MEMORY;
+        resv_add((u64)m, sz); ntk_view_add((u64)m, sz); *pbase = (u64)m; if (psize) *psize = sz; return 0;
+    }
+    /* session, file-backed section: a kernel view is placed at an address taken from a table in the session header, so that every process maps it
+       at the same place (win32k stores such pointers in shared memory) */
+    int ffd = k->fd; if (k->shared && k->fdpid != getpid()) ffd = open(k->path, O_RDONLY);
+    if (k->shared && kernel) {
+        struct kreg *r = &kp_h->reg; ntk_kl_acq(); u64 va = KP_FVVA + r->fvnext; int ix = r->nfv < 64 ? r->nfv++ : -1; if (ix >= 0) r->fvnext += (sz + 0xfffff) & ~0xfffffull;
+        if (ix >= 0) { snprintf(r->fv[ix].path, sizeof r->fv[ix].path, "%s", k->path); r->fv[ix].off = off; r->fv[ix].size = sz; r->fv[ix].va = va; } ntk_kl_rel();
+        if (ix < 0) return (u64)(u32)ST_NO_MEMORY;
+        void *m = mmap((void *)va, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED_NOREPLACE, ffd, off);
+        if (ffd != k->fd) close(ffd);
+        if (m != (void *)va) return (u64)(u32)ST_NO_MEMORY;
+        resv_add(va, sz); *pbase = va; if (psize) *psize = sz; return 0;
+    }
     /* WoW64: win32k hands these views (user heap, shared info) to 32-bit user32 via wow64win, which rejects pointers > 4GB */
     int fl = k->filebacked ? MAP_PRIVATE : MAP_SHARED;
-    void *m = wow64 ? low_mmap(sz, 0x80000000ull, PROT_READ | PROT_WRITE, fl, k->fd, off) : mmap(NULL, sz, PROT_READ | PROT_WRITE, fl, k->fd, off);
+    void *m = wow64 ? low_mmap(sz, 0x80000000ull, PROT_READ | PROT_WRITE, fl, ffd, off) : mmap(NULL, sz, PROT_READ | PROT_WRITE, fl, ffd, off);
+    if (ffd != k->fd) close(ffd);
     if (m == MAP_FAILED) return (u64)(u32)ST_NO_MEMORY;
     resv_add((u64)m, sz); ntk_view_add((u64)m, sz); *pbase = (u64)m; if (psize) *psize = sz; return 0;
 }
@@ -634,12 +720,14 @@ static u64 ntk_map_sec(struct ksec *k, u64 *pbase, u64 *psize, u64 off)
    the commit failed at random, the heap allocation with it, and the Teams threads that needed it ended */
 K(ZwAllocateVirtualMemory)(void *proc, u64 *base, u64 zb, u64 *size, u32 type, u32 prot) { u32 old = 0; return (u32)vm_op('A', base, size, type, prot, &old); }
 K(ZwFreeVirtualMemory)(void *proc, u64 *base, u64 *size, u32 type) { u32 old = 0; return (u32)vm_op('F', base, size, type, 0, &old); }
-K(MmMapViewInSessionSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0); }
-K(MmMapViewInSystemSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0); }
-K(MmMapViewOfSection)(struct ksec *k, void *proc, u64 *base, u64 zb, u64 commit, i64p off, u64 *size, u32 inh, u32 alloc, u32 prot) { u64 r = ntk_map_sec(k, base, size, off ? (u64)*off : 0); if (getenv("NT_MMLOG")) fprintf(stderr, "[ntk] MmMapViewOfSection k=%p size=%#lx -> %#lx\n", k, size ? *size : 0, r); return r; }
+K(MmMapViewInSessionSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0, 1); }
+K(MmMapViewInSystemSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0, 1); }
+K(MmMapViewOfSection)(struct ksec *k, void *proc, u64 *base, u64 zb, u64 commit, i64p off, u64 *size, u32 inh, u32 alloc, u32 prot) { u64 r = ntk_map_sec(k, base, size, off ? (u64)*off : 0, 0); if (getenv("NT_MMLOG")) fprintf(stderr, "[ntk] MmMapViewOfSection k=%p size=%#lx -> %#lx\n", k, size ? *size : 0, r); return r; }
 K(MmUnmapViewOfSection)(void *proc, void *base) { return ntk_unmap_view((u64)base); }
 K(MmUnmapViewInSessionSpace)(void *base) { return ntk_unmap_view((u64)base); }
 K(MmUnmapViewInSystemSpace)(void *base) { return ntk_unmap_view((u64)base); }
+/* the logon id of the token: always 0, which is the user LUID of the window station here (nothing ever calls NtUserSetWindowStationUser), so that every process is interactive on it (win32k compares LUIDs) */
+K(SeQueryAuthenticationIdToken)(void *tok, u32 *luid) { if (luid) { luid[0] = 0; luid[1] = 0; } return 0; }
 K(MmSecureVirtualMemory)(void *a, u64 s, u32 p) { return (u64)a ? (u64)a : 1; }
 K(MmUnsecureVirtualMemory)(void *h) { return 0; }
 
@@ -674,8 +762,8 @@ K(ObReferenceObjectByHandle)(u64 handle, u32 acc, u64 type, u32 mode, u64 *obj, 
     if (!hh) return ST_INVALID_HANDLE;
     if (hh == &htab[MAXH-1]) { *obj = (u64)ntk_eprocess; return 0; }
     if (hh == &htab[MAXH-2]) { *obj = (u64)ntk_ethread; ntk_obj_ref(ntk_ethread, 1); return 0; }
-    if (hh->type == H_FILE && hh->fd >= 0) { if (!hh->base) { hh->base = calloc(1, 0x100); *(u32 *)hh->base = 0x4B46494C; *(int *)(hh->base + 8) = dup(hh->fd); h_share(hh); } *obj = (u64)hh->base; return 0; }
-    if (hh->type == H_EVENT) { if (!hh->base) { hh->base = calloc(1, 64); hh->base[0] = hh->attrs == 1; *(u32 *)(hh->base + 4) = hh->signaled; hh->base[2] = 6; } *obj = (u64)hh->base; return 0; }
+    if (hh->type == H_FILE && hh->fd >= 0) { if (!hh->base) { hh->base = ntk_salloc(0x100); *(u32 *)hh->base = 0x4B46494C; *(int *)(hh->base + 8) = dup(hh->fd); h_share(hh); } *obj = (u64)hh->base; return 0; }
+    if (hh->type == H_EVENT) { if (!hh->base) { hh->base = ntk_salloc(64); hh->base[0] = hh->attrs == 1; *(u32 *)(hh->base + 4) = hh->signaled; hh->base[2] = 6; } *obj = (u64)hh->base; return 0; }
     if (hh->attrs == 0x4B4F && hh->base) { *obj = (u64)hh->base; ntk_obj_ref(hh->base, 1); return 0; }
     return ST_INVALID_HANDLE;
 }
@@ -701,6 +789,8 @@ K(ObOpenObjectByName)(struct objattr *oa, u64 type, u32 mode, void *state, u32 a
         }
     }
     for (int i = 0; i < ntk_nnamed; i++) if (!strcasecmp(ntk_named[i]->name, n)) { *handle = I2H(ntk_handle_for(ntk_named[i], (u64)(ntk_named[i] + 1))); return 0; }
+    if (kp_fd >= 0 && strchr(n, '\\')) { const char *leaf = strrchr(n, '\\') + 1;   /* a session-relative path (\Sessions\1\Windows\WindowStations\WinSta0): the named objects here are kept by leaf name */
+        for (int i = 0; i < ntk_nnamed; i++) if (!strcasecmp(ntk_named[i]->name, leaf)) { *handle = I2H(ntk_handle_for(ntk_named[i], (u64)(ntk_named[i] + 1))); return 0; } }
     if (trace) fprintf(stderr, "[ntk] ObOpenObjectByName: '%s' not found\n", n);
     return ST_NOT_FOUND;
 }
@@ -710,12 +800,13 @@ K(ObSetHandleAttributes)(void) { return 0; }
 K(ObFindHandleForObject)(void) { return ST_NOT_FOUND; }
 K(PsSetProcessWindowStation)(u8 *proc, u64 h) { if (trace) fprintf(stderr, "[ntk] PsSetProcessWindowStation(%p, %#lx) eproc=%p\n", proc, h, ntk_eprocess); *(u64 *)(proc + 0x2C8) = h; return 0; }     /* EPROCESS.Win32WindowStation (amd64 offset 0x2C8 found by scanning win32k.sys for IoGetCurrentProcess()->field loads; the 0x2B8 asserted in ndk/pstypes.h is the ARM64 layout) */
 K(PsGetProcessWin32WindowStation)(u8 *proc) { return *(u64 *)(proc + 0x2C8); }
-K(PsLookupProcessByProcessId)(u64 pid, u64 *proc) { *proc = (u64)ntk_eprocess; return 0; }
+K(PsLookupProcessByProcessId)(u64 pid, u64 *proc) { if (kp_fd >= 0 && pid != NTID(getpid())) { u64 ep = ntk_lookup_ident(0, pid); if (ep) { *proc = ep; return 0; } *proc = 0; return 0xC000000B; } *proc = (u64)ntk_eprocess; return 0; }
 K(PsLookupThreadByThreadId)(u64 tid, u64 *th)
 {
     /* referenced for the caller, which lets go with ObDereferenceObject */
     if ((u32)tid == (u32)ntk_cur_ntid()) { *th = (u64)ntk_ethread; ntk_obj_ref(ntk_ethread, 1); return 0; }
     struct nthread *n = ut_nth_by_ntid((u32)tid); if (n && n->ethread) { *th = (u64)n->ethread; ntk_obj_ref(n->ethread, 1); return 0; }
+    { u64 et = ntk_lookup_ident(1, tid); if (et) { *th = et; return 0; } }
     *th = 0; return 0xC000000B;   /* STATUS_INVALID_CID */
 }
 static u8 ntk_token[0x400];
@@ -746,12 +837,19 @@ static void ntk_cur_bump(void) { u32 *h = (u32 *)(ntk_fb + NTK_CUR_OFF); h[0] = 
 static u8 ntk_video_dev[0x200], ntk_video_file[0x100];
 struct kirp { u32 magic; u32 ioctl; u8 *in; u32 inlen; u8 *out; u32 outlen; u64 *iosb; u8 *event; };
 static void ntk_spawn_viewer(void);
+#define NTK_FB_ADDR 0x7ff4c0000000ull
 static void ntk_fb_init(void)
 {
     if (ntk_fb) return;
     ntk_screen_cfg();
     ntk_fb_fd = memfd_create("ntfb", 0); ftruncate(ntk_fb_fd, NTK_FB_TOTAL);
-    ntk_fb = mmap(NULL, NTK_FB_TOTAL, PROT_READ | PROT_WRITE, MAP_SHARED, ntk_fb_fd, 0); resv_add((u64)ntk_fb, NTK_FB_TOTAL);
+    if (kp_fd >= 0) {   /* session: every process maps the one framebuffer at the same address (win32k's display driver keeps pointers into it) */
+        ntk_fb = mmap((void *)NTK_FB_ADDR, NTK_FB_TOTAL, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, ntk_fb_fd, 0);
+        if (ntk_fb != (u8 *)NTK_FB_ADDR) { fprintf(stderr, "[session] cannot map the framebuffer at %#lx\n", (unsigned long)NTK_FB_ADDR); _exit(97); }
+        kp_h->reg.fb_addr = NTK_FB_ADDR; kp_h->reg.fb_fd_num = ntk_fb_fd; { char b[16]; snprintf(b, sizeof b, "%d", ntk_fb_fd); setenv("NT_SESSION_FBFD", b, 1); }
+    } else
+    ntk_fb = mmap(NULL, NTK_FB_TOTAL, PROT_READ | PROT_WRITE, MAP_SHARED, ntk_fb_fd, 0);
+    resv_add((u64)ntk_fb, NTK_FB_TOTAL);
     /* left zero (memfd pages stay unallocated: 33 MB per process at 4K, and most processes - launcher, content - never draw); NT_FBINIT
        fills 0x90 to show what was never drawn */
     if (getenv("NT_FBINIT")) memset(ntk_fb, 0x90, (size_t)FB_W * FB_H * 4);
@@ -1284,7 +1382,7 @@ static const struct kfn kfns[] = {
     { "ExAcquireResourceExclusiveLite", (void *)k_LockXTry }, { "ExEnterCriticalRegionAndAcquireResourceExclusive", (void *)k_LockX },
     { "ExEnterCriticalRegionAndAcquireResourceShared", (void *)k_LockS }, { "ExIsResourceAcquiredExclusiveLite", (void *)k_IsOwnedX },
     { "ExAcquireRundownProtection", (void *)k_One }, { "KeIsAttachedProcess", (void *)k_Nop },
-    KF(ZwAllocateVirtualMemory), KF(ZwFreeVirtualMemory), KF(MmCreateSection), KF(MmMapViewInSessionSpace), KF(MmMapViewInSystemSpace), KF(MmMapViewOfSection), KF(MmUnmapViewOfSection), KF(MmUnmapViewInSessionSpace), KF(MmUnmapViewInSystemSpace),
+    KF(ZwAllocateVirtualMemory), KF(ZwFreeVirtualMemory), KF(SeQueryAuthenticationIdToken), KF(MmCreateSection), KF(MmMapViewInSessionSpace), KF(MmMapViewInSystemSpace), KF(MmMapViewOfSection), KF(MmUnmapViewOfSection), KF(MmUnmapViewInSessionSpace), KF(MmUnmapViewInSystemSpace),
     KF(MmSecureVirtualMemory), KF(MmUnsecureVirtualMemory), KF(ObCreateObject), KF(ObInsertObject), KF(ObReferenceObjectByHandle),
     KF(ObReferenceObjectByPointer), KF(ObOpenObjectByPointer), KF(ObOpenObjectByName), KF(ObCloseHandle), KF(ObGetObjectType),
     KF(ObSetHandleAttributes), KF(ObFindHandleForObject), KF(PsLookupProcessByProcessId), KF(PsLookupThreadByThreadId),
@@ -1383,14 +1481,40 @@ static int ntk_bp_trap(greg_t *r, int si_code)
     return 0;
 }
 
+/* a session shares each kernel module's writable sections: the first process to load the module copies its bytes into the session file, every
+   process then maps that file over the sections (same module base everywhere, see ntk_reg_base) */
+static u64 ntk_reg_base(const char *name)
+{
+    if (kp_fd < 0 || !kp_h || kp_h->reg.w32state < 2) return 0;
+    for (int i = 0; i < kp_h->reg.nkm; i++) if (!strcasecmp(kp_h->reg.km[i].name, name)) return kp_h->reg.km[i].base;
+    return 0;
+}
+static void ntk_share_data(const char *name, u8 *m)
+{
+    if (kp_fd < 0 || !kp_h) return;
+    int slot = (int)(((u64)m - 0x7ff500000000ull) >> 24); if (slot < 0 || slot >= 8) { fprintf(stderr, "[session] %s base %p is outside the module slots\n", name, m); return; }
+    u32 pe = *(u32 *)(m + 0x3c); u16 nsec = *(u16 *)(m + pe + 6), osz = *(u16 *)(m + pe + 20); u8 *sec = m + pe + 24 + osz;
+    int init = !(__atomic_fetch_or(&kp_h->reg.shinit[slot], 1u, __ATOMIC_ACQ_REL) & 1);
+    for (int i = 0; i < nsec; i++, sec += 40) {
+        u32 vsz = *(u32 *)(sec + 8), va = *(u32 *)(sec + 12), rsz = *(u32 *)(sec + 16), chars = *(u32 *)(sec + 36);
+        if (!(chars & 0x80000000u) || (chars & 0x20000000u)) continue;   /* writable data only: code stays private (it is identical) */
+        u64 len = ((vsz > rsz ? vsz : rsz) + 0xfff) & ~0xfffull; if (!len) continue;
+        void *tmp = NULL; if (init) { tmp = malloc(len); memcpy(tmp, m + va, len); }
+        off_t off = (off_t)(KPOOL_SIZE + ((u64)slot << 24) + va);
+        void *r = mmap(m + va, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, kp_fd, off);
+        if (r == MAP_FAILED) { fprintf(stderr, "[session] cannot share %s section %d: %s\n", name, i, strerror(errno)); free(tmp); continue; }
+        if (init) { memcpy(m + va, tmp, len); free(tmp); }
+        if (getenv("NT_PROCLOG")) fprintf(stderr, "[session %d] %s: section at +%#x (%#lx bytes) %s\n", (int)getpid(), name, va, (unsigned long)len, init ? "copied into the session" : "mapped from the session");
+    }
+}
 static u8 *ntk_load(const char *sysname, int force)
 {
     char path[1100]; snprintf(path, sizeof path, "c:\\windows\\system32\\%s", sysname);
     char hp[1100]; if (nt_to_host(path, hp, sizeof hp)) snprintf(path, sizeof path, "c:\\windows\\system32\\drivers\\%s", sysname);
     if (nt_to_host(path, hp, sizeof hp)) { fprintf(stderr, "[ntk] cannot find %s in sysroot\n", sysname); return NULL; }
     int fd = open(hp, O_RDONLY); struct pe pe;
-    static u64 nextbase = 0x7ff500000000ull;
-    u8 *m = map_image(fd, &pe, nextbase); nextbase += 0x1000000;
+    static u64 nextbase = 0x7ff500000000ull; u64 want = ntk_reg_base(sysname); if (!want) want = nextbase;
+    u8 *m = map_image(fd, &pe, want); if (want >= nextbase) nextbase = want + 0x1000000;
     if (!m) { fprintf(stderr, "[ntk] map failed for %s\n", sysname); return NULL; }
     struct kmod *km = &kmods[nkmods++]; snprintf(km->name, sizeof km->name, "%s", sysname); km->base = m; km->pe = pe;
     mod_note((u64)m, pe.size, sysname);
@@ -1398,6 +1522,7 @@ static u8 *ntk_load(const char *sysname, int force)
       if (prva && raf) { ((u64 MS (*)(void *, u32, u64))raf)(m + prva, psz / 12, (u64)m); } }
     { int npatch = 0; for (u64 o = 0; o + 8 <= pe.size; o++) { u32 hi = *(u32 *)(m + o + 4), lo = *(u32 *)(m + o); if (hi == 0xfffff780u && lo < 0x1000) { *(u64 *)(m + o) = 0x7ffe0000ull + lo; npatch++; o += 7; } }
       if (npatch) fprintf(stderr, "[ntk] patched %d kernel shared-data references in %s\n", npatch, sysname); }
+    ntk_share_data(sysname, m);
     /* resolve imports */
     u8 *opt = m + *(u32 *)(m + 0x3c) + 24; u32 irva = *(u32 *)(opt + 112 + 8);
     int nres = 0, nstub0 = ntk_nstubs;
@@ -1434,8 +1559,10 @@ static kfn16_t ntk_fn(const char *name)
 /* Seamless mode: publish the visible top-level windows (rect, style, owner, title) into the memfd for ntview-wl, which shows each as its
    own host toplevel cropped from the framebuffer, and apply its window-management requests (ntk_ctlq). Main thread, outermost syscall only. */
 static u64 ntk_hdesk;
+static int ntk_attach;   /* this process joined a win32k another process brought up (session): it neither presents nor lists windows */
 static void ntk_winlist_update(void)
 {
+    if (ntk_attach) return;
     static i64 last; i64 n = ntk_now100(); if (n - last < 400000) return; last = n;
     if (!ntk_fb || !ntk_hdesk) return;
     /* NT_RESIZE_TEST=WxH[@sec]: internal host-resize test (no host input): after sec (default 20) s, queue a type 21 record (NT client := WxH)
@@ -1539,6 +1666,7 @@ static u64 ntk_mkname(struct objattr *oa, struct ustr *us, u16 *buf, const char 
     us->len = n * 2; us->max = n * 2 + 2; us->buf = buf; memset(oa, 0, sizeof *oa); oa->len = 0x30; oa->root = root; oa->name = us; oa->attrs = 0x40; return 0;
 }
 static u64 ntk_hwinsta;
+static void ntk_publish_session(void);
 static void ntk_session_setup(void)
 {
     struct objattr oa; struct ustr us; static u16 b1[64], b2[64];
@@ -1574,6 +1702,7 @@ static void ntk_session_setup(void)
           u32 MS (*graphics_check)(u32) = (void *)(w + ntk_syms.graphics_check);
           enter_excl(); u32 ready = graphics_check(1); leave(); fprintf(stderr, "[ntk] display set up -> %u\n", ready); } }
     ntk_app_draws = 0;   /* DCs that user32's callbacks asked for during the setup are not the program drawing */
+    ntk_publish_session();
 }
 static int ntk_booted;
 static void ntk_boot(void)
@@ -1583,13 +1712,38 @@ static void ntk_boot(void)
     /* EPROCESS.Peb (+0x2e0 in the pinned LiberNT release; recheck when the pin moves): its win32k reads
        PsGetCurrentProcess()->Peb->ProcessParameters when it places a top-level window (IntFixWindowCoordinates) */
     *(u64 *)((u8 *)ntk_eprocess + 0x2e0) = (u64)peb;
-    ntk_ethread = ntk_salloc(0x2000); *(u64 *)(teb + 0x188) = (u64)ntk_ethread; ntk_threads_register_main();
+    ntk_ethread = ntk_salloc(0x2000); *(u64 *)(teb + 0x188) = (u64)ntk_ethread; ntk_et_ident(ntk_ethread, ntk_cur_ntid()); ntk_ep_ident(ntk_eprocess); ntk_threads_register_main();
     { char list[1200], image[1200], why[6000];
       snprintf(list, sizeof list, "%s/win32k.syms", sysroot);
       if (nt_to_host("c:\\windows\\system32\\win32k.sys", image, sizeof image)) { fprintf(stderr, "[ntk] cannot find win32k.sys in sysroot\n"); ntk_booted = -1; return; }
       if (w32k_syms_load(list, image, &ntk_syms, why, sizeof why)) { fprintf(stderr, "[ntk] %s\n", why); ntk_booted = -1; return; } }
+    if (kp_fd >= 0) {   /* the first process that needs win32k brings it up, the others attach to it */
+        int exp = 0;
+        if (!__atomic_compare_exchange_n(&kp_h->reg.w32state, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            for (int w = 0; w < 6000 && __atomic_load_n(&kp_h->reg.w32state, __ATOMIC_ACQUIRE) != 2; w++) usleep(10000);
+            if (kp_h->reg.w32state != 2) { fprintf(stderr, "[session] win32k never came up in the process that started it\n"); ntk_booted = -1; return; }
+            ntk_attach = 1;
+        }
+    }
     ntk_init_dbg(); w32k_img = ntk_load("win32k.sys", 1);
     if (!w32k_img) return;
+    if (ntk_attach) {   /* the same modules at the same addresses, and the registrations DriverEntry made in the first process */
+        struct kreg *r = &kp_h->reg;
+        for (int k = 0; k < r->nkm; k++) { int have = 0; for (int j = 0; j < nkmods; j++) if (!strcasecmp(kmods[j].name, r->km[k].name)) have = 1; if (!have) ntk_load(r->km[k].name, 0); }
+        ntk_ssdt = (u64 *)r->ssdt; ntk_ssdt_limit = (u32)r->ssdt_limit; ntk_sspt = (u8 *)r->sspt; ntk_callouts = r->callouts;
+        ntk_nnamed = r->nnamed; for (int k = 0; k < r->nnamed; k++) ntk_named[k] = (struct kobj *)r->named[k];
+        for (int k = 0; k < r->nfv; k++) { int fd = open(r->fv[k].path, O_RDONLY); void *m = fd >= 0 ? mmap((void *)r->fv[k].va, r->fv[k].size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED_NOREPLACE, fd, r->fv[k].off) : MAP_FAILED;
+            if (fd >= 0) close(fd); if (m != (void *)r->fv[k].va) fprintf(stderr, "[session] cannot map the session view of %s\n", r->fv[k].path); else resv_add(r->fv[k].va, r->fv[k].size); }
+        ntk_fb_fd = atoi(getenv("NT_SESSION_FBFD") ? getenv("NT_SESSION_FBFD") : "-1");
+        if (ntk_fb_fd > 2 && r->fb_addr) { ntk_fb = mmap((void *)r->fb_addr, NTK_FB_TOTAL, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, ntk_fb_fd, 0);
+            if (ntk_fb != (u8 *)r->fb_addr) { fprintf(stderr, "[session] cannot map the session framebuffer\n"); ntk_booted = -1; return; }
+            resv_add((u64)ntk_fb, NTK_FB_TOTAL); ntk_pubgen = (u32 *)(ntk_fb + NTK_CUR_OFF) + 7; }
+        fprintf(stderr, "[ntk] attached to the session's win32k (%d modules, ssdt %p)\n", r->nkm, (void *)ntk_ssdt);
+        void **co = (void **)ntk_callouts; NTSTATUS MS (*pc)(void *, u8) = co[0]; NTSTATUS MS (*tc)(void *, u32) = co[1]; NTSTATUS st;
+        if (pc) { st = pc(ntk_eprocess, 1); fprintf(stderr, "[ntk] process callout -> %#x (w32process=%#lx)\n", (u32)st, ntk_w32_process); }
+        if (tc) { st = tc(ntk_ethread, 0); fprintf(stderr, "[ntk] thread callout -> %#x (w32thread=%#lx)\n", (u32)st, ntk_w32_thread); }
+        return;
+    }
     if (getenv("NT_LISTSTUBS")) ntk_list_stubs();
     u8 *opt = w32k_img + *(u32 *)(w32k_img + 0x3c) + 24; u32 ep = *(u32 *)(opt + 16);
     struct ustr regpath; static u16 rp[64]; const char *rps = "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Win32k"; int n = strlen(rps); for (int i = 0; i < n; i++) rp[i] = rps[i];
@@ -1609,9 +1763,36 @@ static void ntk_boot(void)
 
 }
 static int ntk_session_done;
+/* the process that brought win32k up tells the others where everything is, then opens the door */
+static void ntk_publish_session(void)
+{
+    if (kp_fd < 0 || ntk_attach) return;
+    struct kreg *r = &kp_h->reg;
+    r->ssdt = (u64)ntk_ssdt; r->ssdt_limit = ntk_ssdt_limit; r->sspt = (u64)ntk_sspt; if (ntk_callouts) memcpy(r->callouts, ntk_callouts, 0x100);
+    r->nkm = nkmods; for (int i = 0; i < nkmods && i < 8; i++) { snprintf(r->km[i].name, sizeof r->km[i].name, "%s", kmods[i].name); r->km[i].base = (u64)kmods[i].base; }
+    r->nnamed = ntk_nnamed; for (int i = 0; i < ntk_nnamed; i++) r->named[i] = (u64)ntk_named[i];
+    __atomic_store_n(&r->w32state, 2, __ATOMIC_RELEASE);
+    fprintf(stderr, "[session] win32k published for other processes (%d modules, %d named objects)\n", r->nkm, r->nnamed);
+}
+/* a process joining the session: the window station and desktop exist, open them */
+static void ntk_session_attach_setup(void)
+{
+    struct objattr oa; struct ustr us; static u16 b1[64], b2[64];
+    ntk_mkname(&oa, &us, b1, "WinSta0", 0);
+    ntk_hwinsta = ntk_call("NtUserOpenWindowStation", 2, (u64)&oa, 0xF037F, 0, 0, 0, 0);
+    fprintf(stderr, "[ntk] NtUserOpenWindowStation -> %#lx\n", ntk_hwinsta);
+    if (!ntk_hwinsta || (ntk_hwinsta & 0xC0000000) == 0xC0000000) return;
+    u64 ok = ntk_call("NtUserSetProcessWindowStation", 1, ntk_hwinsta, 0, 0, 0, 0, 0); fprintf(stderr, "[ntk] NtUserSetProcessWindowStation -> %#lx\n", ok);
+    ntk_mkname(&oa, &us, b2, "Default", ntk_hwinsta);
+    ntk_hdesk = ntk_call("NtUserOpenDesktop", 3, (u64)&oa, 0, 0xF01FF, 0, 0, 0); fprintf(stderr, "[ntk] NtUserOpenDesktop -> %#lx\n", ntk_hdesk);
+    if (!ntk_hdesk) return;
+    ok = ntk_call("NtUserSetThreadDesktop", 1, ntk_hdesk, 0, 0, 0, 0, 0); fprintf(stderr, "[ntk] NtUserSetThreadDesktop -> %#lx\n", ok);
+    ntk_present_ok = 1; ntk_app_draws = 0;
+}
 static void ntk_session_start(void)
 {
     ntk_session_done = 1;
+    if (ntk_attach) { ntk_session_attach_setup(); return; }
     if (getenv("NT_W32K_SESSION")) {
         for (u32 id = 0x1000; id < 0x1000 + ntk_ssdt_limit && id < 8192; id++) if (sysnames[id] && !strcmp(sysnames[id], "NtUserInitialize")) {
             typedef u64 MS (*f3)(u64, u64, u64);

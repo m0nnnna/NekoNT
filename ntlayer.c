@@ -1226,7 +1226,7 @@ static int spawn_child(const char *img, const u8 *params_in, u32 plen, const u8 
         { int cs = fcntl(sp[1], F_DUPFD, 200), cf = fcntl(fp[1], F_DUPFD, 200); int tmp[3]; for (int i = 0; i < 3; i++) tmp[i] = sfd[i] >= 0 ? fcntl(sfd[i], F_DUPFD, 200) : -1;
           for (int i = 0; i < 3; i++) if (tmp[i] >= 0) dup2(tmp[i], i); dup2(cs, 100); dup2(cf, 101);
           for (int i = 0; i < 3; i++) if (tmp[i] >= 0) close(tmp[i]); close(cs); close(cf); }
-        { static char lst[32768]; int ln = 0; lst[0] = 0; static int kf[1024]; int nk = 0; kf[nk++] = 100; kf[nk++] = 101; if (kp_fd > 2) kf[nk++] = kp_fd;
+        { static char lst[32768]; int ln = 0; lst[0] = 0; static int kf[1024]; int nk = 0; kf[nk++] = 100; kf[nk++] = 101; if (kp_fd > 2) kf[nk++] = kp_fd; { const char *fe = getenv("NT_SESSION_FBFD"); if (fe && atoi(fe) > 2) kf[nk++] = atoi(fe); }
           /* an inheritable real handle to ourselves has no host fd: send our pid in the size field, the child makes a handle to its parent */
           if (spawn_inherit_all) H_EACH(i, 4) if (i < INJ_BASE && htab[i].type == H_PROCESS && htab[i].inherit && htab[i].pid == getppid() && ln < (int)sizeof lst - 128)
               ln += snprintf(lst + ln, sizeof lst - ln, "%d:-1:%d:%d:0:0:0:0:0,", i, H_PROCESS, (int)getppid());

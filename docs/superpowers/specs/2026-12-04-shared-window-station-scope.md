@@ -158,3 +158,39 @@ Still to do, in this order (each found by reading the code, not yet tried):
 
 Test after 6 (the real spike goal): `xw.exe` process B sees `IsWindow=1`, a real thread id and process id, and
 `SetParent` succeeds; then post a message from B and see it arrive in A's window procedure.
+
+### Update: steps 4-8 built (same branch)
+
+A second process now attaches to the first process's win32k instead of starting its own (`NT_SESSION=1`). Test
+`xw.exe` (window in process A; child B calls `IsWindow` and `GetWindowThreadProcessId` on it): B gets
+`IsWindow=1` and A's real process and thread id, where before it got 0, 0, 0.
+
+What was added:
+- Session registry in the arena header (`struct kreg`): win32k state flag (0/1/2, compare-and-swap, so the first
+  process that needs win32k brings it up), service table, callout table, module list with bases, named objects,
+  framebuffer address, a process and thread identity table, section allocator state.
+- `ntk_share_data`: each kernel module's writable sections are copied into the session file by the first loader and
+  mapped from it by every process; modules load at the registry's addresses.
+- Attach path (`ntk_boot`, `ntk_session_start`): load the same modules, replay the registrations, skip DriverEntry and
+  display setup, run the process and thread callouts, open `WinSta0`/`Default` by name, map the session framebuffer
+  at its fixed address (`NTK_FB_ADDR`); the attached process neither presents nor publishes the window list.
+- Identity: EPROCESS/ETHREAD carry pid/tid/eprocess at +0x1000/+0x1008/+0x1010; `PsGetProcessId`,
+  `PsGetThreadId`, `PsGetThreadProcessId`, `PsGetThreadProcess`, `PsLookupProcessByProcessId`,
+  `PsLookupThreadByThreadId` read them; user-thread ETHREADs are allocated in the arena.
+- Sections: anonymous sections live in a 4 GB section area of the session file mapped at `KP_SECVA` in every process, so
+  kernel (session/system space) views have the same address everywhere and user views map the same bytes; freed ranges
+  are punched out and reused. File-backed kernel views get fixed addresses from a table (`reg.fv`) that attaching
+  processes replay. KEVENT and FILE_OBJECT blocks that win32k keeps pointers to come from the arena.
+- Kernel LUID: `SeQueryAuthenticationIdToken` answers 0 (the window station user LUID is 0 here), so a second
+  process is interactive on WinSta0.
+- Object lookup by session-relative path (`\Sessions\1\Windows\WindowStations\WinSta0`) falls back to the leaf name.
+
+Open at this point (found by running the test):
+- B crashes in `CreateWindowA` (even for its own window): an access violation in ntdll's activation-context code
+  (`RtlDeactivateActivationContextUnsafeFast`) on a pointer in A's address space, while win32k is inside the call.
+  Most likely a window or class field that win32k stores as a user-space pointer of the creating process (the window's
+  `pActCtx`, the client delta of the desktop heap, or a client-side callback table entry) and that B reads with A's
+  value. Next: print `ClientInfo.ulClientDelta`, `CallbackWnd.pActCtx` and the desktop heap mappings in B.
+- Still not done: `KeAttachProcess` sites (step 10), process exit cleanup (step 11), robust handling when the process that
+  started win32k exits (its timers, input threads and display claim go with it), one shared presenter for windows
+  of all processes.
