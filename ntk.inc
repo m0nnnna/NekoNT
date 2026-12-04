@@ -425,22 +425,47 @@ static void *ntk_make_stub(const char *name)
 #define KPOOL_BASE  0x7ff800000000ull
 #define KPOOL_SIZE  (16ull << 30)
 #define KPOOL_PROBE 0x7ff7ffff0000ull
-static u8 *kp_base, *kp_next; static void *kp_freel[64];
+/* The arena starts with a header (allocator state, so that it can be shared). With NT_SESSION=1 the arena is a MAP_SHARED memfd: every
+   process of a program tree maps the same bytes at the same address, which is the first step of one win32k session for all of them. A child
+   inherits the memfd as NT_SESSION_FD. Without NT_SESSION the arena is private anonymous memory exactly as before. */
+#define KP_HDR 0x100000ull
+struct kphdr { u32 magic; volatile int alock; u8 *next; void *freel[64]; };
+static struct kphdr *kp_h;
+static u8 *kp_base;
 static int kp_in(const void *p) { return (u64)p >= KPOOL_BASE && (u64)p < KPOOL_BASE + KPOOL_SIZE; }
+static void kp_map(void)
+{
+    int shared = getenv("NT_SESSION") != NULL, fd = -1, first = 1;
+    if (shared) {
+        const char *e = getenv("NT_SESSION_FD");
+        if (e && (fd = atoi(e)) > 2 && lseek(fd, 0, SEEK_END) >= (off_t)KPOOL_SIZE) first = 0; else fd = -1;
+        if (fd < 0) { fd = (int)syscall(SYS_memfd_create, "nt-session", 0); if (fd < 0 || ftruncate(fd, KPOOL_SIZE)) { fprintf(stderr, "[ntk] cannot create the session arena\n"); _exit(96); } }
+    }
+    kp_base = mmap((void *)KPOOL_BASE, KPOOL_SIZE, PROT_READ | PROT_WRITE, (shared ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS) | MAP_NORESERVE | MAP_FIXED_NOREPLACE, shared ? fd : -1, 0);
+    if (kp_base != (u8 *)KPOOL_BASE) { fprintf(stderr, "[ntk] cannot reserve kernel pool arena\n"); _exit(96); }
+    kp_h = (struct kphdr *)kp_base; kp_fd = shared ? fd : -1;
+    if (first) { kp_h->magic = 0x4b50484b; kp_h->next = kp_base + KP_HDR; }
+    if (shared) { char b[16]; snprintf(b, sizeof b, "%d", fd); setenv("NT_SESSION_FD", b, 1); if (getenv("NT_PROCLOG")) fprintf(stderr, "[session %d] %s the shared arena (fd %d)\n", (int)getpid(), first ? "created" : "joined", fd); }
+}
+static void kp_lock(void) { while (__atomic_exchange_n(&kp_h->alock, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
+static void kp_unlock(void) { __atomic_store_n(&kp_h->alock, 0, __ATOMIC_RELEASE); }
 static void *kp_alloc(u64 sz)
 {
-    if (!kp_base) { kp_base = mmap((void *)KPOOL_BASE, KPOOL_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0); if (kp_base != (u8 *)KPOOL_BASE) { fprintf(stderr, "[ntk] cannot reserve kernel pool arena\n"); _exit(96); } kp_next = kp_base; }
+    if (!kp_base) kp_map();
     int cls = 5; while (((u64)1 << cls) < sz + 16) cls++;
-    u8 *b;
-    if (kp_freel[cls]) { b = kp_freel[cls]; kp_freel[cls] = *(void **)(b + 16); memset(b + 16, 0, sz); }
-    else { b = kp_next; kp_next += (u64)1 << cls; }
+    u8 *b; int fresh = 0;
+    kp_lock();
+    if (kp_h->freel[cls]) { b = kp_h->freel[cls]; kp_h->freel[cls] = *(void **)(b + 16); }
+    else { b = kp_h->next; kp_h->next += (u64)1 << cls; fresh = 1; }
+    kp_unlock();
+    if (!fresh) memset(b + 16, 0, sz);
     *(u64 *)b = cls; return b + 16;
 }
 static void kp_free(void *p)
 {
     if (!p) return; if (!kp_in(p)) { free(p); return; }
-    u8 *b = (u8 *)p - 16; int cls = (int)*(u64 *)b; if (cls >= 17) madvise(b, (u64)1 << cls, MADV_DONTNEED);
-    *(void **)p = kp_freel[cls]; kp_freel[cls] = b;
+    u8 *b = (u8 *)p - 16; int cls = (int)*(u64 *)b; if (cls >= 17 && kp_fd < 0) madvise(b, (u64)1 << cls, MADV_DONTNEED);
+    kp_lock(); *(void **)p = kp_h->freel[cls]; kp_h->freel[cls] = b; kp_unlock();
 }
 K(ExAllocatePool)(u32 t, u64 sz) { return (u64)kp_alloc(sz ? sz : 1); }
 static void ntk_pdev_note(void *p, int add);

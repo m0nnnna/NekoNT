@@ -1200,6 +1200,7 @@ static int cef_dir_has_libcef(const char *d, const char *stem)
 }
 
 #include "vkd_select.inc"
+static int kp_fd = -1;   /* the shared session arena's memfd (ntk.inc), kept across spawn */
 static int spawn_child(const char *img, const u8 *params_in, u32 plen, const u8 *envp, u32 envsz, struct hello_msg *hello, int *ctl_out, pid_t *pid_out, const int *stdfd)
 {
     /* Inherited stdio: the parent's StandardInput/Output/Error handles (files, ttys, anonymous pipes) become the child's fds 0/1/2 and the
@@ -1225,7 +1226,7 @@ static int spawn_child(const char *img, const u8 *params_in, u32 plen, const u8 
         { int cs = fcntl(sp[1], F_DUPFD, 200), cf = fcntl(fp[1], F_DUPFD, 200); int tmp[3]; for (int i = 0; i < 3; i++) tmp[i] = sfd[i] >= 0 ? fcntl(sfd[i], F_DUPFD, 200) : -1;
           for (int i = 0; i < 3; i++) if (tmp[i] >= 0) dup2(tmp[i], i); dup2(cs, 100); dup2(cf, 101);
           for (int i = 0; i < 3; i++) if (tmp[i] >= 0) close(tmp[i]); close(cs); close(cf); }
-        { static char lst[32768]; int ln = 0; lst[0] = 0; static int kf[1024]; int nk = 0; kf[nk++] = 100; kf[nk++] = 101;
+        { static char lst[32768]; int ln = 0; lst[0] = 0; static int kf[1024]; int nk = 0; kf[nk++] = 100; kf[nk++] = 101; if (kp_fd > 2) kf[nk++] = kp_fd;
           /* an inheritable real handle to ourselves has no host fd: send our pid in the size field, the child makes a handle to its parent */
           if (spawn_inherit_all) H_EACH(i, 4) if (i < INJ_BASE && htab[i].type == H_PROCESS && htab[i].inherit && htab[i].pid == getppid() && ln < (int)sizeof lst - 128)
               ln += snprintf(lst + ln, sizeof lst - ln, "%d:-1:%d:%d:0:0:0:0:0,", i, H_PROCESS, (int)getppid());
