@@ -194,3 +194,30 @@ Open at this point (found by running the test):
 - Still not done: `KeAttachProcess` sites (step 10), process exit cleanup (step 11), robust handling when the process that
   started win32k exits (its timers, input threads and display claim go with it), one shared presenter for windows
   of all processes.
+
+### Update 2: the spike goal is met
+
+`tests/xwin_run.sh` (two processes, `NT_SESSION=1`): the second process finds the first one's window (`IsWindow`,
+owner pid/tid), creates its own window, `SetParent`s it onto the first process's window (`GetAncestor` returns it),
+posts a message and sends one with `SendMessageTimeout` (result 99): both arrive in the first process's window
+procedure. gui_smoke 64/32-bit pass with the switch off and on; unmap_inner, pipeinherit, thread_leak pass.
+
+Found on the way and fixed:
+- The window station's atom table was allocated from the creating process's private heap (ntdll's atom table), so the
+  second process read an address of the first one when looking up a class atom. In a session the seven atom table
+  functions win32k imports are provided by ntk.inc and keep the table in the shared arena.
+- win32k's parse routines read an ACCESS_STATE that `ObOpenObjectByName` did not pass (NULL dereference at
+  `IntCheckParsedObjectAccess`); it now passes one that grants the requested access.
+- `ET_*` identity fields, `SeQueryAuthenticationIdToken` (LUID 0), session-relative object names (leaf match).
+
+Teams with `NT_SESSION=1`: the WebView2 children attach to the session (8 attached in one run) but Teams now stops earlier
+in its own composition setup: `ICompositionGraphicsDevice::CreateDrawingSurface` (slot 6) needs a drawing surface object
+(`ICompositionDrawingSurface`, `ICompositionDrawingSurfaceInterop` with BeginDraw/EndDraw). ICompositor2's factory methods
+(`CreateMaskBrush`, lights, backdrop brush, ...) are accepted by "sink" objects in tools/wuc. So the cross-process window
+blocker is solved at the win32k level; what is left for Teams is composition (drawing surfaces, effects) and checking that
+the WebView2 browser stays up once its parent window is visible to it.
+
+Still open for the session itself: step 10 (`KeAttachProcess` sites: WM_COPYDATA, clipboard, hooks and DDE between
+processes), step 11 (cleanup when a process exits, and what happens when the process that brought win32k up exits first:
+its raw-input thread, timers and display claim), one presenter showing windows of all processes, default-on policy
+(`NT_SESSION` is opt-in today; the manager would set it), and 32-bit processes (WoW64 views must stay below 2 GB).

@@ -270,6 +270,39 @@ static HRESULT ci_CreateGraphicsDevice(struct itf *i, void *rendering_device, vo
     return S_OK;
 }
 
+
+/* A class nothing is drawn for and nothing reads from: its default interface accepts every call (S_OK, outputs untouched) and it answers
+   every QueryInterface with itself.  Only for the ICompositor2 factory methods an app may call while setting a window up. */
+static HRESULT sink_ok(struct itf *i) { return S_OK; }
+static HRESULT sink_QI(struct itf *i, const ID_ *iid, void **out)
+{
+    if (!out) return E_POINTER; *out = &i->obj->itf[0]; InterlockedIncrement(&i->obj->ref); return S_OK;
+}
+static HRESULT make_sink(struct obj *compositor, const char *cls, void **out)
+{
+    struct obj *o; void **v; int n;
+    if (!out) return E_POINTER;
+    if (!(o = new_obj(cls, compositor))) return E_OUTOFMEMORY;
+    v = add_itf(o, &id_object, cls, TRUE);
+    for (n = 6; n < SLOTS; n++) v[n] = (void *)sink_ok;
+    v[0] = (void *)sink_QI; v[6] = (void *)co_get_Compositor;
+    LOG("created %s %p (accepts everything, draws nothing)\n", cls, o);
+    *out = &o->itf[0]; return S_OK;
+}
+#define SINKF(name, cls) static HRESULT name(struct itf *i, void **out) { return make_sink(i->obj, cls, out); }
+SINKF(c2_AmbientLight, "Windows.UI.Composition.AmbientLight")
+SINKF(c2_AnimationGroup, "Windows.UI.Composition.CompositionAnimationGroup")
+SINKF(c2_BackdropBrush, "Windows.UI.Composition.CompositionBackdropBrush")
+SINKF(c2_DistantLight, "Windows.UI.Composition.DistantLight")
+SINKF(c2_DropShadow, "Windows.UI.Composition.DropShadow")
+SINKF(c2_ImplicitAnimations, "Windows.UI.Composition.ImplicitAnimationCollection")
+SINKF(c2_LayerVisual, "Windows.UI.Composition.LayerVisual")
+SINKF(c2_MaskBrush, "Windows.UI.Composition.CompositionMaskBrush")
+SINKF(c2_NineGridBrush, "Windows.UI.Composition.CompositionNineGridBrush")
+SINKF(c2_PointLight, "Windows.UI.Composition.PointLight")
+SINKF(c2_SpotLight, "Windows.UI.Composition.SpotLight")
+SINKF(c2_StepEasing, "Windows.UI.Composition.StepEasingFunction")
+
 /* ICompositor */
 static HRESULT c_CreateColorBrush(struct itf *i, void **out) { return make_color_brush(i->obj, 0, out); }
 static HRESULT c_CreateColorBrushWithColor(struct itf *i, uint32_t c, void **out)
@@ -307,7 +340,10 @@ static HRESULT make_compositor(void **out)
     v[9] = (void *)c_CreateContainerVisual; v[22] = (void *)c_CreateSpriteVisual;
     /* ICompositorInterop (CreateCompositionSurfaceForHandle, ...ForSwapChain, CreateGraphicsDevice): known, not implemented yet, so that a
        trace names the first call an app makes on it */
-    add_itf(o, &id_compositor2, "ICompositor2", TRUE);   /* all methods log E_NOTIMPL until an app needs one */
+    { void **c2 = add_itf(o, &id_compositor2, "ICompositor2", TRUE);
+      c2[6] = (void *)c2_AmbientLight; c2[7] = (void *)c2_AnimationGroup; c2[8] = (void *)c2_BackdropBrush; c2[9] = (void *)c2_DistantLight;
+      c2[10] = (void *)c2_DropShadow; c2[11] = (void *)c2_ImplicitAnimations; c2[12] = (void *)c2_LayerVisual; c2[13] = (void *)c2_MaskBrush;
+      c2[14] = (void *)c2_NineGridBrush; c2[15] = (void *)c2_PointLight; c2[16] = (void *)c2_SpotLight; c2[17] = (void *)c2_StepEasing; }
     add_itf(o, &id_interop, "ICompositorInterop", FALSE)[5] = (void *)ci_CreateGraphicsDevice;
     add_itf(o, &id_deskinterop, "ICompositorDesktopInterop", FALSE)[3] =
         (void *)di_CreateDesktopWindowTarget;

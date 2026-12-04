@@ -845,7 +845,8 @@ K(ObOpenObjectByName)(struct objattr *oa, u64 type, u32 mode, void *state, u32 a
             if (co && co[14] && ro->type == (u64)ntk_objtype_blocks[2]) {
                 struct ustr remaining = *oa->name, complete = *oa->name; u64 outobj = 0;
                 struct { u64 parseobj, objtype, access; u8 mode; u32 attrs; struct ustr *complete; struct ustr *remaining; void *ctx; void *qos; u64 *object; } pp;
-                memset(&pp, 0, sizeof pp); pp.parseobj = (u64)rh->base; pp.objtype = type; pp.mode = (u8)mode; pp.attrs = oa->attrs; pp.complete = &complete; pp.remaining = &remaining; pp.ctx = pc; pp.object = &outobj;
+                memset(&pp, 0, sizeof pp); static __thread u32 as[64]; memset(as, 0, sizeof as); as[4] = 0; as[5] = acc ? acc : 0x02000000; as[6] = acc;   /* an ACCESS_STATE that grants what was asked: win32k's parse routines read it (RemainingDesiredAccess +0x10, PreviouslyGrantedAccess +0x14) */
+                pp.parseobj = (u64)rh->base; pp.objtype = type; pp.access = (u64)as; pp.mode = (u8)mode; pp.attrs = oa->attrs; pp.complete = &complete; pp.remaining = &remaining; pp.ctx = pc; pp.object = &outobj;
                 NTSTATUS MS (*parse)(void *) = co[14]; NTSTATUS st = parse(&pp);
                 if (st == 0 && outobj) { struct kobj *oo = (struct kobj *)outobj - 1; *handle = I2H(ntk_handle_for(oo, outobj)); return 0; }
                 if (trace) fprintf(stderr, "[ntk] ObOpenObjectByName parse of '%s' -> %#x\n", n, (u32)st);
