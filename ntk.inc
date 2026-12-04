@@ -586,6 +586,11 @@ static u64 ntk_map_sec(struct ksec *k, u64 *pbase, u64 *psize, u64 off)
     if (m == MAP_FAILED) return (u64)(u32)ST_NO_MEMORY;
     resv_add((u64)m, sz); ntk_view_add((u64)m, sz); *pbase = (u64)m; if (psize) *psize = sz; return 0;
 }
+/* win32k's own ZwAllocateVirtualMemory / ZwFreeVirtualMemory (the desktop heap's commit routine, user-heap growth): the ntdll stub would run its syscall
+   instruction while the selector is BLOCK (win32k runs inside a handled syscall) and reach the Linux kernel itself, which answered -EINVAL (0xFFFFFFEA):
+   the commit failed at random, the heap allocation with it, and the Teams threads that needed it ended */
+K(ZwAllocateVirtualMemory)(void *proc, u64 *base, u64 zb, u64 *size, u32 type, u32 prot) { u32 old = 0; return (u32)vm_op('A', base, size, type, prot, &old); }
+K(ZwFreeVirtualMemory)(void *proc, u64 *base, u64 *size, u32 type) { u32 old = 0; return (u32)vm_op('F', base, size, type, 0, &old); }
 K(MmMapViewInSessionSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0); }
 K(MmMapViewInSystemSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0); }
 K(MmMapViewOfSection)(struct ksec *k, void *proc, u64 *base, u64 zb, u64 commit, i64p off, u64 *size, u32 inh, u32 alloc, u32 prot) { u64 r = ntk_map_sec(k, base, size, off ? (u64)*off : 0); if (getenv("NT_MMLOG")) fprintf(stderr, "[ntk] MmMapViewOfSection k=%p size=%#lx -> %#lx\n", k, size ? *size : 0, r); return r; }
@@ -1236,7 +1241,7 @@ static const struct kfn kfns[] = {
     { "ExAcquireResourceExclusiveLite", (void *)k_LockXTry }, { "ExEnterCriticalRegionAndAcquireResourceExclusive", (void *)k_LockX },
     { "ExEnterCriticalRegionAndAcquireResourceShared", (void *)k_LockS }, { "ExIsResourceAcquiredExclusiveLite", (void *)k_IsOwnedX },
     { "ExAcquireRundownProtection", (void *)k_One }, { "KeIsAttachedProcess", (void *)k_Nop },
-    KF(MmCreateSection), KF(MmMapViewInSessionSpace), KF(MmMapViewInSystemSpace), KF(MmMapViewOfSection), KF(MmUnmapViewOfSection), KF(MmUnmapViewInSessionSpace), KF(MmUnmapViewInSystemSpace),
+    KF(ZwAllocateVirtualMemory), KF(ZwFreeVirtualMemory), KF(MmCreateSection), KF(MmMapViewInSessionSpace), KF(MmMapViewInSystemSpace), KF(MmMapViewOfSection), KF(MmUnmapViewOfSection), KF(MmUnmapViewInSessionSpace), KF(MmUnmapViewInSystemSpace),
     KF(MmSecureVirtualMemory), KF(MmUnsecureVirtualMemory), KF(ObCreateObject), KF(ObInsertObject), KF(ObReferenceObjectByHandle),
     KF(ObReferenceObjectByPointer), KF(ObOpenObjectByPointer), KF(ObOpenObjectByName), KF(ObCloseHandle), KF(ObGetObjectType),
     KF(ObSetHandleAttributes), KF(ObFindHandleForObject), KF(PsLookupProcessByProcessId), KF(PsLookupThreadByThreadId),

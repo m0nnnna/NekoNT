@@ -33,6 +33,9 @@ IDDEF(id_brush,     0xab0d7608,0x30c0,0x40e9, 0xb5,0x68,0xb6,0x0a,0x6b,0xd1,0xfb
 IDDEF(id_colorbrush,0x2b264c5e,0xbf35,0x4831, 0x86,0x42,0xcf,0x70,0xc2,0x0f,0xff,0x2f);
 IDDEF(id_surfbrush, 0xad016d79,0x1e4c,0x4c0d, 0x9c,0x29,0x83,0x33,0x8c,0x87,0xc1,0x62);
 IDDEF(id_deskinterop,0x29e691fa,0x4567,0x4dca, 0xb3,0x19,0xd0,0xf2,0x07,0xeb,0x68,0x07);
+IDDEF(id_interop,   0x25297d5c,0x3ad4,0x4c9c, 0xb5,0xcf,0xe3,0x6a,0x38,0x51,0x23,0x30);
+IDDEF(id_gfxdevice, 0xfb22c6e1,0x80a2,0x4667, 0x99,0x36,0xdb,0xea,0xf6,0xee,0xfe,0x95);
+IDDEF(id_compositor2,0x735081dc,0x5e24,0x45da, 0xa3,0x8f,0xe3,0x2c,0xc3,0x49,0xa9,0xa0);
 IDDEF(id_desktarget,0x6329d6ca,0x3366,0x490e, 0x9d,0xb3,0x25,0x31,0x29,0x29,0xac,0x51);
 
 struct obj;
@@ -248,6 +251,25 @@ static HRESULT make_color_brush(struct obj *compositor, uint32_t color, void **o
     return S_OK;
 }
 
+static HRESULT ca_add_event(struct itf *i, void *handler, int64_t *token);
+static HRESULT ca_remove_event(struct itf *i, int64_t token);
+/* ICompositorInterop::CreateGraphicsDevice: an ICompositionGraphicsDevice that accepts nothing yet (its methods log E_NOTIMPL) */
+static HRESULT ci_CreateGraphicsDevice(struct itf *i, void *rendering_device, void **out)
+{
+    struct obj *o;
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!(o = new_obj("Windows.UI.Composition.CompositionGraphicsDevice", i->obj))) return E_OUTOFMEMORY;
+    { void **v = add_itf(o, &id_gfxdevice, "ICompositionGraphicsDevice", TRUE);
+      v[7] = (void *)ca_add_event; v[8] = (void *)ca_remove_event;   /* RenderingDeviceReplaced: the device is never replaced */
+      v[9] = (void *)held_get; }
+    addref(rendering_device); o->held = rendering_device;
+    add_composition_object(o);
+    LOG("graphics device for %p (nothing drawn)\n", rendering_device);
+    *out = &o->itf[0];
+    return S_OK;
+}
+
 /* ICompositor */
 static HRESULT c_CreateColorBrush(struct itf *i, void **out) { return make_color_brush(i->obj, 0, out); }
 static HRESULT c_CreateColorBrushWithColor(struct itf *i, uint32_t c, void **out)
@@ -283,6 +305,10 @@ static HRESULT make_compositor(void **out)
     v = add_itf(o, &id_compositor, "ICompositor", TRUE);
     v[7] = (void *)c_CreateColorBrush; v[8] = (void *)c_CreateColorBrushWithColor;
     v[9] = (void *)c_CreateContainerVisual; v[22] = (void *)c_CreateSpriteVisual;
+    /* ICompositorInterop (CreateCompositionSurfaceForHandle, ...ForSwapChain, CreateGraphicsDevice): known, not implemented yet, so that a
+       trace names the first call an app makes on it */
+    add_itf(o, &id_compositor2, "ICompositor2", TRUE);   /* all methods log E_NOTIMPL until an app needs one */
+    add_itf(o, &id_interop, "ICompositorInterop", FALSE)[5] = (void *)ci_CreateGraphicsDevice;
     add_itf(o, &id_deskinterop, "ICompositorDesktopInterop", FALSE)[3] =
         (void *)di_CreateDesktopWindowTarget;
     add_composition_object(o);

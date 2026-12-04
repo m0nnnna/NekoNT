@@ -3357,6 +3357,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
            apc_alertable = IS_ALERTABLE(name, c.a);
            if (apc_alertable && nuapc && apc_pending(apc_cur_tid())) st = !SCIS(name, "NtTestAlert") ? (NTSTATUS)0xC0 /* STATUS_USER_APC */ : 0;   /* pending: no wait at all */
            else st = do_syscall(name, &c, uc); if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
+    if ((u32)st >= 0xFFFFFF00u && getenv("NT_VMLOG")) fprintf(stderr, "[sys:%d] %s(%#lx,%#lx,%#lx,%#lx) returned errno-like status %#x\n", (int)syscall(SYS_gettid), name, c.a[0], c.a[1], c.a[2], c.a[3], (u32)st);
     if (st == (NTSTATUS)0x7fffffff) { if (trace) fprintf(stderr, "[sys] %s -> context switch rip=%#llx\n", name, (unsigned long long)r[REG_RIP]); }
     else {
         if (trace) {
@@ -3745,6 +3746,8 @@ static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx)
         u32 svc = (u32)r[REG_RAX];
         u32 dl = (u32)r[REG_RDX]; char *dp = (char *)r[REG_RCX];
         if ((svc == 1 || svc == 2) && dl < 4096 && mem_readable(dp, dl)) { fprintf(stderr, "[dbg] %.*s", (int)dl, dp); fflush(stderr);
+            if (getenv("NT_DBGSTACK") && memmem(dp, dl, getenv("NT_DBGSTACK"), strlen(getenv("NT_DBGSTACK")))) { u64 *sp2 = (u64 *)r[REG_RSP]; fprintf(stderr, "[dbgstack] tid=%ld\n", (long)syscall(SYS_gettid));
+                for (int k = 0; k < 600 && mem_readable(sp2 + k, 8); k++) { u64 o2; const char *m2 = sp2[k] >= 0x10000 ? mod_for(sp2[k], &o2) : NULL; if (m2 && strcmp(m2, "?")) fprintf(stderr, "  [%d] %s+%#llx\n", k, m2, (unsigned long long)o2); } }
             const char *ms = getenv("NT_MEMSCAN"), *ma = getenv("NT_MEMSCAN_AT"); if (ms && ma && memmem(dp, dl, ma, strlen(ma))) memscan_dump(ms); }
         else { fprintf(stderr, "[dbg-svc %u len=%u ptr=%p]\n", svc, dl, dp); }
         r[REG_RAX] = 0; r[REG_RIP] = rip + 3; sud_selector = BLOCK; return;
