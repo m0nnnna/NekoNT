@@ -1257,6 +1257,7 @@ static int spawn_child(const char *img, const u8 *params_in, u32 plen, const u8 
 }
 
 static int child_mode;
+struct sring { const char *name; u32 st; u64 a0, a1, a2, a3; int tid; }; static struct sring sring[128]; static unsigned sring_n;   /* NT_EXITTRACE: the last syscalls, printed when the process exits */
 static int ctl_fd = -1;
 
 
@@ -1990,7 +1991,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     if (IS("NtDeviceIoControlFile")) { u64 *iosb = (u64 *)A(4); u64 info = 0; NTSTATUS st; if (aud_kind_of(h_get(A(0)))) st = aud_ioctl(h_get(A(0)), A(1), A(4), (u32)A(5), (u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &info); else if (!idev_ioctl(h_get(A(0)), (u32)A(5), (u8 *)A(8), (u32)A(9), &info, &st)) st = console_ioctl(A(0), (u32)A(5), (u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &info);
         if (st != ST_NOTIMPL && iosb) { *(i32 *)iosb = (i32)st; iosb[1] = info; } return st; }
     if (IS("NtFsControlFile") && (u32)A(5) == 0x900a8) { put_iosb(A(4),0xC0000275,0); return 0xC0000275; }
-    if (IS("NtTerminateProcess")) { struct handle *th = h_get(A(0)); if (th && th != &htab[MAXH-1] && th->type == H_PROCESS) { if (th->pid > 0 && !th->exited) { kill(th->pid, SIGKILL); th->exited = 1; th->exit_status = (u32)A(1); } return ST_OK; } if (A(0) == 0) { ut_terminate_others((u32)A(1)); return ST_OK; } if (child_mode && ctl_fd >= 0) { u32 xs = (u32)A(1); write(ctl_fd, &xs, 4); } if (trace || getenv("NT_EXITTRACE")) { fprintf(stderr, "[exit] pid=%d child=%d NtTerminateProcess status=%#x\n", (int)getpid(), child_mode, (u32)A(1)); if (getenv("NT_EXITTRACE")) { exit_bt32(); stackon_dump((const u8 *)"exit\n", 5); } } jobs_on_exit(); dpend_flush(); reg_save(); ntk_fb_dump(); fflush(NULL); _exit((int)A(1)); }
+    if (IS("NtTerminateProcess")) { struct handle *th = h_get(A(0)); if (th && th != &htab[MAXH-1] && th->type == H_PROCESS) { if (th->pid > 0 && !th->exited) { kill(th->pid, SIGKILL); th->exited = 1; th->exit_status = (u32)A(1); } return ST_OK; } if (A(0) == 0) { ut_terminate_others((u32)A(1)); return ST_OK; } if (child_mode && ctl_fd >= 0) { u32 xs = (u32)A(1); write(ctl_fd, &xs, 4); } if (trace || getenv("NT_EXITTRACE")) { fprintf(stderr, "[exit] pid=%d child=%d NtTerminateProcess status=%#x\n", (int)getpid(), child_mode, (u32)A(1)); if (getenv("NT_EXITTRACE")) for (unsigned k = sring_n > 128 ? sring_n - 128 : 0; k < sring_n; k++) { struct sring *e = &sring[k & 127]; fprintf(stderr, "   [last %d] %s(%#lx,%#lx,%#lx,%#lx) = %#x\n", e->tid, e->name, e->a0, e->a1, e->a2, e->a3, e->st); } if (getenv("NT_EXITTRACE")) { exit_bt32(); stackon_dump((const u8 *)"exit\n", 5); } } jobs_on_exit(); dpend_flush(); reg_save(); ntk_fb_dump(); fflush(NULL); _exit((int)A(1)); }
     if (IS("NtTerminateThread")) { if (trace) fprintf(stderr, "[exit] NtTerminateThread\n"); _exit(0); }
     if (IS("NtCallbackReturn")) return ntk_cb_return(A(0), A(1), (NTSTATUS)A(2));
     if (IS("NtContinue")) {
@@ -3360,6 +3361,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
            if (apc_alertable && nuapc && apc_pending(apc_cur_tid())) st = !SCIS(name, "NtTestAlert") ? (NTSTATUS)0xC0 /* STATUS_USER_APC */ : 0;   /* pending: no wait at all */
            else st = do_syscall(name, &c, uc); if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
     if ((u32)st >= 0xFFFFFF00u && getenv("NT_VMLOG")) fprintf(stderr, "[sys:%d] %s(%#lx,%#lx,%#lx,%#lx) returned errno-like status %#x\n", (int)syscall(SYS_gettid), name, c.a[0], c.a[1], c.a[2], c.a[3], (u32)st);
+    { static int rg = -1; if (rg < 0) rg = getenv("NT_EXITTRACE") != NULL; if (rg && st != (NTSTATUS)0x7fffffff) { struct sring *e = &sring[sring_n++ & 127]; e->name = name; e->st = (u32)st; e->a0 = c.a[0]; e->a1 = c.a[1]; e->a2 = c.a[2]; e->a3 = c.a[3]; e->tid = (int)syscall(SYS_gettid); } }
     if (st == (NTSTATUS)0x7fffffff) { if (trace) fprintf(stderr, "[sys] %s -> context switch rip=%#llx\n", name, (unsigned long long)r[REG_RIP]); }
     else {
         if (trace) {
@@ -4270,6 +4272,7 @@ int main(int argc, char **argv)
     { const char *il = getenv("NT_INHERIT"); /* handles inherited from the parent: "<handle index>:<host fd>," */
       while (il && *il) { int idx = 0, fd = 0, ty = H_FILE, sa = 0; unsigned long ss = 0; unsigned at = 0; int fl = 0; unsigned ga = 0; unsigned long ns = 0; char *e; idx = strtol(il, &e, 10); if (*e != ':') break; fd = strtol(e + 1, &e, 10);
           if (*e == ':') { ty = strtol(e + 1, &e, 10); if (*e == ':') { ss = strtoul(e + 1, &e, 10); if (*e == ':') { sa = strtol(e + 1, &e, 10); if (*e == ':') { at = strtoul(e + 1, &e, 10); if (*e == ':') { fl = strtol(e + 1, &e, 10); if (*e == ':') { ga = strtoul(e + 1, &e, 10); if (*e == ':') ns = strtoul(e + 1, &e, 10); } } } } } }
+          if (getenv("NT_PROCLOG")) fprintf(stderr, "[proc %d] inherited handle %#lx type=%ld fd=%d%s\n", (int)getpid(), (long)idx * 4, (long)ty, fd, idx > 3 && idx < INJ_BASE && htab[idx].type == H_NONE ? "" : " (NOT installed)");
           if (idx > 3 && idx < INJ_BASE && htab[idx].type == H_NONE) { if (idx >= h_top) h_top = idx + 1; h_share(&htab[idx]); htab[idx].type = ty; htab[idx].fd = fd; htab[idx].inherit = 1; htab[idx].secsize = ss; htab[idx].secanon = sa; htab[idx].attrs = at; htab[idx].async = fl & 1; htab[idx].gaccv = (fl >> 2) & 1; htab[idx].nodacl = (fl >> 3) & 1; htab[idx].gacc = ga; if (fl & 2) snprintf(htab[idx].path, sizeof htab[idx].path, "\\Device\\NamedPipe\\inherited");
               if (ty == H_PROCESS) { htab[idx].pid = (int)ss; htab[idx].ctl = -1; htab[idx].exit_status = 0x103; htab[idx].secsize = 0; }
               if (sync_type(ty)) { u8 *b = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
