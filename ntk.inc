@@ -165,6 +165,7 @@ K(KeCancelTimer)(u8 *t) { int was = 0; for (int i = 0; i < 128; i++) if (ntk_tim
 extern char __executable_start, etext;
 struct nthread { pthread_t th; u8 *teb; u64 fs_base; u8 *ethread; u64 w32thread; u32 tid; void (*fn)(void); char name[24]; char sel; int park;
                  volatile int kw; int inpoll, efd, nw, wany, nfd; const void *w[64]; int fds[8]; };   /* ntk_sleep state */
+static void *ntk_salloc(u64 sz);   /* shared kernel-object allocation (kernel pool section below) */
 static pthread_mutex_t ntk_baton = PTHREAD_MUTEX_INITIALIZER;
 static struct nthread ntk_main_thread; static struct nthread *ntk_cur;
 static __thread struct nthread *ntk_tls_me;
@@ -313,7 +314,7 @@ static void *ntk_thread_tramp(void *a)
     *(u64 *)(t + 0x30) = (u64)t; *(u64 *)(t + 0x60) = (u64)peb; *(u64 *)(t + 0x40) = NTID(getpid()); *(u64 *)(t + 0x48) = NTID(me->tid);
     *(u64 *)(t + 0x08) = (u64)sb + ssz; *(u64 *)(t + 0x10) = (u64)sb;
     *(u16 *)(t + 0x1258) = 0; *(u16 *)(t + 0x125a) = 522; *(u64 *)(t + 0x1260) = (u64)(t + 0x1268);
-    me->ethread = calloc(1, 0x2000); *(u64 *)(t + 0x188) = (u64)me->ethread;
+    me->ethread = ntk_salloc(0x2000); *(u64 *)(t + 0x188) = (u64)me->ethread;
     syscall(SYS_arch_prctl, ARCH_SET_GS, t); syscall(SYS_arch_prctl, ARCH_GET_FS, &me->fs_base); teb = t; sud_selector = me->sel; nt_tmap_self((u64)t, 0);
     if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)&__executable_start, (unsigned long)((char *)&etext - (char *)&__executable_start), &sud_selector)) fprintf(stderr, "[ntk] SUD enable failed in thread: %s\n", strerror(errno));
     ntk_baton_acquire(me);
@@ -333,9 +334,18 @@ static void ntk_spawn_thread(const char *name, void (*fn)(void))
     pthread_detach(me->th);
 }
 
-/* ---- real locks (resources, push locks, fast mutexes): owner/shared tracking, contended acquirers yield ---- */
-struct klk { u64 addr; struct nthread *owner; int excl; int shared; };
-static struct klk ntk_locks[4096];
+/* ---- real locks (resources, push locks, fast mutexes): owner/shared tracking, contended acquirers yield ----
+   The table lives in the session header when NT_SESSION is on, so that the USER lock and the rest of win32k's ERESOURCEs exclude other
+   processes too; an owner is a token (pid << 32 | tid) and a lock whose owner process is gone is taken over. */
+struct klk { u64 addr; u64 owner; int excl; int shared; };
+static struct klk ntk_locks_priv[4096];
+static struct klk *ntk_locks = ntk_locks_priv;
+static volatile int ntk_klock_priv;
+static volatile int *ntk_klock = &ntk_klock_priv;   /* guards the table and every owner change: a spin lock, held for a few instructions */
+static u64 ntk_tok(void) { static __thread u64 t; if (!t) t = ((u64)getpid() << 32) | (u32)syscall(SYS_gettid); return t; }
+static void ntk_kl_acq(void) { while (__atomic_exchange_n(ntk_klock, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
+static void ntk_kl_rel(void) { __atomic_store_n(ntk_klock, 0, __ATOMIC_RELEASE); }
+static int ntk_tok_dead(u64 t) { return t && (int)(t >> 32) != getpid() && kill((pid_t)(t >> 32), 0) && errno == ESRCH; }
 static struct klk *ntk_lk(u64 a)
 {
     u32 h = (u32)((a >> 3) * 2654435761u) & 4095;
@@ -346,10 +356,12 @@ static int ntk_nolocks = -1;
 static int ntk_lock_x(u64 a, int wait)
 {
     if (ntk_nolocks < 0) ntk_nolocks = getenv("NT_NOLOCKS") != NULL; if (ntk_nolocks) return 1;
-    struct klk *l = ntk_lk(a); struct nthread *me = ntk_tls_me;
+    u64 me = ntk_tok();
     for (;;) {
-        l = ntk_lk(a);
-        if ((!l->owner || l->owner == me) && l->shared == 0) { l->owner = me; l->excl++; return 1; }
+        ntk_kl_acq(); struct klk *l = ntk_lk(a);
+        if (ntk_tok_dead(l->owner)) { l->owner = 0; l->excl = 0; }
+        if ((!l->owner || l->owner == me) && l->shared == 0) { l->owner = me; l->excl++; ntk_kl_rel(); return 1; }
+        ntk_kl_rel();
         if (!wait) return 0;
         ntk_watch_reset(); ntk_watch(l); ntk_sleep(4000);
     }
@@ -357,10 +369,12 @@ static int ntk_lock_x(u64 a, int wait)
 static int ntk_lock_s(u64 a, int wait)
 {
     if (ntk_nolocks) return 1;
-    struct nthread *me = ntk_tls_me;
+    u64 me = ntk_tok();
     for (;;) {
-        struct klk *l = ntk_lk(a);
-        if (!l->owner || l->owner == me) { l->shared++; return 1; }
+        ntk_kl_acq(); struct klk *l = ntk_lk(a);
+        if (ntk_tok_dead(l->owner)) { l->owner = 0; l->excl = 0; }
+        if (!l->owner || l->owner == me) { l->shared++; ntk_kl_rel(); return 1; }
+        ntk_kl_rel();
         if (!wait) return 0;
         ntk_watch_reset(); ntk_watch(l); ntk_sleep(4000);
     }
@@ -368,9 +382,10 @@ static int ntk_lock_s(u64 a, int wait)
 static void ntk_unlock(u64 a, int mode)
 {
     if (ntk_nolocks) return;
-    struct klk *l = ntk_lk(a); struct nthread *me = ntk_tls_me;
-    if (mode == 1 || (mode == 0 && l->owner == me && l->excl > 0)) { if (l->excl > 0) { l->excl--; if (!l->excl) { l->owner = NULL; ntk_kick(l); } } }
-    else if (l->shared > 0) { l->shared--; if (!l->shared) ntk_kick(l); }
+    u64 me = ntk_tok(); ntk_kl_acq(); struct klk *l = ntk_lk(a); int kick = 0;
+    if (mode == 1 || (mode == 0 && l->owner == me && l->excl > 0)) { if (l->excl > 0) { l->excl--; if (!l->excl) { l->owner = 0; kick = 1; } } }
+    else if (l->shared > 0) { l->shared--; if (!l->shared) kick = 1; }
+    ntk_kl_rel(); if (kick) ntk_kick(l);
 }
 K(LockX)(u64 a) { ntk_lock_x(a, 1); return 0; }
 K(LockXTry)(u64 a, u8 wait) { return ntk_lock_x(a, wait); }
@@ -383,7 +398,7 @@ K(FMAcquire)(u64 a) { ntk_lock_x(a, 1); *(u64 *)(a + 8) = ntk_cur_ethread(); ret
 K(FMRelease)(u64 a) { *(u64 *)(a + 8) = 0; ntk_unlock(a, 0); return 0; }
 K(UnlockX)(u64 a) { ntk_unlock(a, 1); return 0; }
 K(UnlockS)(u64 a) { ntk_unlock(a, 2); return 0; }
-K(IsOwnedX)(u64 a) { struct klk *l = ntk_lk(a); return l->owner == ntk_tls_me && l->excl > 0; }
+K(IsOwnedX)(u64 a) { ntk_kl_acq(); struct klk *l = ntk_lk(a); int r = l->owner == ntk_tok() && l->excl > 0; ntk_kl_rel(); return r; }
 K(ResInit)(u8 *r) { memset(r, 0, 0x68); return 0; }
 
 
@@ -429,13 +444,13 @@ static void *ntk_make_stub(const char *name)
    process of a program tree maps the same bytes at the same address, which is the first step of one win32k session for all of them. A child
    inherits the memfd as NT_SESSION_FD. Without NT_SESSION the arena is private anonymous memory exactly as before. */
 #define KP_HDR 0x100000ull
-struct kphdr { u32 magic; volatile int alock; u8 *next; void *freel[64]; };
+struct kphdr { u32 magic; volatile int alock; u8 *next; void *freel[64]; volatile int klock; struct klk locks[4096]; };
 static struct kphdr *kp_h;
 static u8 *kp_base;
 static int kp_in(const void *p) { return (u64)p >= KPOOL_BASE && (u64)p < KPOOL_BASE + KPOOL_SIZE; }
 static void kp_map(void)
 {
-    int shared = getenv("NT_SESSION") != NULL, fd = -1, first = 1;
+    int shared = getenv("NT_SESSION") && *getenv("NT_SESSION"), fd = -1, first = 1;
     if (shared) {
         const char *e = getenv("NT_SESSION_FD");
         if (e && (fd = atoi(e)) > 2 && lseek(fd, 0, SEEK_END) >= (off_t)KPOOL_SIZE) first = 0; else fd = -1;
@@ -445,6 +460,7 @@ static void kp_map(void)
     if (kp_base != (u8 *)KPOOL_BASE) { fprintf(stderr, "[ntk] cannot reserve kernel pool arena\n"); _exit(96); }
     kp_h = (struct kphdr *)kp_base; kp_fd = shared ? fd : -1;
     if (first) { kp_h->magic = 0x4b50484b; kp_h->next = kp_base + KP_HDR; }
+    if (shared) { ntk_locks = kp_h->locks; ntk_klock = &kp_h->klock; }
     if (shared) { char b[16]; snprintf(b, sizeof b, "%d", fd); setenv("NT_SESSION_FD", b, 1); if (getenv("NT_PROCLOG")) fprintf(stderr, "[session %d] %s the shared arena (fd %d)\n", (int)getpid(), first ? "created" : "joined", fd); }
 }
 static void kp_lock(void) { while (__atomic_exchange_n(&kp_h->alock, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
@@ -461,6 +477,8 @@ static void *kp_alloc(u64 sz)
     if (!fresh) memset(b + 16, 0, sz);
     *(u64 *)b = cls; return b + 16;
 }
+/* kernel objects (EPROCESS, ETHREAD, object bodies) go in the shared arena in a session so that every process can follow the pointers win32k keeps */
+static void *ntk_salloc(u64 sz) { if (!kp_base) kp_map(); return kp_fd >= 0 ? kp_alloc(sz) : calloc(1, sz); }
 static void kp_free(void *p)
 {
     if (!p) return; if (!kp_in(p)) { free(p); return; }
@@ -630,12 +648,12 @@ struct kobj { u32 magic; int refs; u64 type; char name[128]; u8 obhdr[0x50]; }; 
 static struct kobj *ntk_named[64]; static int ntk_nnamed;
 K(ObCreateObject)(u32 mode, u64 type, struct objattr *oa, u32 own, void *pc, u32 size, u32 pcg, u32 npcg, u64 *out)
 {
-    struct kobj *h = calloc(1, sizeof *h + size + 16); h->magic = 0x4B4F424A; h->refs = 1; h->type = type;
+    struct kobj *h = ntk_salloc(sizeof *h + size + 16); h->magic = 0x4B4F424A; h->refs = 1; h->type = type;
     if (oa && oa->name && oa->name->len) {
         u16_to_ascii(oa->name->buf, oa->name->len / 2, h->name, sizeof h->name);
         /* win32k reads OBJECT_HEADER_TO_NAME_INFO (UOI_NAME on window stations): leaf name, InfoMask |= OBP_NAME_INFO_MASK */
         u32 n = oa->name->len / 2, b = 0; for (u32 i = 0; i < n; i++) if (oa->name->buf[i] == '\\') b = i + 1;
-        struct ustr *nu = (struct ustr *)(h->obhdr + 8); nu->len = nu->max = (u16)((n - b) * 2); nu->buf = malloc(nu->len + 2);
+        struct ustr *nu = (struct ustr *)(h->obhdr + 8); nu->len = nu->max = (u16)((n - b) * 2); nu->buf = ntk_salloc(nu->len + 2);
         memcpy(nu->buf, oa->name->buf + b, nu->len); nu->buf[n - b] = 0; h->obhdr[0x20 + 0x1a] = 0x02;
     }
     *out = (u64)(h + 1); return 0;
@@ -1528,7 +1546,7 @@ static void ntk_session_setup(void)
       void *rl = u32b && !wow64 ? find_export(u32b, "RegisterLogonProcess") : NULL;
       if (wow64) { u64 rr = ntk_call("NtUserCallTwoParam", 3, NTID(getpid()), 1, 0x69 /* TWOPARAM_ROUTINE_REGISTERLOGONPROCESS */, 0, 0, 0); fprintf(stderr, "[ntk] RegisterLogonProcess (wow64, direct) -> %lu\n", rr); } else
       if (rl) { u64 rr = ((u64 MS (*)(u64, u64))rl)(NTID(getpid()), 1); fprintf(stderr, "[ntk] RegisterLogonProcess -> %lu\n", rr); } else fprintf(stderr, "[ntk] RegisterLogonProcess not found\n"); }
-    { struct kobj *po = calloc(1, sizeof *po + 64); po->magic = 0x4B4F424A; po->refs = 1; po->type = (u64)ntk_objtype_blocks[4]; snprintf(po->name, sizeof po->name, "CsrApiPort");
+    { struct kobj *po = ntk_salloc(sizeof *po + 64); po->magic = 0x4B4F424A; po->refs = 1; po->type = (u64)ntk_objtype_blocks[4]; snprintf(po->name, sizeof po->name, "CsrApiPort");
       u64 ph = I2H(ntk_handle_for(po, (u64)(po + 1))); u64 r2 = ntk_call("NtUserSetInformationThread", 4, (u64)-2, 10, (u64)&ph, 8, 0, 0); fprintf(stderr, "[ntk] set CSR api port -> %#lx\n", r2); }
     ntk_mkname(&oa, &us, b1, "WinSta0", 0);
     ntk_hwinsta = ntk_call("NtUserCreateWindowStation", 6, (u64)&oa, 0xF037F, 0, 0, 0, 0);
@@ -1561,11 +1579,11 @@ static int ntk_booted;
 static void ntk_boot(void)
 {
     ntk_booted = 1;
-    ntk_eprocess = calloc(1, 0x2000);
+    ntk_eprocess = ntk_salloc(0x2000);
     /* EPROCESS.Peb (+0x2e0 in the pinned LiberNT release; recheck when the pin moves): its win32k reads
        PsGetCurrentProcess()->Peb->ProcessParameters when it places a top-level window (IntFixWindowCoordinates) */
     *(u64 *)((u8 *)ntk_eprocess + 0x2e0) = (u64)peb;
-    ntk_ethread = calloc(1, 0x2000); *(u64 *)(teb + 0x188) = (u64)ntk_ethread; ntk_threads_register_main();
+    ntk_ethread = ntk_salloc(0x2000); *(u64 *)(teb + 0x188) = (u64)ntk_ethread; ntk_threads_register_main();
     { char list[1200], image[1200], why[6000];
       snprintf(list, sizeof list, "%s/win32k.syms", sysroot);
       if (nt_to_host("c:\\windows\\system32\\win32k.sys", image, sizeof image)) { fprintf(stderr, "[ntk] cannot find win32k.sys in sysroot\n"); ntk_booted = -1; return; }
