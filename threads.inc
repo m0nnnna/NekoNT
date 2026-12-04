@@ -115,6 +115,9 @@ static void ut_dump_handler(int sig, siginfo_t *si, void *ctx)
 {
     char b[400]; int n; u64 off; const char *m;
     n = snprintf(b, sizeof b, "[DUMP] pid %d host tid %ld, %d threads\n", (int)getpid(), (long)syscall(SYS_gettid), nuthreads); write(2, b, n);
+    if (getenv("NT_DUMPBT")) { ucontext_t *uc0 = ctx; u64 *hs = (u64 *)uc0->uc_mcontext.gregs[REG_RSP]; for (int i = 0; i < 400; i++) { u64 v; struct iovec li = { &v, 8 }, ri = { &hs[i], 8 }; if (syscall(SYS_process_vm_readv, getpid(), &li, 1, &ri, 1, 0) != 8) break; if (v >= 0x7b001000 && v < 0x7b400000) { n = snprintf(b, sizeof b, "[DUMP] host stack[%d] %#llx\n", i, (unsigned long long)v); write(2, b, n); } } }
+    for (int i = 0; i < 4096; i++) { struct klk *l = &ntk_locks[i]; if (l->addr && (l->owner || l->shared)) { n = snprintf(b, sizeof b, "[DUMP] klock %#llx owner host tid %d (%s) excl=%d shared=%d\n", (unsigned long long)l->addr, l->owner ? (int)l->owner->tid : 0, l->owner ? l->owner->name : "-", l->excl, l->shared); write(2, b, n); } }
+    n = snprintf(b, sizeof b, "[DUMP] baton owner host tid %d (lock=%d)\n", (int)ntk_baton.__data.__owner, (int)ntk_baton.__data.__lock); write(2, b, n);
     { ucontext_t *uc = ctx; u64 lo; const char *lm = mod_for(uc->uc_mcontext.gregs[REG_RIP], &lo); u64 *lsp = (u64 *)uc->uc_mcontext.gregs[REG_RSP];
       n = snprintf(b, sizeof b, "[DUMP] live: ut_tid %u rip=%s+%#llx rsp=%p\n", ut_cur_tid(), lm, (unsigned long long)lo, (void *)lsp); write(2, b, n);
       if (lm[0] != '?') {   /* real unwind of the interrupted guest context through .pdata */
@@ -134,7 +137,7 @@ static void ut_dump_handler(int sig, siginfo_t *si, void *ctx)
         struct uthread *u = uthreads[i]; if (u->exited) { n = snprintf(b, sizeof b, "[DUMP] exited tid %u status %#x\n", u->tid, u->status); write(2, b, n); continue; } greg_t *r = u->regs;
         if (!r) { n = snprintf(b, sizeof b, "[DUMP] tid %u: no regs\n", u->tid); write(2, b, n); continue; }
         u32 id = (u32)r[REG_RAX]; m = mod_for(r[REG_RIP], &off);
-        n = snprintf(b, sizeof b, "[DUMP] tid %u%s in %s(%#llx,%#llx,%#llx,%#llx) rip=%s+%#llx\n", u->tid, u->is_main ? " (main)" : "", id < 8192 && sysnames[id] ? sysnames[id] : "?", (unsigned long long)r[REG_R10], (unsigned long long)r[REG_RDX], (unsigned long long)r[REG_R8], (unsigned long long)r[REG_R9], m, (unsigned long long)off); write(2, b, n);
+        n = snprintf(b, sizeof b, "[DUMP] tid %u host=%d%s in %s(%#llx,%#llx,%#llx,%#llx) rip=%s+%#llx\n", u->tid, u->nth ? (int)u->nth->tid : 0, u->is_main ? " (main)" : "", id < 8192 && sysnames[id] ? sysnames[id] : "?", (unsigned long long)r[REG_R10], (unsigned long long)r[REG_RDX], (unsigned long long)r[REG_R8], (unsigned long long)r[REG_R9], m, (unsigned long long)off); write(2, b, n);
         u64 *sp = (u64 *)r[REG_RSP]; int hits = 0;
         for (int k = 0; k < 4096 && hits < 48; k++) { u64 tmpv; struct iovec li = { &tmpv, 8 }, ri = { &sp[k], 8 }; if (syscall(SYS_process_vm_readv, getpid(), &li, 1, &ri, 1, 0) != 8) break; m = mod_for(sp[k], &off); if (strcmp(m, "?")) { n = snprintf(b, sizeof b, "   [+%#x] %s+%#llx\n", k * 8, m, (unsigned long long)off); write(2, b, n); hits++; } }
         /* WoW64 thread: the i386 CONTEXT lives at TEB64.TlsSlots[WOW64_TLS_CPURESERVED=1] + 4; print eip/esp/ebp and the module addresses on the 32-bit stack */

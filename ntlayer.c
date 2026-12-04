@@ -15,6 +15,7 @@ static __thread unsigned long alt_lo, alt_hi;   /* this thread's sigaltstack (SS
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <dirent.h>
 #include <fnmatch.h>
 #include <poll.h>
@@ -1921,7 +1922,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         u32 n = strlen(nm), need = 0x68 + n * 2 + 2; if (c->a[4]) *(u32 *)c->a[4] = need; if (len < need) return ST_INFO_LEN;
         memset(b, 0, 0x68); *(u16 *)b = n * 2; *(u16 *)(b + 2) = n * 2 + 2; *(u64 *)(b + 8) = (u64)(b + 0x68); *(u32 *)(b + 0x54) = 0x1f01ff; b[0x5a] = idx;
         for (u32 i = 0; i < n; i++) ((u16 *)(b + 0x68))[i] = nm[i]; ((u16 *)(b + 0x68))[n] = 0; return ST_OK; }
-    if (IS("NtQueryObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); if (h && h_is_selfproc(H2I(c->a[0]))) h = &htab[H2I(c->a[0])]; u8 *b = (u8 *)c->a[2]; if (!h) return ST_INVALID_HANDLE; if (c->a[4]) *(u32 *)c->a[4] = 2; if ((u32)c->a[3] < 2) return ST_INFO_LEN; b[0] = h->inherit ? 1 : 0; b[1] = 0; return ST_OK; }
+    if (IS("NtQueryObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); if (h && h_is_selfproc(H2I(c->a[0]))) h = &htab[H2I(c->a[0])]; u8 *b = (u8 *)c->a[2]; if (!h) return ST_INVALID_HANDLE; if (c->a[4]) *(u32 *)c->a[4] = 2; if ((u32)c->a[3] < 2) return ST_INFO_LEN; b[0] = h->inherit ? 1 : 0; b[1] = 0; if (getenv("NT_HTRACE")) fprintf(stderr, "[ht %d] handle flags %#llx type=%d inherit=%d path=%.60s\n", getpid(), (unsigned long long)c->a[0], h->type, (int)h->inherit, h->path); return ST_OK; }
     if (IS("NtSetInformationObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); if (h && h_is_selfproc(H2I(c->a[0]))) h = &htab[H2I(c->a[0])]; if (!h) return ST_INVALID_HANDLE; if ((u32)c->a[3] < 2) return ST_INFO_LEN; h->inherit = ((u8 *)c->a[2])[0] != 0; return ST_OK; }
     { int rh; NTSTATUS rs = reg_syscall(name, c->a, &rh); if (rh) return rs; }
     if (IS("NtClose") && h_is_selfproc(H2I(A(0)))) { htab[H2I(A(0))].type = H_NONE; return ST_OK; }
@@ -2279,7 +2280,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     }
     if (IS("NtOpenSection")) {   /* only sections that another handle created by name; KnownDlls etc. stay absent */
         struct objattr *oa = (struct objattr *)A(2); char n[300] = ""; if (oa) get_objname(oa, n, sizeof n); if (!n[0]) return ST_NOT_FOUND;
-        int i = h_alloc(H_SECTION); if (!i) return ST_NO_MEMORY;
+        int i = h_alloc(H_SECTION); if (!i) return ST_NO_MEMORY; htab[i].inherit = oa && (oa->attrs & 2) ? 1 : 0;
         if (!ns_section_open(n, oa, i)) { htab[i].type = H_NONE; return ST_NOT_FOUND; }
         htab[i].gacc = sec_map_generic((u32)A(1)); htab[i].gaccv = 1; *(u64 *)A(0) = I2H(i); return ST_OK; }
     if (IS("NtOpenFile") || IS("NtCreateFile")) {
@@ -2474,6 +2475,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     if (IS("NtCreateSection")) {
         u64 *ph = (u64 *)A(0); u32 prot = (u32)A(4), attrs = (u32)A(5); struct handle *fh = h_get(A(6));
         int i = h_alloc(H_SECTION); if (!i) return ST_NO_MEMORY;
+        htab[i].inherit = A(2) && (((struct objattr *)A(2))->attrs & 2) ? 1 : 0;   /* CreateFileMapping's SECURITY_ATTRIBUTES.bInheritHandle: Chromium's broker puts DLL sections in the child's handle list, which kernel32 rejects (87) for non-inheritable ones */
         htab[i].attrs = attrs; htab[i].gacc = sec_map_generic((u32)A(1)); htab[i].gaccv = 1; htab[i].nodacl = A(2) && sd_empty_dacl(*(u8 **)(A(2) + 0x20));
         char sn[300] = ""; struct objattr *soa = (struct objattr *)A(2); if (soa) get_objname(soa, sn, sizeof sn);
         if (sn[0] && !(attrs & 0x1000000) && ns_section_open(sn, soa, i)) { *ph = I2H(i); return (NTSTATUS)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */ }
