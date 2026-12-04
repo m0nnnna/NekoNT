@@ -726,6 +726,71 @@ K(MmMapViewOfSection)(struct ksec *k, void *proc, u64 *base, u64 zb, u64 commit,
 K(MmUnmapViewOfSection)(void *proc, void *base) { return ntk_unmap_view((u64)base); }
 K(MmUnmapViewInSessionSpace)(void *base) { return ntk_unmap_view((u64)base); }
 K(MmUnmapViewInSystemSpace)(void *base) { return ntk_unmap_view((u64)base); }
+/* Atom tables. ntdll's allocate their entries from the process heap, which is private to the process that made the table; win32k keeps the window
+   station's table (class and message atoms) in shared memory, so in a session the table is made here, in the shared arena. Outside a session the
+   ntdll functions are called as before. */
+#define KAT_MAX 2048
+#define KAT_NAME 128
+struct katom { u16 atom, refs; u8 pinned, len; u16 pad; u16 name[KAT_NAME]; };
+struct katab { u32 magic; int n; u16 next; struct katom e[KAT_MAX]; };
+static void *ntk_ntdll_fn(const char *n) { return find_export(ntdll_img, n); }
+static int kat_name(const u16 *in, u16 *out, u32 *len)   /* NUL-terminated name -> upper-cased copy */
+{ u32 n = 0; while (in[n] && n < KAT_NAME) { u16 c = in[n]; out[n] = c >= 'a' && c <= 'z' ? c - 32 : c; n++; } if (in[n]) return 0; *len = n; return 1; }
+static int kat_int(const u16 *nm, u16 *atom)   /* "#123" is the integer atom 123 */
+{ if (nm[0] != '#' || !nm[1]) return 0; u32 v = 0; for (int i = 1; nm[i]; i++) { if (nm[i] < '0' || nm[i] > '9') return 0; v = v * 10 + (nm[i] - '0'); if (v > 0xffff) return 0; } if (!v || v >= 0xC000) return 0; *atom = (u16)v; return 1; }
+static struct katom *kat_find(struct katab *t, const u16 *up, u32 len)   /* up is upper-case; stored names keep their spelling */
+{ for (int i = 0; i < t->n; i++) { struct katom *e = &t->e[i]; if (!e->atom || e->len != len) continue; u32 k = 0; for (; k < len; k++) { u16 c = e->name[k]; if (c >= 'a' && c <= 'z') c -= 32; if (c != up[k]) break; } if (k == len) return e; } return NULL; }
+static struct katom *kat_atom(struct katab *t, u16 a) { for (int i = 0; i < t->n; i++) if (t->e[i].atom == a) return &t->e[i]; return NULL; }
+K(RtlCreateAtomTable)(u32 sz, struct katab **out)
+{
+    if (kp_fd < 0) return ((u64 MS (*)(u32, void *))ntk_ntdll_fn("RtlCreateAtomTable"))(sz, out);
+    struct katab *t = ntk_salloc(sizeof *t); if (!t) return 0xC0000017; t->magic = 0x4154424b; t->next = 0xC000; *out = t; return 0;
+}
+K(RtlDestroyAtomTable)(struct katab *t) { if (kp_fd < 0) return ((u64 MS (*)(void *))ntk_ntdll_fn("RtlDestroyAtomTable"))(t); if (t) kp_free(t); return 0; }
+K(RtlAddAtomToAtomTable)(struct katab *t, u16 *nm, u16 *atom)
+{
+    if (kp_fd < 0) return ((u64 MS (*)(void *, void *, void *))ntk_ntdll_fn("RtlAddAtomToAtomTable"))(t, nm, atom);
+    if ((u64)nm < 0x10000) { if (atom) *atom = (u16)(u64)nm; return 0; }
+    u16 ia, up[KAT_NAME]; u32 len;
+    if (kat_int(nm, &ia)) { *atom = ia; return 0; }
+    if (!kat_name(nm, up, &len)) return 0xC0000106; if (!len) return 0xC000000D;
+    ntk_kl_acq(); struct katom *e = kat_find(t, up, len); u64 st = 0;
+    if (e) { if (e->refs != 0xffff) e->refs++; *atom = e->atom; }
+    else if (t->n < KAT_MAX && t->next < 0xFFFF) { e = &t->e[t->n++]; e->atom = t->next++; e->refs = 1; e->len = (u8)len; e->pinned = 0; for (u32 i = 0; i < len; i++) e->name[i] = nm[i]; *atom = e->atom; }
+    else st = 0xC0000017;
+    ntk_kl_rel();
+    return st;
+}
+K(RtlLookupAtomInAtomTable)(struct katab *t, u16 *nm, u16 *atom)
+{
+    if (kp_fd < 0) return ((u64 MS (*)(void *, void *, void *))ntk_ntdll_fn("RtlLookupAtomInAtomTable"))(t, nm, atom);
+    if ((u64)nm < 0x10000) { if (atom) *atom = (u16)(u64)nm; return 0; }
+    u16 ia, up[KAT_NAME]; u32 len; if (kat_int(nm, &ia)) { *atom = ia; return 0; }
+    if (!kat_name(nm, up, &len)) return 0xC0000106;
+    ntk_kl_acq(); u64 st = 0xC0000034; struct katom *e = kat_find(t, up, len); if (e) { *atom = e->atom; st = 0; }
+    ntk_kl_rel(); return st;
+}
+K(RtlDeleteAtomFromAtomTable)(struct katab *t, u16 atom)
+{
+    if (kp_fd < 0) return ((u64 MS (*)(void *, u32))ntk_ntdll_fn("RtlDeleteAtomFromAtomTable"))(t, atom);
+    ntk_kl_acq(); struct katom *e = kat_atom(t, atom); u64 st = 0xC0000008 /* INVALID_HANDLE */;
+    if (e) { if (e->pinned) st = 0xC0000030 /* INVALID_PARAMETER_MIX? treat as busy */; else { if (e->refs > 1) e->refs--; else e->atom = 0; st = 0; } }
+    ntk_kl_rel(); return st;
+}
+K(RtlPinAtomInAtomTable)(struct katab *t, u16 atom)
+{
+    if (kp_fd < 0) return ((u64 MS (*)(void *, u32))ntk_ntdll_fn("RtlPinAtomInAtomTable"))(t, atom);
+    if (atom < 0xC000) return 0;
+    ntk_kl_acq(); struct katom *e = kat_atom(t, atom); u64 st = 0xC0000008; if (e) { e->pinned = 1; st = 0; } ntk_kl_rel(); return st;
+}
+K(RtlQueryAtomInAtomTable)(struct katab *t, u16 atom, u32 *refs, u32 *pins, u16 *name, u32 *namelen)
+{
+    if (kp_fd < 0) return ((u64 MS (*)(void *, u32, void *, void *, void *, void *))ntk_ntdll_fn("RtlQueryAtomInAtomTable"))(t, atom, refs, pins, name, namelen);
+    ntk_kl_acq(); u64 st = 0;
+    if (atom < 0xC000) { if (!atom) st = 0xC0000008; else { if (refs) *refs = 1; if (pins) *pins = 1; if (name && namelen) { char b[8]; int n = snprintf(b, sizeof b, "#%u", atom); u32 cap = *namelen / 2; if (cap > (u32)n) { for (int i = 0; i < n; i++) name[i] = b[i]; name[n] = 0; *namelen = n * 2; } else { *namelen = n * 2; st = 0xC0000023; } } } }
+    else { struct katom *e = kat_atom(t, atom); if (!e) st = 0xC0000008; else { if (refs) *refs = e->refs; if (pins) *pins = e->pinned; if (name && namelen) { u32 cap = *namelen / 2; if (cap > e->len) { memcpy(name, e->name, e->len * 2); name[e->len] = 0; *namelen = e->len * 2; } else { *namelen = e->len * 2; st = 0xC0000023; } } } }
+    ntk_kl_rel(); return st;
+}
 /* the logon id of the token: always 0, which is the user LUID of the window station here (nothing ever calls NtUserSetWindowStationUser), so that every process is interactive on it (win32k compares LUIDs) */
 K(SeQueryAuthenticationIdToken)(void *tok, u32 *luid) { if (luid) { luid[0] = 0; luid[1] = 0; } return 0; }
 K(MmSecureVirtualMemory)(void *a, u64 s, u32 p) { return (u64)a ? (u64)a : 1; }
@@ -1382,7 +1447,7 @@ static const struct kfn kfns[] = {
     { "ExAcquireResourceExclusiveLite", (void *)k_LockXTry }, { "ExEnterCriticalRegionAndAcquireResourceExclusive", (void *)k_LockX },
     { "ExEnterCriticalRegionAndAcquireResourceShared", (void *)k_LockS }, { "ExIsResourceAcquiredExclusiveLite", (void *)k_IsOwnedX },
     { "ExAcquireRundownProtection", (void *)k_One }, { "KeIsAttachedProcess", (void *)k_Nop },
-    KF(ZwAllocateVirtualMemory), KF(ZwFreeVirtualMemory), KF(SeQueryAuthenticationIdToken), KF(MmCreateSection), KF(MmMapViewInSessionSpace), KF(MmMapViewInSystemSpace), KF(MmMapViewOfSection), KF(MmUnmapViewOfSection), KF(MmUnmapViewInSessionSpace), KF(MmUnmapViewInSystemSpace),
+    KF(ZwAllocateVirtualMemory), KF(ZwFreeVirtualMemory), KF(SeQueryAuthenticationIdToken), KF(RtlCreateAtomTable), KF(RtlDestroyAtomTable), KF(RtlAddAtomToAtomTable), KF(RtlLookupAtomInAtomTable), KF(RtlDeleteAtomFromAtomTable), KF(RtlPinAtomInAtomTable), KF(RtlQueryAtomInAtomTable), KF(MmCreateSection), KF(MmMapViewInSessionSpace), KF(MmMapViewInSystemSpace), KF(MmMapViewOfSection), KF(MmUnmapViewOfSection), KF(MmUnmapViewInSessionSpace), KF(MmUnmapViewInSystemSpace),
     KF(MmSecureVirtualMemory), KF(MmUnsecureVirtualMemory), KF(ObCreateObject), KF(ObInsertObject), KF(ObReferenceObjectByHandle),
     KF(ObReferenceObjectByPointer), KF(ObOpenObjectByPointer), KF(ObOpenObjectByName), KF(ObCloseHandle), KF(ObGetObjectType),
     KF(ObSetHandleAttributes), KF(ObFindHandleForObject), KF(PsLookupProcessByProcessId), KF(PsLookupThreadByThreadId),
