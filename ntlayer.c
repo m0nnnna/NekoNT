@@ -2544,7 +2544,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
                     : mmap(*pbase ? (void *)*pbase : NULL, (sz + 0xfff) & ~0xfffull, vprot, vfl | (*pbase ? MAP_FIXED_NOREPLACE : 0), s->fd, A(5) ? *(u64 *)A(5) : 0);
             if (getenv("NT_SHVIEW")) fprintf(stderr, "[shview] %s %s off=%#llx sz=%#llx prot=%#x -> %p\n", vfl == MAP_SHARED ? "SHARED" : "private", s->path, A(5) ? (unsigned long long)*(u64 *)A(5) : 0ULL, (unsigned long long)sz, (u32)A(9), m);
             if (m != MAP_FAILED && *pbase && (u64)m != *pbase) { munmap(m, (sz + 0xfff) & ~0xfffull); m = MAP_FAILED; }
-            if (m == MAP_FAILED) return *pbase ? (NTSTATUS)0xC0000018 : ST_NO_MEMORY; resv_add_view((u64)m, (sz + 0xfff) & ~0xfffull); *pbase = (u64)m; *psize = (sz + 0xfff) & ~0xfffull; return ST_OK;
+            if (m == MAP_FAILED) return *pbase ? (NTSTATUS)0xC0000018 : ST_NO_MEMORY; resv_add_view((u64)m, (sz + 0xfff) & ~0xfffull); *pbase = (u64)m; *psize = (sz + 0xfff) & ~0xfffull; if (getenv("NT_VMLOG")) fprintf(stderr, "[vm pid=%d] M file %s -> %#lx size=%#lx\n", (int)getpid(), s->path, (u64)m, (u64)*psize); return ST_OK;
         }
         void *m = mmap(NULL, 0x100000, vprot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); resv_add((u64)m, 0x100000); *pbase = (u64)m; return ST_OK;
     }
@@ -2555,10 +2555,17 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         static int nounmap = -1; if (nounmap < 0) nounmap = getenv("NT_NOUNMAP") != NULL;
         struct handle *ph = h_get(A(0)); if (nounmap || (ph && ph != &htab[MAXH-1] && ph->type == H_PROCESS)) return ST_OK;
         u64 a = A(1);
+        { static int vl = -1; if (vl < 0) vl = getenv("NT_VMLOG") != NULL;
+          if (vl) { int f = -1; for (int i = 0; i < nresv; i++) if (a >= resvs[i].base && a < resvs[i].base + resvs[i].size) { f = i; break; }
+              fprintf(stderr, "[vm pid=%d] U base=%#lx -> resv %s base=%#lx size=%#lx view=%d\n", (int)getpid(), a, f < 0 ? "none" : "hit", f < 0 ? 0 : resvs[f].base, f < 0 ? 0 : resvs[f].size, f < 0 ? 0 : resvs[f].view); } }
 #ifdef NT_VKD
         if (vkd_mem_overlaps(a, a + 1)) return (NTSTATUS)0xC0000019;   /* STATUS_NOT_MAPPED_VIEW: a host library's mapping is no view of the program's */
 #endif
-        for (int i = 0; i < nresv; i++) if (resvs[i].view && a >= resvs[i].base && a < resvs[i].base + resvs[i].size) {
+        /* only a view's own base unmaps it: NtUnmapViewOfSection with an address inside a view fails on Windows (STATUS_NOT_MAPPED_VIEW). Matching anywhere
+           inside let a stray unmap of 0x...d30000 (win32k's font view bookkeeping) drop the whole 3MB sortdefault.nls view of a WebView2 process, whose
+           next string compare then read through freed memory (kernelbase append_weights / get_char_type access violations) */
+        for (int i = 0; i < nresv; i++) if (resvs[i].view && a > resvs[i].base && a < resvs[i].base + resvs[i].size) return (NTSTATUS)0xC0000019;   /* STATUS_NOT_MAPPED_VIEW */
+        for (int i = 0; i < nresv; i++) if (resvs[i].view && a == resvs[i].base) {
             u64 b = resvs[i].base, sz = resvs[i].size; munmap((void *)b, sz); resv_del(b); if (b < 0x100000000ull) low_freed(b); return ST_OK; }
         /* The main exe's image view at its exact base is unmapped too (NT_IMGUNMAP=1: any image but ntdll; DLL views are otherwise
            still kept, FreeLibrary never unmapped them here): Wow_loader's anti-tamper remaps Wow.exe by copying it into a pagefile
