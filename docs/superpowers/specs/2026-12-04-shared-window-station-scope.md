@@ -247,3 +247,15 @@ Known gaps, not done:
 - One presenter for all processes' windows is untested visually (the first process presents; the attached ones do not spawn a
   viewer and do not publish the window list).
 - `NT_SESSION` is opt-in. The manager would set it for apps that need two processes to share windows (WebView2).
+
+### Update 4: presenter handover and exit cleanup (2026-12-05)
+
+- The presenting process is recorded in the session registry. When it is gone, the first surviving process to notice takes
+  over the viewer, the window list and host input. Drawing by any process now starts the viewer.
+- A process that exits through NtTerminateProcess on itself runs win32k's thread and process exit callouts, so its windows
+  no longer stay behind in the session.
+- `tests/xlife_run.sh` checks both.
+
+Still open: processes that are killed or crash (no callouts run); windows of other threads of an exiting process; the
+presenter's window list is only refreshed while it makes calls or waits in the message loop (a launcher blocked in
+WaitForSingleObject does not refresh it); none of this has been seen with a real host window yet.

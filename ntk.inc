@@ -1930,6 +1930,15 @@ static void ntk_w32_thread_exit(void)
     NTSTATUS MS (*tc)(void *, u32) = ((void **)ntk_callouts)[1]; if (!tc) return;
     NTSTATUS st = tc(ntk_ethread, 1 /* PsW32ThreadCalloutExit */); if (trace) fprintf(stderr, "[ntk] thread exit callout -> %#x (w32thread=%#lx)\n", (u32)st, ntk_w32_thread);
 }
+/* Session: win32k outlives this process, so what it owns (windows, classes, hooks, queues) has to be torn down before it goes.
+   Without a session the whole win32k dies with the process and there is nothing to do. */
+static void ntk_w32_process_exit(void)
+{
+    if (kp_fd < 0 || !ntk_callouts || !ntk_session_done || ntk_exiting) return;
+    ntk_w32_thread_exit();
+    NTSTATUS MS (*pc)(void *, u8) = ((void **)ntk_callouts)[0]; if (!pc) return;
+    NTSTATUS st = pc(ntk_eprocess, 0); if (getenv("NT_PROCLOG")) fprintf(stderr, "[session %d] process exit callout -> %#x\n", (int)getpid(), (u32)st);
+}
 typedef u64 MS (*kfn16)(u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64);
 #include "clipboard.inc"
 static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)

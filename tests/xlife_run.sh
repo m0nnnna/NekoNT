@@ -13,6 +13,7 @@ run() { NT_WINLOG=1 NT_SESSION=1 NT_QUIET=1 NT_WIN32K=1 NT_W32K_SESSION=1 NT_WAT
 run 'C:\xlife.exe'
 if grep -q 'B OK' "$ROOT/c/xlife_b.txt" 2>/dev/null; then echo "PASS xlife second process after the first one exited"; else echo "FAIL xlife second process after the first one exited: $(tr -d '\r' < "$ROOT/c/xlife_b.txt" 2>/dev/null | tr '\n' '|')"; fail=1; fi
 if grep -q 'presenting the session from here' "$d/run.log"; then echo "PASS xlife presenter handover"; else echo "FAIL xlife presenter handover"; fail=1; fi
+if sed -n '/presenting the session from here/,$p' "$d/run.log" | grep -q "'lifeLeader'"; then echo "FAIL xlife exited process's window is gone"; fail=1; else echo "PASS xlife exited process's window is gone"; fi
 run 'C:\xlife.exe' A
 if grep -q 'A OK' "$ROOT/c/xlife_a.txt" 2>/dev/null; then echo "PASS xlife first process after a second one exited"; else echo "FAIL xlife first process after a second one exited: $(tr -d '\r' < "$ROOT/c/xlife_a.txt" 2>/dev/null | tr '\n' '|')"; fail=1; fi
 rm -f "$ROOT"/c/xlife_*.txt "$ROOT/c/xlife.exe"
