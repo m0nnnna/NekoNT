@@ -458,7 +458,7 @@ struct kreg {
     volatile int w32state;   /* 0 nobody has started win32k, 1 one process is bringing it up, 2 it is up */
     u64 ssdt, ssdt_limit, sspt; u8 callouts[0x100];
     int nkm; struct { char name[64]; u64 base; } km[8];
-    int nnamed; u64 named[64];
+    int nnamed; u64 named[512];
     u64 fb_addr; int fb_fd_num;
     volatile u32 shinit[8];  /* per module slot: bit set once its writable sections were copied into the session file */
     int nproc; struct { u64 ntid, ep; } proc[256];
@@ -818,7 +818,20 @@ K(MmUnsecureVirtualMemory)(void *h) { return 0; }
 
 /* ---- object manager (single address space, objects are heap blocks) ---- */
 struct kobj { u32 magic; int refs; u64 type; char name[128]; u8 obhdr[0x50]; };  /* obhdr = OBJECT_HEADER_NAME_INFO (0x20) + OBJECT_HEADER (0x30) right before the body */
-static struct kobj *ntk_named[64]; static int ntk_nnamed;
+/* Named objects. In a shared session the list lives in the arena: a window station or desktop one process creates (Chromium's
+   sandbox makes an alternate pair for its renderers) has to open by name in the others. */
+static struct kobj *ntk_named_own[512]; static int ntk_nnamed_own;
+static void ntk_named_add(struct kobj *h)
+{
+    if (kp_fd < 0) { if (ntk_nnamed_own < 512) ntk_named_own[ntk_nnamed_own++] = h; return; }
+    ntk_kl_acq(); struct kreg *r = &kp_h->reg; if (r->nnamed < 512) { r->named[r->nnamed] = (u64)h; __atomic_store_n(&r->nnamed, r->nnamed + 1, __ATOMIC_RELEASE); } ntk_kl_rel();
+}
+static struct kobj *ntk_named_find(const char *n)
+{
+    int cnt = kp_fd < 0 ? ntk_nnamed_own : __atomic_load_n(&kp_h->reg.nnamed, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < cnt; i++) { struct kobj *h = kp_fd < 0 ? ntk_named_own[i] : (struct kobj *)kp_h->reg.named[i]; if (!strcasecmp(h->name, n)) return h; }
+    return NULL;
+}
 K(ObCreateObject)(u32 mode, u64 type, struct objattr *oa, u32 own, void *pc, u32 size, u32 pcg, u32 npcg, u64 *out)
 {
     struct kobj *h = ntk_salloc(sizeof *h + size + 16); h->magic = 0x4B4F424A; h->refs = 1; h->type = type;
@@ -837,7 +850,7 @@ static int ntk_handle_for(struct kobj *h, u64 body)
 }
 K(ObInsertObject)(u64 body, void *acc, u32 desired, u32 bias, u64 *newobj, u64 *handle)
 {
-    struct kobj *h = (struct kobj *)body - 1; if (h->name[0] && ntk_nnamed < 64) ntk_named[ntk_nnamed++] = h;
+    struct kobj *h = (struct kobj *)body - 1; if (h->name[0]) ntk_named_add(h);
     if (newobj) *newobj = body;
     if (handle) *handle = I2H(ntk_handle_for(h, body)); return 0;
 }
@@ -875,9 +888,9 @@ K(ObOpenObjectByName)(struct objattr *oa, u64 type, u32 mode, void *state, u32 a
             }
         }
     }
-    for (int i = 0; i < ntk_nnamed; i++) if (!strcasecmp(ntk_named[i]->name, n)) { *handle = I2H(ntk_handle_for(ntk_named[i], (u64)(ntk_named[i] + 1))); return 0; }
-    if (kp_fd >= 0 && strchr(n, '\\')) { const char *leaf = strrchr(n, '\\') + 1;   /* a session-relative path (\Sessions\1\Windows\WindowStations\WinSta0): the named objects here are kept by leaf name */
-        for (int i = 0; i < ntk_nnamed; i++) if (!strcasecmp(ntk_named[i]->name, leaf)) { *handle = I2H(ntk_handle_for(ntk_named[i], (u64)(ntk_named[i] + 1))); return 0; } }
+    struct kobj *no = ntk_named_find(n);
+    if (!no && kp_fd >= 0 && strchr(n, '\\')) no = ntk_named_find(strrchr(n, '\\') + 1);   /* a session-relative path (\Sessions\1\Windows\WindowStations\WinSta0): the named objects here are kept by leaf name */
+    if (no) { *handle = I2H(ntk_handle_for(no, (u64)(no + 1))); return 0; }
     if (trace) fprintf(stderr, "[ntk] ObOpenObjectByName: '%s' not found\n", n);
     return ST_NOT_FOUND;
 }
@@ -1818,7 +1831,6 @@ static void ntk_boot(void)
         struct kreg *r = &kp_h->reg;
         for (int k = 0; k < r->nkm; k++) { int have = 0; for (int j = 0; j < nkmods; j++) if (!strcasecmp(kmods[j].name, r->km[k].name)) have = 1; if (!have) ntk_load(r->km[k].name, 0); }
         ntk_ssdt = (u64 *)r->ssdt; ntk_ssdt_limit = (u32)r->ssdt_limit; ntk_sspt = (u8 *)r->sspt; ntk_callouts = r->callouts;
-        ntk_nnamed = r->nnamed; for (int k = 0; k < r->nnamed; k++) ntk_named[k] = (struct kobj *)r->named[k];
         for (int k = 0; k < r->nfv; k++) { int fd = open(r->fv[k].path, O_RDONLY); void *m = fd >= 0 ? mmap((void *)r->fv[k].va, r->fv[k].size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED_NOREPLACE, fd, r->fv[k].off) : MAP_FAILED;
             if (fd >= 0) close(fd); if (m != (void *)r->fv[k].va) fprintf(stderr, "[session] cannot map the session view of %s\n", r->fv[k].path); else resv_add(r->fv[k].va, r->fv[k].size); }
         ntk_fb_fd = atoi(getenv("NT_SESSION_FBFD") ? getenv("NT_SESSION_FBFD") : "-1");
@@ -1857,7 +1869,6 @@ static void ntk_publish_session(void)
     struct kreg *r = &kp_h->reg;
     r->ssdt = (u64)ntk_ssdt; r->ssdt_limit = ntk_ssdt_limit; r->sspt = (u64)ntk_sspt; if (ntk_callouts) memcpy(r->callouts, ntk_callouts, 0x100);
     r->nkm = nkmods; for (int i = 0; i < nkmods && i < 8; i++) { snprintf(r->km[i].name, sizeof r->km[i].name, "%s", kmods[i].name); r->km[i].base = (u64)kmods[i].base; }
-    r->nnamed = ntk_nnamed; for (int i = 0; i < ntk_nnamed; i++) r->named[i] = (u64)ntk_named[i];
     __atomic_store_n(&r->w32state, 2, __ATOMIC_RELEASE);
     fprintf(stderr, "[session] win32k published for other processes (%d modules, %d named objects)\n", r->nkm, r->nnamed);
 }
