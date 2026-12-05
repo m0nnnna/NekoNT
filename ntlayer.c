@@ -1582,6 +1582,7 @@ static NTSTATUS npipe_wait(const u8 *b, u32 len)
         if (ntk_now100() >= deadline) return (NTSTATUS)0xC00000B5;
         if (ut_multi()) { ntk_watch_reset(); ut_sleep_bo(&bo, 0, 0, 20000); } else usleep(5000); pio_poll(); }
 }
+static int pipe_gone(struct handle *h) { char c; return h->fd >= 0 && recv(h->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0; }
 /* FSCTL_PIPE_LISTEN on a cross-process instance */
 static int ut_multi(void); static void ntk_watch_reset(void); static void ntk_watch_fd(int fd); static void ut_sleep_bo(i64 *bo, int timed, i64 deadline, i64 cap); static void pio_poll(void); static int pio_cancel(struct handle *h, u64 iosb);
 static int pio_queue_accept(struct handle *h, u64 evt, u64 ctx, u64 iosb);
@@ -1940,6 +1941,9 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         else if (code == 0x110008 && h_get(A(0))->async && !h_get(A(0))->xpl && strcasestr(h_get(A(0))->path, "\\lrpc\\")) return 0x103;  /* LRPC (OLE/COM) server: no cross-process client ever connects; leave the overlapped listen pending instead of faking a connection (rpcrt4 would spin creating instances/threads) */
         if (code == 0x110008 && h_get(A(0))->xpl) { r = xpl_listen(h_get(A(0)), A(1), A(3), A(4)); PTR("listen %s -> %#x\n", h_get(A(0))->path, r); if (r == 0x103) return r; }
         else if (code == 0x110004 && h_get(A(0))->xpl) { xpl_disconnect(h_get(A(0))); r = ST_OK; }
+        else if (code == 0x110008 && pipe_gone(h_get(A(0)))) {             /* the only client left and none can ever connect: wait, don't claim a connection (crashpad-handler spun on listen/read) */
+            if (h_get(A(0))->async) return 0x103;
+            for (i64 bo = 0;;) { if (ut_multi()) { ntk_watch_reset(); ut_sleep_bo(&bo, 0, 0, 200000); } else usleep(20000); pio_poll(); } }
         else if (code == 0x110008) r = (NTSTATUS)0xC00000B2;               /* FSCTL_PIPE_LISTEN: client already connected (socketpair) */
         else if (code == 0x11400C) r = pipe_peek(h_get(A(0)), (u8 *)A(8), (u32)A(9), &info);   /* FSCTL_PIPE_PEEK */
         else if (code == 0x11C017) {   /* FSCTL_PIPE_TRANSCEIVE (TransactNamedPipe): write the request, then wait for and read the reply */
