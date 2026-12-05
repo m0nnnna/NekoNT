@@ -1,0 +1,49 @@
+From: NekoNT
+Subject: [PATCH] [WIN32K][USER32] Run global DLL hooks in other processes
+
+A global hook that lives in a DLL, set by another process, was skipped: the hooked process never ran it. win32k now calls it
+in the hooked thread, where user32 loads the DLL. user32 no longer calls the setting process's address when that load fails,
+and keeps the DLL loaded.
+---
+diff --git a/win32ss/user/ntuser/hook.c b/win32ss/user/ntuser/hook.c
+index 3db5532..f3475eb 100644
+--- a/win32ss/user/ntuser/hook.c
++++ b/win32ss/user/ntuser/hook.c
+@@ -1276,6 +1276,20 @@ co_HOOK_CallHooks( INT HookId,
+                 TRACE("\nGlobal Hook posting to another Thread! %d\n",HookId );
+                 Result = co_IntCallLowLevelHook(Hook, Code, wParam, lParam);
+              }
++             else if (ptiHook->ppi != pti->ppi && Hook->offPfn && Hook->ModuleName.Length)
++             {
++                /* A hook that lives in a DLL, set by another process: it runs
++                   here, in the hooked thread, after user32 loads the DLL. */
++                Result = co_IntCallHookProc( HookId,
++                                             Code,
++                                             wParam,
++                                             lParam,
++                                             Hook->Proc,
++                                             Hook->ihmod,
++                                             Hook->offPfn,
++                                             Hook->Ansi,
++                                            &Hook->ModuleName);
++             }
+              else if (ptiHook->ppi == pti->ppi)
+              {
+                 TRACE("\nGlobal Hook calling to another Thread! %d\n",HookId );
+diff --git a/win32ss/user/user32/windows/hook.c b/win32ss/user/user32/windows/hook.c
+index 653f28a..38e73c0 100644
+--- a/win32ss/user/user32/windows/hook.c
++++ b/win32ss/user/user32/windows/hook.c
+@@ -610,10 +610,8 @@ User32CallHookProcFromKernel(PVOID Arguments, ULONG ArgumentLength)
+         if (!(mod = LoadLibraryExW((LPCWSTR)Common->ModuleName, NULL, LOAD_WITH_ALTERED_SEARCH_PATH)))
+         {
+            ERR("Failed to load Hook Module.\n");
+-        }
+-        else
+-        {
+-           Loaded = TRUE; // Free it only when loaded.
++           /* Proc is an address in the process that set the hook. */
++           Proc = NULL;
+         }
+      }
+      if (mod)

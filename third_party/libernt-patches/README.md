@@ -40,3 +40,6 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
 - 0011-ntdll-keep-old-tls-vector: loading a DLL with implicit TLS reallocated the loading thread's TLS vector, freeing the old
   one while compiled code still held it (MSVC thread-safe statics), so OpenTTD 15.3 crashed at startup. The old vector is now
   left alive. Changes both ntdlls; before tools/wowbench/build-ntdll.sh, rebuild ldr/ldrinit.c.obj in the tree.
+- 0012-win32k-user32-hooks-across-processes: a global hook living in a DLL never ran in processes other than the one that set it.
+  Needed once processes share one win32k (NT_SESSION=1). Changes win32k.sys and both user32s; not yet in the published patched DLL
+  archive. Test: tests/xhook_run.sh.

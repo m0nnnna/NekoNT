@@ -52,6 +52,9 @@ fi
 both='kernel32 wininet msafd iphlpapi comdlg32 cfgmgr32 dnsapi mswsock'
 targets="dll/ntdll/ntdll.dll _wow64_i386/dll/ntdll/ntdll.dll"
 for n in $both; do targets="$targets dll/win32/$n/$n.dll _wow64_i386/dll/win32/$n/$n.dll"; done
+# 0012 changes win32k.sys and both user32s
+u=win32ss/user/user32/user32.dll
+targets="$targets win32ss/win32k.sys $u _wow64_i386/$u"
 say "building the patched DLLs"
 if [ -d "$HOME/.local/opt/rosbe/llvm/bin" ]; then PATH="$HOME/.local/opt/rosbe/llvm/bin:$PATH"; export PATH; fi
 # shellcheck disable=SC2086
@@ -71,7 +74,10 @@ python3 - "$B" "$R" "$L" "$OUT/$name" "$LIBERNT_COMMIT" "$nekont" "${toolchain:-
 import datetime, glob, os, sys, zipfile
 build, repo, src, out, commit, nekont, toolchain, *both = sys.argv[1:]
 dlls = {'Windows/system32/ntdll.dll': 'dll/ntdll/ntdll.dll',
-        'Windows/SysWOW64/ntdll.dll': '_wow64_i386/dll/ntdll/ntdll.dll'}
+        'Windows/SysWOW64/ntdll.dll': '_wow64_i386/dll/ntdll/ntdll.dll',
+        'Windows/system32/win32k.sys': 'win32ss/win32k.sys',
+        'Windows/system32/user32.dll': 'win32ss/user/user32/user32.dll',
+        'Windows/SysWOW64/user32.dll': '_wow64_i386/win32ss/user/user32/user32.dll'}
 for n in both:
     dlls[f'Windows/system32/{n}.dll'] = f'dll/win32/{n}/{n}.dll'
     dlls[f'Windows/SysWOW64/{n}.dll'] = f'_wow64_i386/dll/win32/{n}/{n}.dll'
