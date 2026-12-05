@@ -373,6 +373,10 @@ static HRESULT c_CreateColorBrushWithColor(struct itf *i, uint32_t c, void **out
 static HRESULT c_CreateContainerVisual(struct itf *i, void **out) { return make_visual(i->obj, FALSE, out); }
 static HRESULT c_CreateSpriteVisual(struct itf *i, void **out) { return make_visual(i->obj, TRUE, out); }
 
+/* surface brushes: nothing is painted, so the surface is not kept */
+static HRESULT c_CreateSurfaceBrush(struct itf *i, void **out) { return make_sink(i->obj, "Windows.UI.Composition.CompositionSurfaceBrush", out); }
+static HRESULT c_CreateSurfaceBrushWithSurface(struct itf *i, void *surface, void **out) { return c_CreateSurfaceBrush(i, out); }
+
 /* ICompositorDesktopInterop::CreateDesktopWindowTarget */
 static HRESULT dt_get_IsTopmost(struct itf *i, BYTE *b) { *b = i->obj->topmost; return S_OK; }
 static HRESULT di_CreateDesktopWindowTarget(struct itf *i, HWND hwnd, BOOL topmost, void **out)
@@ -401,6 +405,7 @@ static HRESULT make_compositor(void **out)
     v = add_itf(o, &id_compositor, "ICompositor", TRUE);
     v[7] = (void *)c_CreateColorBrush; v[8] = (void *)c_CreateColorBrushWithColor;
     v[9] = (void *)c_CreateContainerVisual; v[22] = (void *)c_CreateSpriteVisual;
+    v[23] = (void *)c_CreateSurfaceBrush; v[24] = (void *)c_CreateSurfaceBrushWithSurface;
     /* ICompositorInterop (CreateCompositionSurfaceForHandle, ...ForSwapChain, CreateGraphicsDevice): known, not implemented yet, so that a
        trace names the first call an app makes on it */
     { void **c2 = add_itf(o, &id_compositor2, "ICompositor2", TRUE);
