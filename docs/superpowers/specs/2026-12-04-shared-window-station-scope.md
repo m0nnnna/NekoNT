@@ -290,3 +290,5 @@ NtAddAtom/NtFindAtom/NtDeleteAtom use one atom table in the session (they were p
 Hooks and DDE (tests/xhook): WinEvents, low-level keyboard hooks and DDE worked as they were. Global DLL hooks set by another process were skipped by win32k (co_HOOK_CallHooks); fixed in LiberNT win32k hook.c, and user32 no longer calls the owner's address when the DLL does not load (other bitness). Needs the rebuilt win32k.sys, both user32.dll and a regenerated win32k.syms. IME not covered yet.
 
 Open: tests/xlife mode S hangs in about 1 run of 10 (also with the old DLLs).
+
+Update 8: the intermittent `xlife S` hang was a leaked shared klock hold (count 1, no holder recorded): a process killed between the two updates. The holder list is now the only record, one store per acquire/release (session header grew to 2 MB). The SIGUSR2 dump now says which klock the signalled thread waits for. After the fix: 78 stress runs without a hang; one further suite run stopped at round 8 of 12 and did not recur (cause not examined).

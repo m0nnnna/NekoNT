@@ -340,7 +340,9 @@ static void ntk_spawn_thread(const char *name, void (*fn)(void))
 /* ---- real locks (resources, push locks, fast mutexes): owner/shared tracking, contended acquirers yield ----
    The table lives in the session header when NT_SESSION is on, so that the USER lock and the rest of win32k's ERESOURCEs exclude other
    processes too; an owner is a token (pid << 32 | tid) and a lock whose owner process is gone is taken over. */
-struct klk { u64 addr; u64 owner; int excl; int shared; int sh[8]; };   /* sh: pids of the shared holders, so a dead one's hold can be dropped */
+enum { KL_NSH = 64 };
+struct klk { u64 addr; u64 owner; int excl; int sh[KL_NSH]; };   /* sh: one slot per shared hold, the holder's pid. It is the only record of them, so each
+   acquire and release is a single store and a process killed at any point cannot leave a hold nobody can drop */
 static struct klk ntk_locks_priv[4096];
 static struct klk *ntk_locks = ntk_locks_priv;
 static volatile int ntk_klock_priv;
@@ -361,9 +363,10 @@ static void ntk_kl_acq(void) { ntk_spin_acq(ntk_klock); }
 static void ntk_kl_rel(void) { __atomic_store_n(ntk_klock, 0, __ATOMIC_RELEASE); }
 static int ntk_tok_dead(u64 t) { return t && (int)(t >> 32) != getpid() && ntk_pid_gone((int)(t >> 32)); }   /* also true for a killed process nobody has waited for yet */
 static void ntk_unstick_gdi_object(u64 lockaddr, int deadpid);
+static int ntk_sharers(const struct klk *l) { int n = 0; for (int i = 0; i < KL_NSH; i++) n += l->sh[i] != 0; return n; }
 static void ntk_drop_dead_sharers(struct klk *l)
 {
-    for (int i = 0; i < 8; i++) if (l->sh[i] && l->sh[i] != (int)getpid() && ntk_pid_gone(l->sh[i])) { l->sh[i] = 0; if (l->shared > 0) l->shared--; }
+    for (int i = 0; i < KL_NSH; i++) if (l->sh[i] && l->sh[i] != (int)getpid() && ntk_pid_gone(l->sh[i])) l->sh[i] = 0;
 }
 static struct klk *ntk_lk(u64 a)
 {
@@ -372,6 +375,7 @@ static struct klk *ntk_lk(u64 a)
     return &ntk_locks[0];
 }
 static int ntk_nolocks = -1;
+static __thread u64 ntk_waitlk; static __thread int ntk_waitlk_sh;   /* the klock this thread is blocked on, for the SIGUSR2 dump */
 static int ntk_lock_x(u64 a, int wait)
 {
     if (ntk_nolocks < 0) ntk_nolocks = getenv("NT_NOLOCKS") != NULL; if (ntk_nolocks) return 1;
@@ -379,11 +383,11 @@ static int ntk_lock_x(u64 a, int wait)
     for (;;) {
         ntk_kl_acq(); struct klk *l = ntk_lk(a);
         if (ntk_tok_dead(l->owner)) { ntk_unstick_gdi_object(l->addr, (int)(l->owner >> 32)); l->owner = 0; l->excl = 0; }
-        if (l->shared) ntk_drop_dead_sharers(l);
-        if ((!l->owner || l->owner == me) && l->shared == 0) { l->owner = me; l->excl++; ntk_kl_rel(); return 1; }
+        int held = ntk_sharers(l); if (held) { ntk_drop_dead_sharers(l); held = ntk_sharers(l); }
+        if ((!l->owner || l->owner == me) && !held) { l->owner = me; l->excl++; ntk_kl_rel(); return 1; }
         ntk_kl_rel();
         if (!wait) return 0;
-        ntk_watch_reset(); ntk_watch(l); ntk_sleep(4000);
+        ntk_watch_reset(); ntk_watch(l); ntk_waitlk = a; ntk_waitlk_sh = 0; ntk_sleep(4000); ntk_waitlk = 0;
     }
 }
 static int ntk_lock_s(u64 a, int wait)
@@ -393,10 +397,14 @@ static int ntk_lock_s(u64 a, int wait)
     for (;;) {
         ntk_kl_acq(); struct klk *l = ntk_lk(a);
         if (ntk_tok_dead(l->owner)) { ntk_unstick_gdi_object(l->addr, (int)(l->owner >> 32)); l->owner = 0; l->excl = 0; }
-        if (!l->owner || l->owner == me) { l->shared++; for (int i = 0; i < 8; i++) if (!l->sh[i]) { l->sh[i] = (int)getpid(); break; } ntk_kl_rel(); return 1; }
+        if (!l->owner || l->owner == me) {
+            int i = 0; while (i < KL_NSH && l->sh[i]) i++;
+            if (i < KL_NSH) { l->sh[i] = (int)getpid(); ntk_kl_rel(); return 1; }
+            ntk_drop_dead_sharers(l);   /* every slot taken: wait for one */
+        }
         ntk_kl_rel();
         if (!wait) return 0;
-        ntk_watch_reset(); ntk_watch(l); ntk_sleep(4000);
+        ntk_watch_reset(); ntk_watch(l); ntk_waitlk = a; ntk_waitlk_sh = 1; ntk_sleep(4000); ntk_waitlk = 0;
     }
 }
 static void ntk_unlock(u64 a, int mode)
@@ -404,7 +412,7 @@ static void ntk_unlock(u64 a, int mode)
     if (ntk_nolocks) return;
     u64 me = ntk_tok(); ntk_kl_acq(); struct klk *l = ntk_lk(a); int kick = 0;
     if (mode == 1 || (mode == 0 && l->owner == me && l->excl > 0)) { if (l->excl > 0) { l->excl--; if (!l->excl) { l->owner = 0; kick = 1; } } }
-    else if (l->shared > 0) { l->shared--; for (int i = 0; i < 8; i++) if (l->sh[i] == (int)getpid()) { l->sh[i] = 0; break; } if (!l->shared) kick = 1; }
+    else for (int i = 0; i < KL_NSH; i++) if (l->sh[i] == (int)getpid()) { l->sh[i] = 0; kick = !ntk_sharers(l); break; }
     ntk_kl_rel(); if (kick) ntk_kick(l);
 }
 K(LockX)(u64 a) { ntk_lock_x(a, 1); return 0; }
@@ -463,7 +471,7 @@ static void *ntk_make_stub(const char *name)
 /* The arena starts with a header (allocator state, so that it can be shared). With NT_SESSION=1 the arena is a MAP_SHARED memfd: every
    process of a program tree maps the same bytes at the same address, which is the first step of one win32k session for all of them. A child
    inherits the memfd as NT_SESSION_FD. Without NT_SESSION the arena is private anonymous memory exactly as before. */
-#define KP_HDR 0x100000ull
+#define KP_HDR 0x200000ull
 #define KP_MODDATA (8ull << 24)   /* 8 module slots of 16 MB each follow the pool in the session file */
 #define KP_SECBASE (KPOOL_SIZE + KP_MODDATA)   /* then the section area: anonymous sections' bytes */
 #define KP_SECSIZE (4ull << 30)
