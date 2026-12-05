@@ -17,7 +17,16 @@ int main(int argc, char **argv)
         snprintf(b, sizeof b, "B alive after A exited: window %p, second window %p, EnumWindows %d\nB OK\n", h, h2, n); logline("C:\\xlife_b.txt", b); return 0; }
     if (argc > 1 && argv[1][0] == 'C') {   /* exits at once */
         mk("lifeC"); return 0; }
+    if (argc > 1 && argv[1][0] == 'D') {   /* to be killed: makes a window and pumps until then */
+        mk("lifeD"); for (;;) { MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); Sleep(10); } }
     PROCESS_INFORMATION pi;
+    if (argc > 1 && argv[1][0] == 'K') {   /* start D, kill it, its window must go away */
+        mk("lifeK"); spawn("C:\\xlife.exe D", &pi); HWND d = NULL; MSG m; DWORD e = GetTickCount() + 20000;
+        while (!d && GetTickCount() < e) { while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); Sleep(20); d = FindWindowA("lifeD", NULL); }
+        TerminateProcess(pi.hProcess, 1); e = GetTickCount() + 5000;
+        while (d && IsWindow(d) && GetTickCount() < e) { while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); Sleep(20); }
+        HWND h2 = mk("lifeK2");
+        snprintf(b, sizeof b, "killed child's window %p, still there %d, new window %p\n%s\n", d, d ? IsWindow(d) : -1, h2, d && !IsWindow(d) && h2 ? "K OK" : "K BAD"); logline("C:\\xlife_k.txt", b); return 0; }
     if (argc > 1 && argv[1][0] == 'A') {   /* start C, wait for it to end, then use the session */
         mk("lifeA"); spawn("C:\\xlife.exe C", &pi); WaitForSingleObject(pi.hProcess, 10000); Sleep(500);
         int n = 0; EnumWindows(en, (LPARAM)&n); HWND h2 = mk("lifeA2");

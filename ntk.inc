@@ -52,6 +52,7 @@ static i64 ntk_now100(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC,
 static int ntk_mouse_x, ntk_mouse_y;
 static void ntk_viewer_maybe(void);
 static void ntk_presenter_check(void);
+static void ntk_reap_dead_processes(void);
 static int lp_state; static void lp_after_sync(i64 t1, i64 t2);
 static int ntk_in_timers, ntk_present_ok; static int ntk_booted; static int ntk_input_fd = -1;
 static u64 ntk_call(const char *name, int nargs, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
@@ -138,7 +139,7 @@ static void ntk_timers_poll(void)
     if (ntk_in_timers) return;
     if (ntk_present_ok && idev_enabled()) { ntk_in_timers = 1; ntk_inject_script(idev_feed); idev_poll(ntk_input_fd); ntk_in_timers = 0; }
     else if (ntk_present_ok) { ntk_in_timers = 1; ntk_input_pump(); ntk_master_timer(); ntk_in_timers = 0; }
-    { static i64 last; i64 n = ntk_now100(); if (ntk_present_ok && n - last > 160000) { last = n; ntk_in_timers = 1; ntk_sync_drain(); ntk_in_timers = 0; ntk_presenter_check(); ntk_viewer_maybe(); } }
+    { static i64 last; i64 n = ntk_now100(); if (ntk_present_ok && n - last > 160000) { last = n; ntk_in_timers = 1; ntk_sync_drain(); ntk_in_timers = 0; ntk_presenter_check(); ntk_viewer_maybe(); ntk_in_timers = 1; ntk_reap_dead_processes(); ntk_in_timers = 0; } }
     ntk_in_timers = 1; i64 now = ntk_now100();
     for (int i = 0; i < 128; i++) if (ntk_timers[i].active && ntk_timers[i].deadline <= now) {
         struct ktimer_ent e = ntk_timers[i]; ntk_timers[i].active = 0;
@@ -462,7 +463,7 @@ struct kreg {
     int nnamed; u64 named[512];
     u64 fb_addr; int fb_fd_num;
     volatile u32 shinit[8];  /* per module slot: bit set once its writable sections were copied into the session file */
-    int nproc; struct { u64 ntid, ep; } proc[256];
+    int nproc; struct { u64 ntid, ep; int upid; } proc[256];
     int nthr; struct { u64 ntid, et; } thr[2048];
     u64 tebnext; int ntfree; u64 tfree[256];   /* TEB area: bump pointer and freed slots */
     u64 secnext; int nsfree; struct { u64 off, size; } sfree[512];   /* section backing area: bump pointer and freed ranges */
@@ -508,7 +509,7 @@ static void ntk_ep_ident(u8 *ep)
 {
     if (!ep) return; *(u64 *)(ep + ET_PID) = NTID(getpid());
     if (kp_fd < 0 || !kp_h) return;
-    ntk_kl_acq(); struct kreg *r = &kp_h->reg; int i; for (i = 0; i < r->nproc && r->proc[i].ntid != NTID(getpid()); i++) ; if (i < 256) { r->proc[i].ntid = NTID(getpid()); r->proc[i].ep = (u64)ep; if (i == r->nproc) r->nproc++; } ntk_kl_rel();
+    ntk_kl_acq(); struct kreg *r = &kp_h->reg; int i; for (i = 0; i < r->nproc && r->proc[i].ntid != NTID(getpid()); i++) ; if (i < 256) { r->proc[i].ntid = NTID(getpid()); r->proc[i].ep = (u64)ep; r->proc[i].upid = (int)getpid(); if (i == r->nproc) r->nproc++; } ntk_kl_rel();
 }
 static u64 ntk_lookup_ident(int thread, u64 ntid)
 {
@@ -594,7 +595,7 @@ K(PsGetCurrentThreadId)(void) { return ntk_cur_ntid(); }
 K(PsGetCurrentProcessWin32Process)(void) { return ntk_w32_process; }
 K(PsGetCurrentThreadWin32Thread)(void) { return ntk_w32_thread; }
 K(PsGetProcessWin32Process)(void *p) { if (kp_fd >= 0 && p && (u8 *)p != ntk_eprocess) return *(u64 *)((u8 *)p + ET_W32); return ntk_w32_process; }
-K(PsGetThreadWin32Thread)(void *t) { struct nthread *n = NULL; if (t && t != ntk_ethread && ut_ntid_by_ethread(t, &n) && n) return n->w32thread; return ntk_w32_thread; }
+K(PsGetThreadWin32Thread)(void *t) { struct nthread *n = NULL; if (t && t != ntk_ethread) { if (ut_ntid_by_ethread(t, &n) && n) return n->w32thread; } return ntk_w32_thread; }
 K(PsSetProcessWin32Process)(void *p, u64 w, u64 prev) { if (kp_fd >= 0 && p) *(u64 *)((u8 *)p + ET_W32) = w; if (!p || (u8 *)p == ntk_eprocess) ntk_w32_process = w; return 0; }
 K(PsSetThreadWin32Thread)(void *t, u64 w, u64 prev) { ntk_w32_thread = w; if (t) *(u64 *)((u8 *)t + 0x1c8) = w; return 0; }
 K(IoGetCurrentProcess)(void) { return (u64)ntk_eprocess; }
@@ -1932,12 +1933,48 @@ static void ntk_w32_thread_exit(void)
 }
 /* Session: win32k outlives this process, so what it owns (windows, classes, hooks, queues) has to be torn down before it goes.
    Without a session the whole win32k dies with the process and there is nothing to do. */
+static void ntk_forget_ident(u64 ep, u64 et)
+{
+    if (kp_fd < 0 || !kp_h) return; ntk_kl_acq(); struct kreg *r = &kp_h->reg;
+    for (int i = 0; i < r->nthr; i++) if (et && r->thr[i].et == et) r->thr[i].ntid = r->thr[i].et = 0;
+    for (int i = 0; i < r->nproc; i++) if (ep && r->proc[i].ep == ep) r->proc[i].ntid = r->proc[i].ep = r->proc[i].upid = 0;
+    ntk_kl_rel();
+}
+/* Session: a process that was killed or crashed ran no exit callouts, so its windows are still there. The presenting process runs them for it:
+   for the length of each callout this thread answers as the dead thread of the dead process. */
+#define TI_REFLIST 0x328   /* THREADINFO.ReferencesList in this tree's win32k */
+static void ntk_reap_dead_processes(void)
+{
+    if (kp_fd < 0 || !kp_h || ntk_attach || !ntk_callouts || !ntk_session_done || ntk_exiting || ntk_cbdepth || !ntk_is_main_thread()) return;
+    static i64 last; i64 n = ntk_now100(); if (n - last < 5000000) return; last = n;
+    struct kreg *r = &kp_h->reg;
+    for (int i = 0; i < r->nproc; i++) {
+        u64 ep = r->proc[i].ep; int upid = r->proc[i].upid;
+        if (!ep || upid <= 0 || upid == (int)getpid() || !ntk_pid_gone(upid)) continue;
+        u8 *s_ep = ntk_eprocess, *s_et = ntk_ethread; u64 s_wp = ntk_w32_process, s_wt = ntk_w32_thread;
+        NTSTATUS MS (*pc)(void *, u8) = ((void **)ntk_callouts)[0]; NTSTATUS MS (*tc)(void *, u32) = ((void **)ntk_callouts)[1];
+        int nt = 0; ntk_exiting = 1;
+        ntk_eprocess = (u8 *)ep; ntk_w32_process = *(u64 *)((u8 *)ep + ET_W32);
+        for (int k = 0; k < r->nthr; k++) {
+            u8 *et = (u8 *)r->thr[k].et; if (!et || *(u64 *)(et + ET_EPROC) != ep || !*(u64 *)(et + 0x1c8)) continue;
+            ntk_ethread = et; ntk_w32_thread = *(u64 *)(et + 0x1c8);
+            *(u64 *)(ntk_w32_thread + TI_REFLIST) = 0;   /* its entries are locals on the dead thread's private kernel stack: drop them (the objects keep a reference) */
+            if (tc) { tc(et, 1 /* PsW32ThreadCalloutExit */); nt++; }
+        }
+        ntk_ethread = s_et; ntk_w32_thread = s_wt;
+        if (ntk_w32_process && pc) pc((void *)ep, 0);
+        ntk_eprocess = s_ep; ntk_w32_process = s_wp; ntk_exiting = 0;
+        for (int k = 0; k < r->nthr; k++) { u8 *et = (u8 *)r->thr[k].et; if (et && *(u64 *)(et + ET_EPROC) == ep) ntk_forget_ident(0, (u64)et); }
+        ntk_forget_ident(ep, 0);
+        fprintf(stderr, "[session %d] cleaned up after process %d (%d threads)\n", (int)getpid(), upid, nt);
+    }
+}
 static void ntk_w32_process_exit(void)
 {
     if (kp_fd < 0 || !ntk_callouts || !ntk_session_done || ntk_exiting) return;
     ntk_w32_thread_exit();
     NTSTATUS MS (*pc)(void *, u8) = ((void **)ntk_callouts)[0]; if (!pc) return;
-    NTSTATUS st = pc(ntk_eprocess, 0); if (getenv("NT_PROCLOG")) fprintf(stderr, "[session %d] process exit callout -> %#x\n", (int)getpid(), (u32)st);
+    NTSTATUS st = pc(ntk_eprocess, 0); ntk_forget_ident((u64)ntk_eprocess, (u64)ntk_ethread); if (getenv("NT_PROCLOG")) fprintf(stderr, "[session %d] process exit callout -> %#x\n", (int)getpid(), (u32)st);
 }
 typedef u64 MS (*kfn16)(u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64,u64);
 #include "clipboard.inc"

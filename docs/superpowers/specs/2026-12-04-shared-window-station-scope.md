@@ -259,3 +259,16 @@ Known gaps, not done:
 Still open: processes that are killed or crash (no callouts run); windows of other threads of an exiting process; the
 presenter's window list is only refreshed while it makes calls or waits in the message loop (a launcher blocked in
 WaitForSingleObject does not refresh it); none of this has been seen with a real host window yet.
+
+## Update 5: cleanup for killed and crashed processes (2026-12-05)
+
+The presenting process now looks for session processes whose Linux process is gone and runs win32k's thread and process exit callouts for them, answering as the
+dead thread while each runs. `tests/xlife.c` mode K covers it (a killed child's window goes away).
+
+A process killed inside a win32k call leaves `THREADINFO.ReferencesList` pointing at its private kernel stack, which crashed the survivor; the list is dropped
+before the callout (offset hardcoded: `TI_REFLIST`).
+
+Still open:
+- A process killed while holding win32k's global lock (or a session kernel lock) would likely stall the session. Not tested.
+- Only the presenter cleans up, and only while it makes calls or waits in a message loop.
+- If the presenter itself is killed, the takeover process cleans up after it (not tested separately).
