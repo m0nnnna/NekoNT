@@ -1933,7 +1933,11 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         NTSTATUS r = npipe_wait((const u8 *)A(6), (u32)A(7)); PTR("wait -> %#x\n", r); if (A(4)) put_iosb(A(4), r, 0); return r; }
     if (IS("NtFsControlFile") && h_get(A(0)) && h_get(A(0))->type == H_FILE && !strncasecmp(h_get(A(0))->path, "\\Device\\NamedPipe", 16)) {
         u32 code = (u32)A(5); NTSTATUS r = ST_OK; u64 info = 0;
-        if (code == 0x110008 && h_get(A(0))->async && !h_get(A(0))->xpl && strcasestr(h_get(A(0))->path, "\\lrpc\\")) return 0x103;  /* LRPC (OLE/COM) server: no cross-process client ever connects; leave the overlapped listen pending instead of faking a connection (rpcrt4 would spin creating instances/threads) */
+        if (code == 0x110030 && A(6) && (u32)A(7) >= 15 && (!memcmp((char *)A(6), "ClientProcessId", 15) || !memcmp((char *)A(6), "ServerProcessId", 15))) {   /* FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE: GetNamedPipe{Client,Server}ProcessId (WebView2 opens its host this way to take handles from it) */
+            struct handle *ph = h_get(A(0)); struct ucred cr; socklen_t cl = sizeof cr; int want_server = *(char *)A(6) == 'S', pid = (int)getpid();
+            if (want_server != (ph->xpl > 0)) { if (ph->fd >= 0 && !getsockopt(ph->fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) && cr.pid > 0) pid = cr.pid; else r = (NTSTATUS)0xC00000B0; }   /* STATUS_PIPE_DISCONNECTED */
+            if (r == ST_OK) { if ((u32)A(9) < 4 || !A(8)) r = ST_INFO_LEN; else { *(u32 *)A(8) = (u32)pid * 4; info = 4; } } }
+        else if (code == 0x110008 && h_get(A(0))->async && !h_get(A(0))->xpl && strcasestr(h_get(A(0))->path, "\\lrpc\\")) return 0x103;  /* LRPC (OLE/COM) server: no cross-process client ever connects; leave the overlapped listen pending instead of faking a connection (rpcrt4 would spin creating instances/threads) */
         if (code == 0x110008 && h_get(A(0))->xpl) { r = xpl_listen(h_get(A(0)), A(1), A(3), A(4)); PTR("listen %s -> %#x\n", h_get(A(0))->path, r); if (r == 0x103) return r; }
         else if (code == 0x110004 && h_get(A(0))->xpl) { xpl_disconnect(h_get(A(0))); r = ST_OK; }
         else if (code == 0x110008) r = (NTSTATUS)0xC00000B2;               /* FSCTL_PIPE_LISTEN: client already connected (socketpair) */
