@@ -51,6 +51,7 @@ static void ntk_fb_dump_to(const char *fn);
 static i64 ntk_now100(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (i64)ts.tv_sec * 10000000 + ts.tv_nsec / 100; }
 static int ntk_mouse_x, ntk_mouse_y;
 static void ntk_viewer_maybe(void);
+static void ntk_presenter_check(void);
 static int lp_state; static void lp_after_sync(i64 t1, i64 t2);
 static int ntk_in_timers, ntk_present_ok; static int ntk_booted; static int ntk_input_fd = -1;
 static u64 ntk_call(const char *name, int nargs, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
@@ -137,7 +138,7 @@ static void ntk_timers_poll(void)
     if (ntk_in_timers) return;
     if (ntk_present_ok && idev_enabled()) { ntk_in_timers = 1; ntk_inject_script(idev_feed); idev_poll(ntk_input_fd); ntk_in_timers = 0; }
     else if (ntk_present_ok) { ntk_in_timers = 1; ntk_input_pump(); ntk_master_timer(); ntk_in_timers = 0; }
-    { static i64 last; i64 n = ntk_now100(); if (ntk_present_ok && n - last > 160000) { last = n; ntk_in_timers = 1; ntk_sync_drain(); ntk_in_timers = 0; ntk_viewer_maybe(); } }
+    { static i64 last; i64 n = ntk_now100(); if (ntk_present_ok && n - last > 160000) { last = n; ntk_in_timers = 1; ntk_sync_drain(); ntk_in_timers = 0; ntk_presenter_check(); ntk_viewer_maybe(); } }
     ntk_in_timers = 1; i64 now = ntk_now100();
     for (int i = 0; i < 128; i++) if (ntk_timers[i].active && ntk_timers[i].deadline <= now) {
         struct ktimer_ent e = ntk_timers[i]; ntk_timers[i].active = 0;
@@ -466,6 +467,8 @@ struct kreg {
     u64 tebnext; int ntfree; u64 tfree[256];   /* TEB area: bump pointer and freed slots */
     u64 secnext; int nsfree; struct { u64 off, size; } sfree[512];   /* section backing area: bump pointer and freed ranges */
     int nfv; struct { char path[256]; u64 off, size, va; } fv[64]; u64 fvnext;   /* file-backed views win32k keeps in session space */
+    volatile int presenter;   /* pid of the process that shows the session's screen and feeds it host input */
+    volatile int drawn;       /* some process of the session has drawn something */
 };
 struct kphdr { u32 magic; volatile int alock; u8 *next; void *freel[64]; volatile int klock; struct klk locks[4096]; struct kreg reg; };
 static struct kphdr *kp_h;
@@ -1050,9 +1053,28 @@ static void ntk_input_lost(void)
     int again = !nt_term_req && respawns < 3; fprintf(stderr, "[ntk] viewer gone%s\n", again ? ", restarting it" : "");
     if (again) { respawns++; ntk_viewer_up = 0; }
 }
+static int ntk_attach;
+static int ntk_pid_gone(int pid)
+{
+    char path[32], b[256]; snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return errno == ENOENT;
+    ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return 1;
+    b[n] = 0; char *q = strrchr(b, ')'); return q && (q[2] == 'Z' || q[2] == 'X');   /* an unreaped process presents nothing either */
+}
+/* Session: the presenting process is gone, so the first survivor to notice takes the screen, the window list and host input over. */
+static void ntk_presenter_check(void)
+{
+    if (!ntk_attach || kp_fd < 0 || !kp_h || !ntk_fb || !ntk_is_main_thread()) return;
+    static i64 last; i64 n = ntk_now100(); if (n - last < 3000000) return; last = n;
+    int old = kp_h->reg.presenter; if (!old || !ntk_pid_gone(old)) return;
+    if (!__atomic_compare_exchange_n(&kp_h->reg.presenter, &old, (int)getpid(), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    u32 *wl = (u32 *)(ntk_fb + NTK_WL_OFF); if (wl[1] & 1) wl[1]++;   /* it died while writing the list */
+    ntk_attach = 0; ntk_viewer_up = 0;
+    fprintf(stderr, "[session %d] process %d is gone, presenting the session from here\n", (int)getpid(), old);
+}
 static void ntk_viewer_maybe(void)
 {
-    if (ntk_viewer_up || !ntk_app_draws || !ntk_fb || !getenv("NT_PRESENT")) return;
+    if (ntk_viewer_up || !(ntk_app_draws || (kp_fd >= 0 && kp_h && kp_h->reg.drawn)) || ntk_attach || !ntk_fb || !getenv("NT_PRESENT")) return;
     u32 *p = (u32 *)ntk_fb; u32 base = getenv("NT_FBINIT") ? 0x90909090 : 0;
     /* a 32 px grid (8k samples at 3840x2160): the desktop paint or the first window covers it, and only every 32nd row's pages get
        touched (reading a memfd hole allocates the page) in processes that never draw */
@@ -1869,6 +1891,7 @@ static void ntk_publish_session(void)
     struct kreg *r = &kp_h->reg;
     r->ssdt = (u64)ntk_ssdt; r->ssdt_limit = ntk_ssdt_limit; r->sspt = (u64)ntk_sspt; if (ntk_callouts) memcpy(r->callouts, ntk_callouts, 0x100);
     r->nkm = nkmods; for (int i = 0; i < nkmods && i < 8; i++) { snprintf(r->km[i].name, sizeof r->km[i].name, "%s", kmods[i].name); r->km[i].base = (u64)kmods[i].base; }
+    r->presenter = (int)getpid();
     __atomic_store_n(&r->w32state, 2, __ATOMIC_RELEASE);
     fprintf(stderr, "[session] win32k published for other processes (%d modules, %d named objects)\n", r->nkm, r->nnamed);
 }
@@ -1921,7 +1944,7 @@ static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
     kfn16 f = (kfn16)ntk_ssdt[idx];
     if (!ntk_app_draws && id < 8192 && sysnames[id] && (!strcmp(sysnames[id], "NtUserCreateWindowEx") || !strcmp(sysnames[id], "NtUserGetDC") ||
         !strcmp(sysnames[id], "NtUserGetDCEx") || !strcmp(sysnames[id], "NtUserGetWindowDC") || !strcmp(sysnames[id], "NtGdiOpenDCW")))
-        ntk_app_draws = 1;
+        { ntk_app_draws = 1; if (kp_fd >= 0 && kp_h) kp_h->reg.drawn = 1; }
     /* Mouse-look (see idev_relmode_update): record the app's SetCursorPos (NtUserCallTwoParam routine 0x6f TWOPARAM_ROUTINE_SETCURSORPOS)
        and ClipCursor in the cursor block. No input poll on the warp call itself: a move the raw input thread applied between the app's
        GetCursorPos and its SetCursorPos(centre) would be overwritten, losing camera motion (measured: 8 of 20 moves). The RIT is its own
