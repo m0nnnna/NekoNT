@@ -2012,7 +2012,8 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         r[REG_R12] = *(u64 *)(ctx + 0xd8); r[REG_R13] = *(u64 *)(ctx + 0xe0); r[REG_R14] = *(u64 *)(ctx + 0xe8); r[REG_R15] = *(u64 *)(ctx + 0xf0);
         r[REG_RIP] = *(u64 *)(ctx + 0xf8);
         if (uc->uc_mcontext.fpregs && (*(u32 *)(ctx + 0x30) & 0x8)) for (int xi = 0; xi < 16; xi++) memcpy(&uc->uc_mcontext.fpregs->_xmm[xi], ctx + 0x1a0 + xi * 16, 16);
-        { static u64 ustart_addr; if (!ustart_addr) ustart_addr = (u64)find_export(ntdll_img, "RtlUserThreadStart"); if (r[REG_RIP] == ustart_addr && (r[REG_RSP] & 0xf) == 0) r[REG_RSP] -= 0x28; }
+        { static u64 ustart_addr; if (!ustart_addr) ustart_addr = (u64)find_export(ntdll_img, "RtlUserThreadStart"); if (r[REG_RIP] == ustart_addr) { if ((r[REG_RSP] & 0xf) == 0) r[REG_RSP] -= 0x28;
+            *(u64 *)r[REG_RSP] = 0; } }   /* RtlUserThreadStart's return slot ends every stack walk; the loader's frames left stale data there (Chromium's walk faulted in RtlVirtualUnwind) */
         r[REG_EFL] = *(u32 *)(ctx + 0x44);
         if (ns_depth) { ns_rec(r, 2); if (ns_sticky && ns_sb4) { ns_sticky = 0; ns_stop("continue-after-setb4"); } else if (--ns_depth > 0) r[REG_EFL] |= 0x100; else ns_stop("continue"); }
         if ((u8)A(1) && nuapc) apc_deliver(r, uc);   /* TestAlert: KiUserApcDispatcher's NtContinue(ctx, TRUE) runs the next queued APC */
