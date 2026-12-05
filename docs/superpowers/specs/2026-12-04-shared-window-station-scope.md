@@ -272,3 +272,13 @@ Still open:
 - A process killed while holding win32k's global lock (or a session kernel lock) would likely stall the session. Not tested.
 - Only the presenter cleans up, and only while it makes calls or waits in a message loop.
 - If the presenter itself is killed, the takeover process cleans up after it (not tested separately).
+
+## Update 6: processes killed inside win32k (2026-12-05)
+
+A new stress test (xlife `S`) kills a process that is busy in win32k, 12 times per run. It crashed 3 of 3 times before this work; 14 of 14 runs passed after it.
+
+- Locks held by a dead process are taken over: exclusive holds (a killed, unreaped process counts as dead), shared holds (holder pids are now recorded) and the two internal spin locks.
+- A GDI object locked by the dead thread has its owner and count cleared when its lock is taken over, and the dead thread's lock counts are cleared before its exit callout.
+- Cleanup reads and writes the dead process's user memory (GDI attribute pools); those pages are backed with zeroes while it runs.
+
+Still open: state win32k was halfway through changing when the process died is not repaired. At most 8 shared holders per lock are tracked. Not tested against real applications.

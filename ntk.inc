@@ -340,15 +340,31 @@ static void ntk_spawn_thread(const char *name, void (*fn)(void))
 /* ---- real locks (resources, push locks, fast mutexes): owner/shared tracking, contended acquirers yield ----
    The table lives in the session header when NT_SESSION is on, so that the USER lock and the rest of win32k's ERESOURCEs exclude other
    processes too; an owner is a token (pid << 32 | tid) and a lock whose owner process is gone is taken over. */
-struct klk { u64 addr; u64 owner; int excl; int shared; };
+struct klk { u64 addr; u64 owner; int excl; int shared; int sh[8]; };   /* sh: pids of the shared holders, so a dead one's hold can be dropped */
 static struct klk ntk_locks_priv[4096];
 static struct klk *ntk_locks = ntk_locks_priv;
 static volatile int ntk_klock_priv;
 static volatile int *ntk_klock = &ntk_klock_priv;   /* guards the table and every owner change: a spin lock, held for a few instructions */
 static u64 ntk_tok(void) { static __thread u64 t; if (!t) t = ((u64)getpid() << 32) | (u32)syscall(SYS_gettid); return t; }
-static void ntk_kl_acq(void) { while (__atomic_exchange_n(ntk_klock, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
+static int ntk_pid_gone(int pid);
+/* a spin lock that holds its owner's pid, so one left held by a killed process is taken over */
+static void ntk_spin_acq(volatile int *l)
+{
+    int me = (int)getpid();
+    for (u32 n = 1; ; n++) {
+        int cur = 0; if (__atomic_compare_exchange_n(l, &cur, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        if (!(n & 1023) && cur != me && ntk_pid_gone(cur) && __atomic_compare_exchange_n(l, &cur, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        sched_yield();
+    }
+}
+static void ntk_kl_acq(void) { ntk_spin_acq(ntk_klock); }
 static void ntk_kl_rel(void) { __atomic_store_n(ntk_klock, 0, __ATOMIC_RELEASE); }
-static int ntk_tok_dead(u64 t) { return t && (int)(t >> 32) != getpid() && kill((pid_t)(t >> 32), 0) && errno == ESRCH; }
+static int ntk_tok_dead(u64 t) { return t && (int)(t >> 32) != getpid() && ntk_pid_gone((int)(t >> 32)); }   /* also true for a killed process nobody has waited for yet */
+static void ntk_unstick_gdi_object(u64 lockaddr, int deadpid);
+static void ntk_drop_dead_sharers(struct klk *l)
+{
+    for (int i = 0; i < 8; i++) if (l->sh[i] && l->sh[i] != (int)getpid() && ntk_pid_gone(l->sh[i])) { l->sh[i] = 0; if (l->shared > 0) l->shared--; }
+}
 static struct klk *ntk_lk(u64 a)
 {
     u32 h = (u32)((a >> 3) * 2654435761u) & 4095;
@@ -362,7 +378,8 @@ static int ntk_lock_x(u64 a, int wait)
     u64 me = ntk_tok();
     for (;;) {
         ntk_kl_acq(); struct klk *l = ntk_lk(a);
-        if (ntk_tok_dead(l->owner)) { l->owner = 0; l->excl = 0; }
+        if (ntk_tok_dead(l->owner)) { ntk_unstick_gdi_object(l->addr, (int)(l->owner >> 32)); l->owner = 0; l->excl = 0; }
+        if (l->shared) ntk_drop_dead_sharers(l);
         if ((!l->owner || l->owner == me) && l->shared == 0) { l->owner = me; l->excl++; ntk_kl_rel(); return 1; }
         ntk_kl_rel();
         if (!wait) return 0;
@@ -375,8 +392,8 @@ static int ntk_lock_s(u64 a, int wait)
     u64 me = ntk_tok();
     for (;;) {
         ntk_kl_acq(); struct klk *l = ntk_lk(a);
-        if (ntk_tok_dead(l->owner)) { l->owner = 0; l->excl = 0; }
-        if (!l->owner || l->owner == me) { l->shared++; ntk_kl_rel(); return 1; }
+        if (ntk_tok_dead(l->owner)) { ntk_unstick_gdi_object(l->addr, (int)(l->owner >> 32)); l->owner = 0; l->excl = 0; }
+        if (!l->owner || l->owner == me) { l->shared++; for (int i = 0; i < 8; i++) if (!l->sh[i]) { l->sh[i] = (int)getpid(); break; } ntk_kl_rel(); return 1; }
         ntk_kl_rel();
         if (!wait) return 0;
         ntk_watch_reset(); ntk_watch(l); ntk_sleep(4000);
@@ -387,7 +404,7 @@ static void ntk_unlock(u64 a, int mode)
     if (ntk_nolocks) return;
     u64 me = ntk_tok(); ntk_kl_acq(); struct klk *l = ntk_lk(a); int kick = 0;
     if (mode == 1 || (mode == 0 && l->owner == me && l->excl > 0)) { if (l->excl > 0) { l->excl--; if (!l->excl) { l->owner = 0; kick = 1; } } }
-    else if (l->shared > 0) { l->shared--; if (!l->shared) kick = 1; }
+    else if (l->shared > 0) { l->shared--; for (int i = 0; i < 8; i++) if (l->sh[i] == (int)getpid()) { l->sh[i] = 0; break; } if (!l->shared) kick = 1; }
     ntk_kl_rel(); if (kick) ntk_kick(l);
 }
 K(LockX)(u64 a) { ntk_lock_x(a, 1); return 0; }
@@ -472,6 +489,7 @@ struct kreg {
     volatile int drawn;       /* some process of the session has drawn something */
 };
 struct kphdr { u32 magic; volatile int alock; u8 *next; void *freel[64]; volatile int klock; struct klk locks[4096]; struct kreg reg; };
+_Static_assert(sizeof(struct kphdr) <= KP_HDR, "the session header outgrew its space");
 static struct kphdr *kp_h;
 static u8 *kp_base;
 static int kp_in(const void *p) { return (u64)p >= KPOOL_BASE && (u64)p < KPOOL_BASE + KPOOL_SIZE; }
@@ -518,7 +536,7 @@ static u64 ntk_lookup_ident(int thread, u64 ntid)
     else for (int i = 0; i < r->nproc; i++) if (r->proc[i].ntid == ntid) r0 = r->proc[i].ep;
     ntk_kl_rel(); return r0;
 }
-static void kp_lock(void) { while (__atomic_exchange_n(&kp_h->alock, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
+static void kp_lock(void) { ntk_spin_acq(&kp_h->alock); }
 static void kp_unlock(void) { __atomic_store_n(&kp_h->alock, 0, __ATOMIC_RELEASE); }
 static void *kp_alloc(u64 sz)
 {
@@ -1055,6 +1073,20 @@ static void ntk_input_lost(void)
     if (again) { respawns++; ntk_viewer_up = 0; }
 }
 static int ntk_attach;
+/* A GDI object's push lock sits right after its dwThreadId and cExclusiveLock. If the holder died, those
+ * still name it and the next owner would count on top of them and never unlock, so clear them. */
+static void ntk_unstick_gdi_object(u64 lockaddr, int deadpid)
+{
+    if (!kp_h) return;
+    struct kreg *r = &kp_h->reg;
+    u32 tid = *(volatile u32 *)(lockaddr - 8); if (!tid) return;
+    for (int k = 0; k < r->nthr; k++) {
+        if (r->thr[k].ntid != tid || !r->thr[k].et) continue;
+        u64 ep = *(u64 *)((u8 *)r->thr[k].et + ET_EPROC);
+        for (int i = 0; i < r->nproc; i++) if (r->proc[i].ep == ep && r->proc[i].upid == deadpid) {
+            *(volatile u32 *)(lockaddr - 8) = 0; *(volatile u16 *)(lockaddr - 4) = 0; return; }
+    }
+}
 static int ntk_pid_gone(int pid)
 {
     char path[32], b[256]; snprintf(path, sizeof path, "/proc/%d/stat", pid);
@@ -1942,6 +1974,9 @@ static void ntk_forget_ident(u64 ep, u64 et)
 }
 /* Session: a process that was killed or crashed ran no exit callouts, so its windows are still there. The presenting process runs them for it:
    for the length of each callout this thread answers as the dead thread of the dead process. */
+#define TI_NLOCKS 0x330      /* THREADINFO.cExclusiveLocks and acExclusiveLockCount[] (checked build) */
+#define TI_LOCKCOUNTS 0x354
+#define TI_NTYPES 64      /* bytes: USHORT per GDI object type */
 #define TI_REFLIST 0x328   /* THREADINFO.ReferencesList in this tree's win32k */
 static void ntk_reap_dead_processes(void)
 {
@@ -1953,17 +1988,19 @@ static void ntk_reap_dead_processes(void)
         if (!ep || upid <= 0 || upid == (int)getpid() || !ntk_pid_gone(upid)) continue;
         u8 *s_ep = ntk_eprocess, *s_et = ntk_ethread; u64 s_wp = ntk_w32_process, s_wt = ntk_w32_thread;
         NTSTATUS MS (*pc)(void *, u8) = ((void **)ntk_callouts)[0]; NTSTATUS MS (*tc)(void *, u32) = ((void **)ntk_callouts)[1];
-        int nt = 0; ntk_exiting = 1;
+        int nt = 0; ntk_exiting = 1; ntk_reaping = 1;
         ntk_eprocess = (u8 *)ep; ntk_w32_process = *(u64 *)((u8 *)ep + ET_W32);
         for (int k = 0; k < r->nthr; k++) {
             u8 *et = (u8 *)r->thr[k].et; if (!et || *(u64 *)(et + ET_EPROC) != ep || !*(u64 *)(et + 0x1c8)) continue;
             ntk_ethread = et; ntk_w32_thread = *(u64 *)(et + 0x1c8);
             *(u64 *)(ntk_w32_thread + TI_REFLIST) = 0;   /* its entries are locals on the dead thread's private kernel stack: drop them (the objects keep a reference) */
+            *(u32 *)(ntk_w32_thread + TI_NLOCKS) = 0; memset((void *)(ntk_w32_thread + TI_LOCKCOUNTS), 0, TI_NTYPES);   /* GDI locks it was killed holding */
             if (tc) { tc(et, 1 /* PsW32ThreadCalloutExit */); nt++; }
         }
         ntk_ethread = s_et; ntk_w32_thread = s_wt;
         if (ntk_w32_process && pc) pc((void *)ep, 0);
-        ntk_eprocess = s_ep; ntk_w32_process = s_wp; ntk_exiting = 0;
+        ntk_eprocess = s_ep; ntk_w32_process = s_wp; ntk_exiting = 0; ntk_reaping = 0;
+        while (ntk_reap_npages) munmap(ntk_reap_pages[--ntk_reap_npages], 0x1000);
         for (int k = 0; k < r->nthr; k++) { u8 *et = (u8 *)r->thr[k].et; if (et && *(u64 *)(et + ET_EPROC) == ep) ntk_forget_ident(0, (u64)et); }
         ntk_forget_ident(ep, 0);
         fprintf(stderr, "[session %d] cleaned up after process %d (%d threads)\n", (int)getpid(), upid, nt);

@@ -3686,6 +3686,18 @@ static int b32_trap(greg_t *r, int si_code) {
         *(u8 *)(u64)pc = b32_o[i]; r[REG_RIP] = pc; r[REG_EFL] |= 0x100ULL; b32_pend = pc; return 1; }
     return 0; }
 static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx);
+/* While win32k cleans up after a dead process it still reads and writes that process's user memory
+ * (GDI attribute pools, CLIENTINFO), which is not mapped here: back it with zero pages for the duration. */
+static __thread int ntk_reaping;
+static void *ntk_reap_pages[512];
+static int ntk_reap_npages;
+static int ntk_reap_fault(u64 a)
+{
+    if (!ntk_reaping || a < 0x10000 || a >= 0x7ff000000000ull || ntk_reap_npages >= 512) return 0;
+    void *p = (void *)(a & ~0xfffull);
+    if (mmap(p, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != p) return 0;
+    ntk_reap_pages[ntk_reap_npages++] = p; return 1;
+}
 #ifdef NT_VKD
 static int vkd_faulting(u64 rip); static __attribute__((noreturn)) void vkd_crash(int sig, siginfo_t *si, u64 rip);
 #endif
@@ -3708,6 +3720,7 @@ static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx)
     if (sig == SIGTRAP && si->si_code == TRAP_TRACE && ns_depth) { ns_step(((ucontext_t *)ctx)->uc_mcontext.gregs); sud_selector = BLOCK; return; }
     if (sig == SIGTRAP && b32_trap(((ucontext_t *)ctx)->uc_mcontext.gregs, si->si_code)) { sud_selector = BLOCK; return; }
     if (sig == SIGTRAP && wrd_trap(((ucontext_t *)ctx)->uc_mcontext.gregs)) { sud_selector = BLOCK; return; }
+    if (sig == SIGSEGV && ntk_reap_fault((u64)si->si_addr)) { sud_selector = BLOCK; return; }
     if (sig == SIGSEGV && wrd_segv(((ucontext_t *)ctx)->uc_mcontext.gregs, si)) { sud_selector = BLOCK; return; }
     if (sig == SIGTRAP && wle_trap(((ucontext_t *)ctx)->uc_mcontext.gregs, si)) { sud_selector = BLOCK; return; }
     if (sig == SIGTRAP && w64_trap(((ucontext_t *)ctx)->uc_mcontext.gregs, si)) { sud_selector = BLOCK; return; }

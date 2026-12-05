@@ -19,7 +19,20 @@ int main(int argc, char **argv)
         mk("lifeC"); return 0; }
     if (argc > 1 && argv[1][0] == 'D') {   /* to be killed: makes a window and pumps until then */
         mk("lifeD"); for (;;) { MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); Sleep(10); } }
+    if (argc > 1 && argv[1][0] == 'H') {   /* to be killed at a random moment: keeps win32k busy */
+        for (;;) { HWND w = mk("lifeH"); int c = 0; EnumWindows(en, (LPARAM)&c); MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); DestroyWindow(w); mk("lifeH2"); } }
     PROCESS_INFORMATION pi;
+    if (argc > 1 && argv[1][0] == 'S') {   /* kill busy processes over and over; the session must keep working */
+        mk("lifeS"); int i, bad = 0; MSG m;
+        for (i = 0; i < 12; i++) {
+            spawn("C:\\xlife.exe H", &pi); DWORD e = GetTickCount() + 20000;
+            while (!FindWindowA("lifeH2", NULL) && GetTickCount() < e) { while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); Sleep(5); }
+            Sleep(37 * (i % 5)); TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); e = GetTickCount() + 5000;
+            while ((FindWindowA("lifeH2", NULL) || FindWindowA("lifeH", NULL)) && GetTickCount() < e) { while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); Sleep(10); }
+            HWND w = mk("lifeS2"); if (!w || FindWindowA("lifeH2", NULL)) bad++; DestroyWindow(w);
+            snprintf(b, sizeof b, "round %d done, bad %d\n", i, bad); logline("C:\\xlife_s.txt", b);
+        }
+        logline("C:\\xlife_s.txt", bad ? "S BAD\n" : "S OK\n"); return 0; }
     if (argc > 1 && argv[1][0] == 'K') {   /* start D, kill it, its window must go away */
         mk("lifeK"); spawn("C:\\xlife.exe D", &pi); HWND d = NULL; MSG m; DWORD e = GetTickCount() + 20000;
         while (!d && GetTickCount() < e) { while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); Sleep(20); d = FindWindowA("lifeD", NULL); }

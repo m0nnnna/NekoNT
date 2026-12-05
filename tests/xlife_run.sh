@@ -18,6 +18,8 @@ run 'C:\xlife.exe' A
 if grep -q 'A OK' "$ROOT/c/xlife_a.txt" 2>/dev/null; then echo "PASS xlife first process after a second one exited"; else echo "FAIL xlife first process after a second one exited: $(tr -d '\r' < "$ROOT/c/xlife_a.txt" 2>/dev/null | tr '\n' '|')"; fail=1; fi
 run 'C:\xlife.exe' K
 if grep -q 'K OK' "$ROOT/c/xlife_k.txt" 2>/dev/null; then echo "PASS xlife killed process's window is removed"; else echo "FAIL xlife killed process's window is removed: $(tr -d '\r' < "$ROOT/c/xlife_k.txt" 2>/dev/null | tr '\n' '|')"; fail=1; fi
+run 'C:\xlife.exe' S
+if grep -q 'S OK' "$ROOT/c/xlife_s.txt" 2>/dev/null; then echo "PASS xlife killing busy processes"; else echo "FAIL xlife killing busy processes: $(tr -d '\r' < "$ROOT/c/xlife_s.txt" 2>/dev/null | tail -2 | tr '\n' '|')"; fail=1; fi
 rm -f "$ROOT"/c/xlife_*.txt "$ROOT/c/xlife.exe"
 rm -r "$d"
 exit $fail
