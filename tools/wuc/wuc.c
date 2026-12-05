@@ -36,6 +36,11 @@ IDDEF(id_deskinterop,0x29e691fa,0x4567,0x4dca, 0xb3,0x19,0xd0,0xf2,0x07,0xeb,0x6
 IDDEF(id_interop,   0x25297d5c,0x3ad4,0x4c9c, 0xb5,0xcf,0xe3,0x6a,0x38,0x51,0x23,0x30);
 IDDEF(id_gfxdevice, 0xfb22c6e1,0x80a2,0x4667, 0x99,0x36,0xdb,0xea,0xf6,0xee,0xfe,0x95);
 IDDEF(id_compositor2,0x735081dc,0x5e24,0x45da, 0xa3,0x8f,0xe3,0x2c,0xc3,0x49,0xa9,0xa0);
+IDDEF(id_drawsurface,0xa166c300,0xfad0,0x4d11, 0x9e,0x67,0xe4,0x33,0x16,0x2f,0xf4,0x9e);
+IDDEF(id_surface,   0x1527540d,0x42c7,0x47a6, 0xa4,0x08,0x66,0x8f,0x79,0xa9,0x0d,0xfb);
+IDDEF(id_surfinterop,0xfd04e6e3,0xfe0c,0x4c3c, 0xab,0x19,0xa0,0x76,0x01,0xa5,0x76,0xee);
+IDDEF(id_d2ddevice, 0x47dd575d,0xac05,0x4cdd, 0x80,0x49,0x9b,0x02,0xcd,0x16,0xf4,0x4c);
+IDDEF(id_d2dcontext,0xe8f7fe7a,0x191c,0x466d, 0xad,0x95,0x97,0x56,0x78,0xbd,0xa9,0x98);
 IDDEF(id_desktarget,0x6329d6ca,0x3366,0x490e, 0x9d,0xb3,0x25,0x31,0x29,0x29,0xac,0x51);
 
 struct obj;
@@ -43,10 +48,12 @@ struct itf { void **vtbl; struct obj *obj; const char *name; const ID_ *iid; };
 struct obj {
     LONG ref; const char *cls; int nif; struct itf itf[MAXIF];
     struct obj *compositor;
-    void *held;                      /* target root or sprite brush */
+    void *held;                      /* target root, sprite brush or rendering device */
+    void *dc;                        /* a drawing surface between BeginDraw and EndDraw */
     void **kids; int nkids, capkids; /* visual collection */
     struct obj *collection, *owner;
     uint32_t color; BOOL topmost; HWND window;
+    struct size_f { float w, h; } size;
 };
 
 static int same(const void *x, const ID_ *y)
@@ -92,6 +99,7 @@ static ULONG obj_Release(struct itf *i)
     struct obj *o = i->obj; ULONG r = InterlockedDecrement(&o->ref); int n;
     if (r) return r;
     release(o->held);
+    release(o->dc);
     for (n = 0; n < o->nkids; n++) release(o->kids[n]);
     if (o->kids) HeapFree(GetProcessHeap(), 0, o->kids);
     if (o->collection) obj_Release(&o->collection->itf[0]);
@@ -253,6 +261,60 @@ static HRESULT make_color_brush(struct obj *compositor, uint32_t color, void **o
 
 static HRESULT ca_add_event(struct itf *i, void *handler, int64_t *token);
 static HRESULT ca_remove_event(struct itf *i, int64_t token);
+/* ICompositionGraphicsDevice::CreateDrawingSurface: a surface that knows its size and format.  Nothing can be drawn into it yet: a QI for
+   the drawing interop is logged as missing. */
+typedef struct size_f size_f;
+static HRESULT ds_get_AlphaMode(struct itf *i, int *v) { *v = (int)i->obj->topmost; return S_OK; }
+static HRESULT ds_get_PixelFormat(struct itf *i, int *v) { *v = (int)i->obj->color; return S_OK; }
+static HRESULT ds_get_Size(struct itf *i, size_f *v) { *v = i->obj->size; return S_OK; }
+/* ICompositionDrawingSurfaceInterop.  BeginDraw hands out a real Direct2D device context from the app's device, with no target bound: its
+   drawing calls are harmless and nothing reaches a surface.  Only ID2D1DeviceContext is offered. */
+static HRESULT si_BeginDraw(struct itf *i, const RECT *r, const ID_ *iid, void **update, POINT *offset)
+{
+    struct obj *o = i->obj; void *dev = NULL, *dc = NULL; HRESULT hr;
+    if (!update || !offset) return E_POINTER;
+    *update = NULL; offset->x = offset->y = 0;
+    if (!same(iid, &id_d2dcontext) || !o->held || o->dc) {
+        LOG("BeginDraw refused: {%08x-%04x-%04x} device %p already drawing %d\n", iid->a, iid->b, iid->c, o->held, o->dc != NULL);
+        return E_NOTIMPL;
+    }
+    hr = ((HRESULT (*)(void *, const ID_ *, void **))((unk *)o->held)->vtbl[0])(o->held, &id_d2ddevice, &dev);
+    if (FAILED(hr)) { LOG("the rendering device is not an ID2D1Device (%08lx)\n", hr); return hr; }
+    hr = ((HRESULT (*)(void *, int, void **))((unk *)dev)->vtbl[4])(dev, 0, &dc);     /* ID2D1Device::CreateDeviceContext */
+    release(dev);
+    if (FAILED(hr)) { LOG("CreateDeviceContext failed %08lx\n", hr); return hr; }
+    ((void (*)(void *))((unk *)dc)->vtbl[48])(dc);                                    /* ID2D1RenderTarget::BeginDraw */
+    addref(dc); o->dc = dc; *update = dc;
+    return S_OK;
+}
+static HRESULT si_EndDraw(struct itf *i)
+{
+    struct obj *o = i->obj;
+    if (!o->dc) return E_UNEXPECTED;
+    ((HRESULT (*)(void *, void *, void *))((unk *)o->dc)->vtbl[49])(o->dc, NULL, NULL);   /* fails for want of a target: expected */
+    release(o->dc); o->dc = NULL;
+    return S_OK;
+}
+static HRESULT si_Resize(struct itf *i, SIZE size) { i->obj->size.w = size.cx; i->obj->size.h = size.cy; return S_OK; }
+static HRESULT gd_CreateDrawingSurface(struct itf *i, size_f size, int format, int alpha, void **out)
+{
+    struct obj *o; void **v;
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!(o = new_obj("Windows.UI.Composition.CompositionDrawingSurface", i->obj->compositor))) return E_OUTOFMEMORY;
+    o->size = size; o->color = format; o->topmost = alpha;
+    v = add_itf(o, &id_drawsurface, "ICompositionDrawingSurface", TRUE);
+    v[6] = (void *)ds_get_AlphaMode; v[7] = (void *)ds_get_PixelFormat; v[8] = (void *)ds_get_Size;
+    add_itf(o, &id_surface, "ICompositionSurface", TRUE);
+    { void **si = add_itf(o, &id_surfinterop, "ICompositionDrawingSurfaceInterop", FALSE);
+      si[3] = (void *)si_BeginDraw; si[4] = (void *)si_EndDraw; si[5] = (void *)si_Resize; }
+    addref(i->obj->held); o->held = i->obj->held;
+    add_composition_object(o);
+    LOG("drawing surface %dx%d format %d (nothing drawn)\n", (int)size.w, (int)size.h, format);
+    *out = &o->itf[0];
+    return S_OK;
+}
+
 /* ICompositorInterop::CreateGraphicsDevice: an ICompositionGraphicsDevice that accepts nothing yet (its methods log E_NOTIMPL) */
 static HRESULT ci_CreateGraphicsDevice(struct itf *i, void *rendering_device, void **out)
 {
@@ -261,6 +323,7 @@ static HRESULT ci_CreateGraphicsDevice(struct itf *i, void *rendering_device, vo
     *out = NULL;
     if (!(o = new_obj("Windows.UI.Composition.CompositionGraphicsDevice", i->obj))) return E_OUTOFMEMORY;
     { void **v = add_itf(o, &id_gfxdevice, "ICompositionGraphicsDevice", TRUE);
+      v[6] = (void *)gd_CreateDrawingSurface;
       v[7] = (void *)ca_add_event; v[8] = (void *)ca_remove_event;   /* RenderingDeviceReplaced: the device is never replaced */
       v[9] = (void *)held_get; }
     addref(rendering_device); o->held = rendering_device;
