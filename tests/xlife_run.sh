@@ -1,0 +1,19 @@
+#!/bin/sh
+# Session lifecycle: (1) the process that brought win32k up exits while a second one is running; (2) a second process exits while the first one goes
+# on. Needs MinGW-w64.
+# usage: tests/xlife_run.sh <ntlayer> <sysroot>
+[ $# = 2 ] || { sed -n 2,4p "$0"; exit 2; }
+NT=$1; ROOT=$2; fail=0
+src=$(cd "$(dirname "$0")" && pwd)/xlife.c
+d=$(mktemp -d) || exit 1
+x86_64-w64-mingw32-gcc -O1 -o "$d/xlife.exe" "$src" -luser32 || exit 1
+cp "$d/xlife.exe" "$ROOT/c/xlife.exe" || exit 1
+rm -f "$ROOT"/c/xlife_*.txt
+run() { NT_SESSION=1 NT_QUIET=1 NT_WIN32K=1 NT_W32K_SESSION=1 NT_WATCHDOG=60 timeout 80 "$NT" "$ROOT" "$@" > "$d/run.log" 2>&1; sleep 6; }
+run 'C:\xlife.exe'
+if grep -q 'B OK' "$ROOT/c/xlife_b.txt" 2>/dev/null; then echo "PASS xlife second process after the first one exited"; else echo "FAIL xlife second process after the first one exited: $(tr -d '\r' < "$ROOT/c/xlife_b.txt" 2>/dev/null | tr '\n' '|')"; fail=1; fi
+run 'C:\xlife.exe' A
+if grep -q 'A OK' "$ROOT/c/xlife_a.txt" 2>/dev/null; then echo "PASS xlife first process after a second one exited"; else echo "FAIL xlife first process after a second one exited: $(tr -d '\r' < "$ROOT/c/xlife_a.txt" 2>/dev/null | tr '\n' '|')"; fail=1; fi
+rm -f "$ROOT"/c/xlife_*.txt "$ROOT/c/xlife.exe"
+rm -r "$d"
+exit $fail

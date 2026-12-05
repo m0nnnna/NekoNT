@@ -1,0 +1,27 @@
+/* Session lifecycle (NT_SESSION=1). "xlife.exe": process A (first to use win32k) starts B and exits at once; B must go on creating windows and
+   pumping messages with A gone. "xlife.exe C": A starts C, which makes a window and exits; A must still be able to create windows and
+   EnumWindows afterwards. Results go to C:\xlife_<x>.txt. */
+#include <windows.h>
+#include <stdio.h>
+static void logline(const char *f, const char *s) { FILE *o = fopen(f, "a"); if (o) { fputs(s, o); fclose(o); } }
+static LRESULT CALLBACK wp(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcA(h, m, w, l); }
+static HWND mk(const char *n) { WNDCLASSA c = {0}; c.lpfnWndProc = wp; c.lpszClassName = n; c.hInstance = GetModuleHandle(NULL); RegisterClassA(&c); return CreateWindowA(n, n, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 100, 100, NULL, NULL, c.hInstance, NULL); }
+static BOOL CALLBACK en(HWND h, LPARAM l) { (*(int *)l)++; return TRUE; }
+static void spawn(const char *cmd, PROCESS_INFORMATION *pi) { STARTUPINFOA si = { sizeof si }; char b[64]; snprintf(b, sizeof b, "%s", cmd); CreateProcessA(NULL, b, NULL, NULL, FALSE, 0, NULL, NULL, &si, pi); }
+int main(int argc, char **argv)
+{
+    char b[160];
+    if (argc > 1 && argv[1][0] == 'B') {   /* outlives A */
+        HWND h = mk("lifeB"); DWORD e = GetTickCount() + 4000; int n = 0; while (GetTickCount() < e) { MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); Sleep(10); }
+        EnumWindows(en, (LPARAM)&n); HWND h2 = mk("lifeB2");
+        snprintf(b, sizeof b, "B alive after A exited: window %p, second window %p, EnumWindows %d\nB OK\n", h, h2, n); logline("C:\\xlife_b.txt", b); return 0; }
+    if (argc > 1 && argv[1][0] == 'C') {   /* exits at once */
+        mk("lifeC"); return 0; }
+    PROCESS_INFORMATION pi;
+    if (argc > 1 && argv[1][0] == 'A') {   /* start C, wait for it to end, then use the session */
+        mk("lifeA"); spawn("C:\\xlife.exe C", &pi); WaitForSingleObject(pi.hProcess, 10000); Sleep(500);
+        int n = 0; EnumWindows(en, (LPARAM)&n); HWND h2 = mk("lifeA2");
+        snprintf(b, sizeof b, "A after C exited: second window %p, EnumWindows %d\nA OK\n", h2, n); logline("C:\\xlife_a.txt", b); return 0; }
+    /* default: leader exits */
+    mk("lifeLeader"); spawn("C:\\xlife.exe B", &pi); Sleep(300); return 0;
+}

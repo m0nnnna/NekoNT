@@ -19,7 +19,9 @@ int main(int argc,char**argv){
     DWORD_PTR res=0; LRESULT r=SendMessageTimeoutA(h,WM_USER+8,43,0,SMTO_ABORTIFHUNG,5000,&res);
     fprintf(o,"SendMessageTimeout=%lld result=%llu\n",(long long)r,(unsigned long long)res);
     RECT rc; fprintf(o,"GetWindowRect(a)=%d\n",GetWindowRect(h,&rc));
-    fclose(o); return 0; }
+    fclose(o);
+    { DWORD e = GetTickCount() + 3000; while (GetTickCount() < e) { MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); Sleep(10); } }
+    return 0; }
   WNDCLASSA c={0}; c.lpfnWndProc=wp; c.lpszClassName="XW"; c.hInstance=GetModuleHandle(NULL); RegisterClassA(&c);
   HWND h=CreateWindowA("XW","a",WS_OVERLAPPEDWINDOW|WS_VISIBLE,0,0,200,200,NULL,NULL,c.hInstance,NULL);
   FILE*f=fopen("C:\\xw.txt","w"); fprintf(f,"%llx",(unsigned long long)(ULONG_PTR)h); fclose(f);

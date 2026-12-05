@@ -4255,7 +4255,7 @@ int main(int argc, char **argv)
 
     /* PEB, TEB, params */
     wow64 = exe_pe.machine == 0x14c;
-    teb = wow64 ? wow_low(0x4000) : mmap(0, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);   /* WoW64: TEB32 at teb+0x2000 must be 32-bit addressable */
+    teb = wow64 ? wow_low(0x4000) : (teb = ntk_teb_alloc()) ? teb : mmap(0, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);   /* WoW64: TEB32 at teb+0x2000 must be 32-bit addressable */
     peb = mmap(0, 0x2000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     resv_add((u64)teb, 0x4000); resv_add((u64)peb, 0x2000);
     u8 *params = mmap(0, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

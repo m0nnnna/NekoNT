@@ -175,6 +175,7 @@ static void ut_register_main(void)
 }
 void ut_exit(u32 status);
 static void ntk_w32_thread_exit(void);   /* ntk.inc */
+static u8 *ntk_teb_alloc(void); static int ntk_teb_free(u8 *t);
 static void et_free(u8 *et); static void ut_ethread_drop(struct uthread *u);
 static __thread void *ut_leave[5];   /* in ut_tramp: where this thread goes to end (__builtin_setjmp: the fortified longjmp refuses to leave the signal stack for the thread's own) */
 static int ut_multi(void) { return ut_alive > 1; }
@@ -312,6 +313,7 @@ static void ut_free_memory(struct uthread *u)
         resvs[i].owner = 0;
         if (b == (u64)tb || (self && (b == stk || b == stk32))) { ut_vm_release(b); i = 0; }   /* the table was reordered */
     }
+    ntk_teb_free(tb);
     u->teb = NULL;
 }
 /* the rest of a thread's exit, on the pthread's own stack with the signal stack armed again and the baton held; drops the baton */
@@ -418,7 +420,7 @@ static NTSTATUS ut_create(u64 *phandle, u64 *cid, const u8 *ctx, const u8 *itcb,
     struct uthread *ut = calloc(1, sizeof *ut); memcpy(ut->ctx, ctx, 0x4d0); memcpy(ut->itcb, itcb, 0x28); ut->tid = ut_next_tid; ut_next_tid += 4; ut->suspended = susp; ut->nth = calloc(1, sizeof(struct nthread));
     if (getenv("NT_UTLOG")) fprintf(stderr, "[utlog] tid %u itcb %#llx %#llx %#llx %#llx %#llx rip=%#llx rcx=%#llx rsp=%#llx susp=%d\n", ut->tid, *(unsigned long long *)itcb, *(unsigned long long *)(itcb + 8), *(unsigned long long *)(itcb + 0x10), *(unsigned long long *)(itcb + 0x18), *(unsigned long long *)(itcb + 0x20), *(unsigned long long *)(ctx + 0xf8), *(unsigned long long *)(ctx + 0x80), *(unsigned long long *)(ctx + 0x98), susp);
     /* the TEB is created here, not in the new thread: kernel32's CreateRemoteThread reads TebBaseAddress right away and stores the activation-context stack pointer into it */
-    u8 *tb; if (wow64) tb = wow_low(0x4000); else { tb = mmap(0, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); resv_add((u64)tb, 0x4000); } ut->teb = tb; resv_own((u64)tb, ut->tid);
+    u8 *tb; if (wow64) tb = wow_low(0x4000); else if ((tb = ntk_teb_alloc())) ; else { tb = mmap(0, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); resv_add((u64)tb, 0x4000); } ut->teb = tb; resv_own((u64)tb, ut->tid);
     *(u64 *)(tb + 0x30) = (u64)tb; *(u64 *)(tb + 0x60) = (u64)peb; *(u64 *)(tb + 0x40) = NTID(getpid()); *(u64 *)(tb + 0x48) = ut->tid;
     *(u64 *)(tb + 0x08) = *(u64 *)(ut->itcb + 0x10); *(u64 *)(tb + 0x10) = *(u64 *)(ut->itcb + (*(u64 *)(ut->itcb + 0x20) ? 0x20 : 0x18));   /* StackLimit = the whole reservation: stacks are mapped readable/writable up front and no guard page ever moves StackLimit down, so the committed limit would make SEH reject every frame once the stack grows past it */ *(u64 *)(tb + 0x1478) = *(u64 *)(ut->itcb + 0x20);
     *(u16 *)(tb + 0x1258) = 0; *(u16 *)(tb + 0x125a) = 522; *(u64 *)(tb + 0x1260) = (u64)(tb + 0x1268);

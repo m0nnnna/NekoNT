@@ -450,6 +450,9 @@ static void *ntk_make_stub(const char *name)
 #define KP_SECSIZE (4ull << 30)
 #define KP_SECVA   0x7ff200000000ull   /* the section area is mapped here in every process: kernel views of a section have the same address everywhere */
 #define KP_FVVA    0x7ff100000000ull   /* file-backed kernel views (fonts) */
+#define KP_TEBBASE (KP_SECBASE + KP_SECSIZE)
+#define KP_TEBSIZE (1ull << 30)
+#define KP_TEBVA   0x7ff0c0000000ull   /* thread environment blocks of a session: win32k keeps user pointers into other processes' TEBs (CLIENTINFO), so every TEB is visible to every process, at its own address */
 /* What the first process to bring up win32k publishes for the others (see ntk_publish_session / ntk_attach_session). */
 struct kreg {
     volatile int w32state;   /* 0 nobody has started win32k, 1 one process is bringing it up, 2 it is up */
@@ -460,6 +463,7 @@ struct kreg {
     volatile u32 shinit[8];  /* per module slot: bit set once its writable sections were copied into the session file */
     int nproc; struct { u64 ntid, ep; } proc[256];
     int nthr; struct { u64 ntid, et; } thr[2048];
+    u64 tebnext; int ntfree; u64 tfree[256];   /* TEB area: bump pointer and freed slots */
     u64 secnext; int nsfree; struct { u64 off, size; } sfree[512];   /* section backing area: bump pointer and freed ranges */
     int nfv; struct { char path[256]; u64 off, size, va; } fv[64]; u64 fvnext;   /* file-backed views win32k keeps in session space */
 };
@@ -473,11 +477,13 @@ static void kp_map(void)
     if (shared) {
         const char *e = getenv("NT_SESSION_FD");
         if (e && (fd = atoi(e)) > 2 && lseek(fd, 0, SEEK_END) >= (off_t)KPOOL_SIZE) first = 0; else fd = -1;
-        if (fd < 0) { fd = (int)syscall(SYS_memfd_create, "nt-session", 0); if (fd < 0 || ftruncate(fd, KP_SECBASE + KP_SECSIZE)) { fprintf(stderr, "[ntk] cannot create the session arena\n"); _exit(96); } }
+        if (fd < 0) { fd = (int)syscall(SYS_memfd_create, "nt-session", 0); if (fd < 0 || ftruncate(fd, KP_TEBBASE + KP_TEBSIZE)) { fprintf(stderr, "[ntk] cannot create the session arena\n"); _exit(96); } }
     }
     kp_base = mmap((void *)KPOOL_BASE, KPOOL_SIZE, PROT_READ | PROT_WRITE, (shared ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS) | MAP_NORESERVE | MAP_FIXED_NOREPLACE, shared ? fd : -1, 0);
     if (kp_base != (u8 *)KPOOL_BASE) { fprintf(stderr, "[ntk] cannot reserve kernel pool arena\n"); _exit(96); }
     kp_h = (struct kphdr *)kp_base; kp_fd = shared ? fd : -1;
+    if (shared) { void *tv = mmap((void *)KP_TEBVA, KP_TEBSIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE | MAP_FIXED_NOREPLACE, fd, KP_TEBBASE);
+        if (tv != (void *)KP_TEBVA) { fprintf(stderr, "[ntk] cannot map the session TEB area\n"); _exit(96); } }
     if (shared) { void *sv = mmap((void *)KP_SECVA, KP_SECSIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE | MAP_FIXED_NOREPLACE, fd, KP_SECBASE);
         if (sv != (void *)KP_SECVA) { fprintf(stderr, "[ntk] cannot map the session section area\n"); _exit(96); } }
     if (first) { kp_h->magic = 0x4b50484b; kp_h->next = kp_base + KP_HDR; }
@@ -488,6 +494,7 @@ static void kp_map(void)
 #define ET_PID 0x1000
 #define ET_TID 0x1008
 #define ET_EPROC 0x1010
+#define ET_W32 0x298   /* EPROCESS.Win32Process (ndk says 0x288; this tree's EPROCESS is 0x10 larger there, as Win32WindowStation 0x2c8 and Peb 0x2e0 show): win32k reads it directly */
 static void ntk_et_ident(u8 *et, u64 ntid)
 {
     if (!et) return; *(u64 *)(et + ET_PID) = NTID(getpid()); *(u64 *)(et + ET_TID) = ntid; *(u64 *)(et + ET_EPROC) = (u64)ntk_eprocess;
@@ -583,9 +590,9 @@ static struct nthread *ut_nth_by_ntid(u32 tid); static u32 ut_ntid_by_ethread(vo
 K(PsGetCurrentThreadId)(void) { return ntk_cur_ntid(); }
 K(PsGetCurrentProcessWin32Process)(void) { return ntk_w32_process; }
 K(PsGetCurrentThreadWin32Thread)(void) { return ntk_w32_thread; }
-K(PsGetProcessWin32Process)(void *p) { return ntk_w32_process; }
+K(PsGetProcessWin32Process)(void *p) { if (kp_fd >= 0 && p && (u8 *)p != ntk_eprocess) return *(u64 *)((u8 *)p + ET_W32); return ntk_w32_process; }
 K(PsGetThreadWin32Thread)(void *t) { struct nthread *n = NULL; if (t && t != ntk_ethread && ut_ntid_by_ethread(t, &n) && n) return n->w32thread; return ntk_w32_thread; }
-K(PsSetProcessWin32Process)(void *p, u64 w, u64 prev) { ntk_w32_process = w; return 0; }
+K(PsSetProcessWin32Process)(void *p, u64 w, u64 prev) { if (kp_fd >= 0 && p) *(u64 *)((u8 *)p + ET_W32) = w; if (!p || (u8 *)p == ntk_eprocess) ntk_w32_process = w; return 0; }
 K(PsSetThreadWin32Thread)(void *t, u64 w, u64 prev) { ntk_w32_thread = w; if (t) *(u64 *)((u8 *)t + 0x1c8) = w; return 0; }
 K(IoGetCurrentProcess)(void) { return (u64)ntk_eprocess; }
 K(PsGetThreadProcess)(void *t) { return kp_fd >= 0 && t && *(u64 *)((u8 *)t + ET_EPROC) ? *(u64 *)((u8 *)t + ET_EPROC) : (u64)ntk_eprocess; }
@@ -636,6 +643,19 @@ static void ntk_sec_free(u64 off, u64 sz)
 {
     sz = (sz + 0xfff) & ~0xfffull; fallocate(kp_fd, 0x03 /* PUNCH_HOLE | KEEP_SIZE */, (off_t)(KP_SECBASE + off), (off_t)sz);
     ntk_kl_acq(); struct kreg *r = &kp_h->reg; if (r->nsfree < 512) { r->sfree[r->nsfree].off = off; r->sfree[r->nsfree].size = sz; r->nsfree++; } ntk_kl_rel();
+}
+static u8 *ntk_teb_alloc(void)   /* a 0x4000-byte TEB slot in the session's TEB area, or NULL */
+{
+    if (!kp_base) kp_map(); if (kp_fd < 0) return NULL; u64 off = ~0ull;
+    ntk_kl_acq(); struct kreg *r = &kp_h->reg;
+    if (r->ntfree) off = r->tfree[--r->ntfree]; else if (r->tebnext + 0x4000 <= KP_TEBSIZE) { off = r->tebnext; r->tebnext += 0x4000; }
+    ntk_kl_rel(); return off == ~0ull ? NULL : (u8 *)(KP_TEBVA + off);
+}
+static int ntk_teb_free(u8 *t)
+{
+    if ((u64)t < KP_TEBVA || (u64)t >= KP_TEBVA + KP_TEBSIZE) return 0;
+    u64 off = (u64)t - KP_TEBVA; memset(t, 0, 0x4000);
+    ntk_kl_acq(); struct kreg *r = &kp_h->reg; if (r->ntfree < 256) r->tfree[r->ntfree++] = off; ntk_kl_rel(); return 1;
 }
 static void ntk_sec_ref(void *o, int by)
 {
@@ -827,6 +847,7 @@ K(ObReferenceObjectByHandle)(u64 handle, u32 acc, u64 type, u32 mode, u64 *obj, 
     if (!hh) return ST_INVALID_HANDLE;
     if (hh == &htab[MAXH-1]) { *obj = (u64)ntk_eprocess; return 0; }
     if (hh == &htab[MAXH-2]) { *obj = (u64)ntk_ethread; ntk_obj_ref(ntk_ethread, 1); return 0; }
+    if (hh->type == H_PROCESS && kp_fd >= 0 && hh->pid > 0 && hh->pid != getpid()) { u64 ep = ntk_lookup_ident(0, NTID(hh->pid)); if (ep) { *obj = ep; return 0; } return ST_INVALID_HANDLE; }   /* a session process: its EPROCESS */
     if (hh->type == H_FILE && hh->fd >= 0) { if (!hh->base) { hh->base = ntk_salloc(0x100); *(u32 *)hh->base = 0x4B46494C; *(int *)(hh->base + 8) = dup(hh->fd); h_share(hh); } *obj = (u64)hh->base; return 0; }
     if (hh->type == H_EVENT) { if (!hh->base) { hh->base = ntk_salloc(64); hh->base[0] = hh->attrs == 1; *(u32 *)(hh->base + 4) = hh->signaled; hh->base[2] = 6; } *obj = (u64)hh->base; return 0; }
     if (hh->attrs == 0x4B4F && hh->base) { *obj = (u64)hh->base; ntk_obj_ref(hh->base, 1); return 0; }

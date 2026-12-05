@@ -221,3 +221,29 @@ Still open for the session itself: step 10 (`KeAttachProcess` sites: WM_COPYDATA
 processes), step 11 (cleanup when a process exits, and what happens when the process that brought win32k up exits first:
 its raw-input thread, timers and display claim), one presenter showing windows of all processes, default-on policy
 (`NT_SESSION` is opt-in today; the manager would set it), and 32-bit processes (WoW64 views must stay below 2 GB).
+
+### Update 3: hardening (same branch)
+
+- TEBs in a session come from a shared TEB area (`KP_TEBVA`, 1 GB of the session file, 16 KB slots, freed slots reused), so
+  the user pointers win32k keeps into another process's TEB (`pClientInfo`, written by several of the `KeAttachProcess` sites)
+  are valid in every process. Not for WoW64 threads (their TEBs must be below 4 GB); 32-bit processes work in a session
+  (gui_smoke 32-bit passes) but a 32-bit thread's CLIENTINFO is not visible to other processes.
+- A handle to a session process resolves to that process's EPROCESS (`ObReferenceObjectByHandle`) and EPROCESS carries its
+  W32PROCESS at +0x298 (win32k reads `Process->Win32Process` directly; this tree's offset is the header's 0x288 + 0x10).
+- Lifecycle tests `tests/xlife_run.sh` pass: the process that brought win32k up can exit while a second one keeps creating
+  windows and pumping messages; a second process can exit and the first one goes on creating windows and enumerating.
+  Locks held by a process that died are taken over (token owners with a pid check).
+- Regression: gui_smoke 64/32, thread_leak, thread_exit, pipeinherit, selfhandle, unmap_inner pass with `NT_SESSION` off and on.
+
+Known gaps, not done:
+- `NtUserWaitForInputIdle` on a child returns WAIT_FAILED with or without a session (a process handle other than the current
+  process's did not resolve before; in a session it resolves only once the child has started win32k, and
+  `ZwQueryInformationProcess` called from win32k is the ntdll stub, which must be replaced with a kernel-side version first).
+- The `KeAttachProcess` sites that touch another process's heap or code (hook.c: reading a hook's module name, ime.c, window.c
+  combo box info when the window is in a WoW64 process) still run as no-ops.
+- When the process that started win32k exits, its raw-input thread, timers and display claim end with it (the windows and
+  messages of the others keep working, which the lifecycle test shows, but host input to the remaining windows needs a new
+  owner: the presenter and input thread belong to the first process).
+- One presenter for all processes' windows is untested visually (the first process presents; the attached ones do not spawn a
+  viewer and do not publish the window list).
+- `NT_SESSION` is opt-in. The manager would set it for apps that need two processes to share windows (WebView2).
