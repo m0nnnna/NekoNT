@@ -286,3 +286,7 @@ Still open: state win32k was halfway through changing when the process died is n
 ## Update 7: features across processes
 
 NtAddAtom/NtFindAtom/NtDeleteAtom use one atom table in the session (they were per process, so GetProp by name failed on another process's window); NtQueryInformationAtom (basic) added. tests/xwin covers WM_COPYDATA, window text, window properties, registered messages and the clipboard across two processes. Not yet covered: hooks, DDE, IME.
+
+Hooks and DDE (tests/xhook): WinEvents, low-level keyboard hooks and DDE worked as they were. Global DLL hooks set by another process were skipped by win32k (co_HOOK_CallHooks); fixed in LiberNT win32k hook.c, and user32 no longer calls the owner's address when the DLL does not load (other bitness). Needs the rebuilt win32k.sys, both user32.dll and a regenerated win32k.syms. IME not covered yet.
+
+Open: tests/xlife mode S hangs in about 1 run of 10 (also with the old DLLs).
