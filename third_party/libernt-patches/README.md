@@ -37,3 +37,6 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
   limit, so a host name of 16 or more characters made it fail with WSAEFAULT and a program asking for its own name got an empty one
   (getaddrinfo 11001). The buffer now holds a DNS name. Test: tests/dns_run.sh with a long host name (it passes at 15 and fails
   at 16 characters without this patch). In the published patched DLL archive since revision 2.
+- 0011-ntdll-keep-old-tls-vector: loading a DLL with implicit TLS reallocated the loading thread's TLS vector, freeing the old
+  one while compiled code still held it (MSVC thread-safe statics), so OpenTTD 15.3 crashed at startup. The old vector is now
+  left alive. Changes both ntdlls; before tools/wowbench/build-ntdll.sh, rebuild ldr/ldrinit.c.obj in the tree.

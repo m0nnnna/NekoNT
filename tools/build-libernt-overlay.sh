@@ -48,9 +48,9 @@ if [ ! -f "$B/build.ninja" ]; then
     (cd "$L" && ./configure.sh -a amd64 --no-feeds-update -DKDBG=OFF -DENABLE_FFMPEG=OFF -DENABLE_MESA_LLVMPIPE=OFF)
 fi
 
-# ntdll's patch changes only 64-bit code, so the 32-bit ntdll stays the image's own
+# 0006 changes only 64-bit ntdll; 0011 changes both
 both='kernel32 wininet msafd iphlpapi comdlg32 cfgmgr32 dnsapi mswsock'
-targets=dll/ntdll/ntdll.dll
+targets="dll/ntdll/ntdll.dll _wow64_i386/dll/ntdll/ntdll.dll"
 for n in $both; do targets="$targets dll/win32/$n/$n.dll _wow64_i386/dll/win32/$n/$n.dll"; done
 say "building the patched DLLs"
 if [ -d "$HOME/.local/opt/rosbe/llvm/bin" ]; then PATH="$HOME/.local/opt/rosbe/llvm/bin:$PATH"; export PATH; fi
@@ -70,7 +70,8 @@ toolchain=$(clang --version 2>/dev/null | head -n 1 || true)
 python3 - "$B" "$R" "$L" "$OUT/$name" "$LIBERNT_COMMIT" "$nekont" "${toolchain:-unknown}" $both <<'PY'
 import datetime, glob, os, sys, zipfile
 build, repo, src, out, commit, nekont, toolchain, *both = sys.argv[1:]
-dlls = {'Windows/system32/ntdll.dll': 'dll/ntdll/ntdll.dll'}
+dlls = {'Windows/system32/ntdll.dll': 'dll/ntdll/ntdll.dll',
+        'Windows/SysWOW64/ntdll.dll': '_wow64_i386/dll/ntdll/ntdll.dll'}
 for n in both:
     dlls[f'Windows/system32/{n}.dll'] = f'dll/win32/{n}/{n}.dll'
     dlls[f'Windows/SysWOW64/{n}.dll'] = f'_wow64_i386/dll/win32/{n}/{n}.dll'

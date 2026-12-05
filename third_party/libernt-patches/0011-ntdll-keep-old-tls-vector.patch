@@ -1,0 +1,41 @@
+From: NekoNT
+Subject: [PATCH] [NTDLL] Keep the loading thread's old TLS vector alive
+
+Loading a DLL with implicit TLS reallocated the loading thread's TLS vector, freeing the old one. Compiled code keeps that
+pointer in a register across calls that load such a DLL (MSVC thread-safe statics), so it then read freed memory: OpenTTD
+15.3 crashed at startup. The vector is now built aside and the old one is not freed, as already done for the other threads.
+---
+diff --git a/dll/ntdll/ldr/ldrinit.c b/dll/ntdll/ldr/ldrinit.c
+index a26e85aae4..28ee704556 100644
+--- a/dll/ntdll/ldr/ldrinit.c
++++ b/dll/ntdll/ldr/ldrinit.c
+@@ -1811,17 +1811,23 @@ LdrpHandleTlsData(IN PLDR_DATA_TABLE_ENTRY LdrEntry)
+      */
+     if (Teb->ThreadLocalStoragePointer)
+     {
+-        /* Grow the loading thread's own vector in place (no other thread
+-         * ever dereferences it, so a realloc is safe here) */
+-        TlsVector = RtlReAllocateHeap(RtlGetProcessHeap(),
+-                                      HEAP_ZERO_MEMORY,
+-                                      Teb->ThreadLocalStoragePointer,
+-                                      LdrpNumberOfTlsEntries * sizeof(PVOID));
++        /* Grow the loading thread's own vector aside-and-swap. The old one is
++         * deliberately NOT freed: compiled code keeps the pointer in a register
++         * across calls that load a TLS module (MSVC "magic statics"), and
++         * Windows keeps retired vectors alive for the same reason. */
++        PVOID *Old = (PVOID *)Teb->ThreadLocalStoragePointer;
++        SIZE_T OldBytes = RtlSizeHeap(RtlGetProcessHeap(), 0, Old);
++
++        TlsVector = RtlAllocateHeap(RtlGetProcessHeap(),
++                                    HEAP_ZERO_MEMORY,
++                                    LdrpNumberOfTlsEntries * sizeof(PVOID));
+         if (!TlsVector)
+         {
+             Status = STATUS_NO_MEMORY;
+             goto Failure;
+         }
++        RtlCopyMemory(TlsVector, Old,
++                      min(OldBytes, (LdrpNumberOfTlsEntries - 1) * sizeof(PVOID)));
+         Teb->ThreadLocalStoragePointer = TlsVector;
+ 
+         Status = LdrpAllocateTlsBlock(&TlsData->TlsDirectory, &TlsVector[Index]);
