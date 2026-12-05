@@ -2143,8 +2143,8 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             if (len < 16) return ST_INFO_LEN; struct handle *ph = h_get(A(0)); int pid = ph && ph != &htab[MAXH-1] && ph->type == H_PROCESS && ph->pid > 0 ? ph->pid : getpid(); u64 ns = 0;
             if (pid == getpid()) { struct timespec ts; if (!clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts)) ns = (u64)ts.tv_sec * 1000000000ull + ts.tv_nsec; }
             else { char pth[64], sb[1024]; u64 ut = 0, kt = 0; long hz = sysconf(_SC_CLK_TCK); snprintf(pth, sizeof pth, "/proc/%d/stat", pid); FILE *f = fopen(pth, "r");
-                if (!f) return ST_ACCESS_DENIED;
-                size_t n = fread(sb, 1, sizeof sb - 1, f); sb[n] = 0; fclose(f); char *p = strrchr(sb, ')'); if (p) { int fld = 2; for (p++; *p && fld < 15; p++) if (*p == ' ') { fld++; if (fld == 14) ut = strtoull(p + 1, 0, 10); if (fld == 15) kt = strtoull(p + 1, 0, 10); } }
+                size_t n = f ? fread(sb, 1, sizeof sb - 1, f) : 0; sb[n] = 0; if (f) fclose(f);   /* exited and reaped: Windows still answers; failing here CHECK-crashed the WebView2 browser */
+                char *p = strrchr(sb, ')'); if (p) { int fld = 2; for (p++; *p && fld < 15; p++) if (*p == ' ') { fld++; if (fld == 14) ut = strtoull(p + 1, 0, 10); if (fld == 15) kt = strtoull(p + 1, 0, 10); } }
                 ns = (ut + kt) * (1000000000ull / hz); }
             ((u64 *)buf)[0] = ((u64 *)buf)[1] = ns * 3; if (ret) *ret = 16; return ST_OK; }
         if (cls == 36) { if (len < 4) return ST_INFO_LEN; *(u32 *)buf = 0x5eed1234; if (ret) *ret = 4; return ST_OK; }
