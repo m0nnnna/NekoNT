@@ -502,7 +502,7 @@ static int sem_take(struct sstate *s)
     return 0;
 }
 static u64 mut_me(void) { u64 t; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(t)); return (u64)getpid() << 32 | (u32)t; }
-struct handle { int type; int fd; char path[512]; u32 attrs; u8 *base; struct pe pe; int signaled; char **dnames; int dn, dpos; char dpat[260]; int dstarted; int pid, ctl, exited; u32 exit_status; u64 child_peb, child_peb32; int inherit; int delete_on_close; u64 secsize; int secanon; int *sigp; int async; u64 iocp, iocp_key; int imptoken; int fdsock; struct mstate *ms; void *rk_hive; u32 rk_cell, rk_gen; u32 gacc; int gaccv, nodacl; int skipcp; int xpl, pnowait, given;  u64 nsid; int nsfd; struct sstate *ss;};
+struct handle { int type; int fd; u8 psrv; /* named pipe: server end */ char path[512]; u32 attrs; u8 *base; struct pe pe; int signaled; char **dnames; int dn, dpos; char dpat[260]; int dstarted; int pid, ctl, exited; u32 exit_status; u64 child_peb, child_peb32; int inherit; int delete_on_close; u64 secsize; int secanon; int *sigp; int async; u64 iocp, iocp_key; int imptoken; int fdsock; struct mstate *ms; void *rk_hive; u32 rk_cell, rk_gen; u32 gacc; int gaccv, nodacl; int skipcp; int xpl, pnowait, given;  u64 nsid; int nsfd; struct sstate *ss;};
 #define MAXH 32768
 #define INJ_BASE 24576  /* handle indices >= INJ_BASE are chosen by a parent that duplicates an object into this process (see inject_handle) */
 #define H_RESV 15       /* injected slot reserved by the parent (written into this process's htab with process_vm_writev) until its inj_msg is drained */
@@ -1497,7 +1497,7 @@ static NTSTATUS npipe_create(u64 *ph, u32 access, const char *name, int inh)
     if (old >= 0 && (same >= 8 || slot < 0)) { close(npipes[old].cfd); npipes[old].name[0] = 0; slot = old; }
     if (slot < 0) { close(s); close(cl); return ST_NO_MEMORY; }
     snprintf(npipes[slot].name, sizeof npipes[slot].name, "%s", name); npipes[slot].cfd = cl; npipes[slot].seq = ++npipe_seq;
-    int i = h_alloc(H_FILE); npipes[slot].hidx = i; htab[i].fd = s; htab[i].inherit = inh; snprintf(htab[i].path, sizeof htab[i].path, "%s", name); *ph = I2H(i); return 0;
+    int i = h_alloc(H_FILE); npipes[slot].hidx = i; htab[i].fd = s; htab[i].psrv = 1; htab[i].inherit = inh; snprintf(htab[i].path, sizeof htab[i].path, "%s", name); *ph = I2H(i); return 0;
 }
 /* Cross-process named pipes. A real named pipe (not CreatePipe's Win32Pipes.*, not OLE's \lrpc\) also gets an abstract AF_UNIX listener
    named after the prefix root + the lowercased pipe name, shared by every instance of that name in the creating process. A client in
@@ -1935,7 +1935,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         u32 code = (u32)A(5); NTSTATUS r = ST_OK; u64 info = 0;
         if (code == 0x110030 && A(6) && (u32)A(7) >= 15 && (!memcmp((char *)A(6), "ClientProcessId", 15) || !memcmp((char *)A(6), "ServerProcessId", 15))) {   /* FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE: GetNamedPipe{Client,Server}ProcessId (WebView2 opens its host this way to take handles from it) */
             struct handle *ph = h_get(A(0)); struct ucred cr; socklen_t cl = sizeof cr; int want_server = *(char *)A(6) == 'S', pid = (int)getpid();
-            if (want_server != (ph->xpl > 0)) { if (ph->fd >= 0 && !getsockopt(ph->fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) && cr.pid > 0) pid = cr.pid; else r = (NTSTATUS)0xC00000B0; }   /* STATUS_PIPE_DISCONNECTED */
+            if (want_server != ph->psrv) { if (ph->fd >= 0 && !getsockopt(ph->fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) && cr.pid > 0) pid = cr.pid; else r = (NTSTATUS)0xC00000B0; }   /* STATUS_PIPE_DISCONNECTED */
             if (r == ST_OK) { if ((u32)A(9) < 4 || !A(8)) r = ST_INFO_LEN; else { *(u32 *)A(8) = (u32)pid * 4; info = 4; } } }
         else if (code == 0x110008 && h_get(A(0))->async && !h_get(A(0))->xpl && strcasestr(h_get(A(0))->path, "\\lrpc\\")) return 0x103;  /* LRPC (OLE/COM) server: no cross-process client ever connects; leave the overlapped listen pending instead of faking a connection (rpcrt4 would spin creating instances/threads) */
         if (code == 0x110008 && h_get(A(0))->xpl) { r = xpl_listen(h_get(A(0)), A(1), A(3), A(4)); PTR("listen %s -> %#x\n", h_get(A(0))->path, r); if (r == 0x103) return r; }
@@ -2348,6 +2348,13 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         else { memset(b, 0, 56); *(u64 *)b = ct; *(u64 *)(b + 8) = at; *(u64 *)(b + 16) = mt; *(u64 *)(b + 24) = mt; *(u64 *)(b + 32) = S_ISDIR(st.st_mode) ? 0 : (st.st_size + 4095) & ~4095ull; *(u64 *)(b + 40) = S_ISDIR(st.st_mode) ? 0 : st.st_size; *(u32 *)(b + 48) = nt_file_attrs(&st); }
         return ST_OK;
     }
+    if (IS("NtQueryInformationFile") && ((u32)A(4) == 23 || (u32)A(4) == 24) && h_get(A(0)) && h_get(A(0))->type == H_FILE && !strncasecmp(h_get(A(0))->path, "\\Device\\NamedPipe", 16)) {   /* Chromium asks which end a received pipe handle is */
+        struct handle *h = h_get(A(0)); u32 cls = (u32)A(4), need = cls == 23 ? 8 : 40, *o = (u32 *)A(2); if ((u32)A(3) < need) return ST_INFO_LEN;
+        memset(o, 0, need);
+        if (cls == 23) o[1] = h->pnowait;                                    /* FilePipeInformation {ReadMode, CompletionMode} */
+        else { int av = 0; if (h->fd >= 0) ioctl(h->fd, FIONREAD, &av);      /* FILE_PIPE_LOCAL_INFORMATION */
+            o[1] = 2 /* full duplex */; o[2] = ~0u; o[3] = 1; o[4] = o[6] = o[7] = 65536; o[5] = (u32)av; o[8] = 3 /* connected */; o[9] = h->psrv; }
+        put_iosb(A(1), 0, need); return ST_OK; }
     if (IS("NtQueryInformationFile")) {
         struct handle *h = h_get(A(0)); u64 iosb = A(1); u8 *buf = (u8 *)A(2); u32 len = (u32)A(3), cls = (u32)A(4);
         if (!h || h->fd < 0) return ST_INVALID_HANDLE;
