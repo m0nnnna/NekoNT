@@ -9,7 +9,7 @@ diff --git a/dll/ntdll/ldr/ldrinit.c b/dll/ntdll/ldr/ldrinit.c
 index a26e85aae4..28ee704556 100644
 --- a/dll/ntdll/ldr/ldrinit.c
 +++ b/dll/ntdll/ldr/ldrinit.c
-@@ -1811,17 +1811,23 @@ LdrpHandleTlsData(IN PLDR_DATA_TABLE_ENTRY LdrEntry)
+@@ -1796,17 +1796,23 @@ LdrpHandleTlsData(IN PLDR_DATA_TABLE_ENTRY LdrEntry)
       */
      if (Teb->ThreadLocalStoragePointer)
      {
