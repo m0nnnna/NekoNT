@@ -1891,6 +1891,8 @@ static ssize_t file_rw(struct handle **hp, struct handle *snap, int wr, int fd, 
     return n;
 }
 
+static int ntk_global_atom(const u16 *nm, u32 chars, int add, u16 *atom, u32 *st);   /* ntk.inc */
+static int ntk_query_atom(u16 atom, void *out, u32 len, u32 *retlen, u32 *st);
 static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
 {
     greg_t *r = uc->uc_mcontext.gregs;
@@ -2923,14 +2925,17 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         static struct { char name[256]; u16 atom; int refs; } atoms[2048]; static int natoms; static u16 nextatom = 0xC000;
         char key[256]; if (len / 2 >= sizeof key) return (NTSTATUS)0xC0000106; u16_to_ascii(nm, len / 2, key, sizeof key);
         if (len == 0) return ST_INVALID_PARAM;
-        if (len == 4 && nm[0] == '#') { }
+        { u32 st; if (ntk_global_atom(nm, len / 2, add, outatom, &st)) return (NTSTATUS)st; }
         for (int i = 0; i < natoms; i++) if (!strcasecmp(atoms[i].name, key)) { if (add) atoms[i].refs++; if (outatom) *outatom = atoms[i].atom; return ST_OK; }
         if (!add) return ST_NOT_FOUND;
         if (natoms >= 2048) return ST_NO_MEMORY;
         snprintf(atoms[natoms].name, sizeof atoms[natoms].name, "%s", key); atoms[natoms].atom = nextatom++; atoms[natoms].refs = 1;
         if (outatom) *outatom = atoms[natoms].atom; natoms++; return ST_OK;
     }
-    if (IS("NtDeleteAtom")) return ST_OK;
+    if (IS("NtDeleteAtom")) { u32 st; if (ntk_global_atom(NULL, 0, -1, (u16 *)&(u16){(u16)A(0)}, &st)) return (NTSTATUS)st; return ST_OK; }
+    if (IS("NtQueryInformationAtom") && (u32)A(1) == 0) {
+        u32 st; if (ntk_query_atom((u16)A(0), (void *)A(2), (u32)A(3), (u32 *)A(4), &st)) return (NTSTATUS)st;
+    }
     if (IS("NtPowerInformation") && A(0) == 5 /* SystemBatteryState */ && A(3) && A(4) >= 0x20) {
         memset((void *)A(3), 0, 0x20); ((u8 *)A(3))[0] = 1; /* AcOnLine, no battery */ return ST_OK; }
     if (IS("NtQueryDefaultLocale")) { *(u32 *)A(1) = 0x409; return ST_OK; }

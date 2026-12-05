@@ -282,3 +282,7 @@ A new stress test (xlife `S`) kills a process that is busy in win32k, 12 times p
 - Cleanup reads and writes the dead process's user memory (GDI attribute pools); those pages are backed with zeroes while it runs.
 
 Still open: state win32k was halfway through changing when the process died is not repaired. At most 8 shared holders per lock are tracked. Not tested against real applications.
+
+## Update 7: features across processes
+
+NtAddAtom/NtFindAtom/NtDeleteAtom use one atom table in the session (they were per process, so GetProp by name failed on another process's window); NtQueryInformationAtom (basic) added. tests/xwin covers WM_COPYDATA, window text, window properties, registered messages and the clipboard across two processes. Not yet covered: hooks, DDE, IME.

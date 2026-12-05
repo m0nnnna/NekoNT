@@ -17,6 +17,14 @@ chk "SetParent onto it" "$b" 'ancestor=\(.*\) want=\1'
 chk "SendMessageTimeout result" "$b" 'result=99'
 chk "sent message arrived" "$a" 'sent WM_USER+8 wparam=43'
 chk "posted message arrived" "$a" 'posted WM_USER+7 wparam=42'
+chk "WM_COPYDATA result" "$b" 'CopyData result=55'
+chk "WM_COPYDATA contents" "$a" 'copydata id=7 len=11 text=hello-copy'
+chk "GetWindowText" "$b" '^GetWindowText=a$'
+chk "WM_GETTEXT" "$b" '^WM_GETTEXT=a$'
+chk "WM_SETTEXT" "$b" 'after WM_SETTEXT=renamed'
+chk "window property" "$b" 'prop=1234'
+chk "registered message" "$a" 'got registered message'
+chk "clipboard" "$a" 'clipboard=clip-from-b'
 rm -f "$ROOT"/c/xw_a.txt "$ROOT"/c/xw_b.txt "$ROOT"/c/xw.txt "$ROOT/c/xw.exe"
 rm -r "$d"
 exit $fail

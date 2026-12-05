@@ -488,7 +488,7 @@ struct kreg {
     volatile int presenter;   /* pid of the process that shows the session's screen and feeds it host input */
     volatile int drawn;       /* some process of the session has drawn something */
 };
-struct kphdr { u32 magic; volatile int alock; u8 *next; void *freel[64]; volatile int klock; struct klk locks[4096]; struct kreg reg; };
+struct kphdr { u32 magic; volatile int alock; u8 *next; void *freel[64]; volatile int klock; struct klk locks[4096]; struct kreg reg; struct katab *gatoms; };
 _Static_assert(sizeof(struct kphdr) <= KP_HDR, "the session header outgrew its space");
 static struct kphdr *kp_h;
 static u8 *kp_base;
@@ -812,6 +812,25 @@ K(RtlLookupAtomInAtomTable)(struct katab *t, u16 *nm, u16 *atom)
     ntk_kl_acq(); u64 st = 0xC0000034; struct katom *e = kat_find(t, up, len); if (e) { *atom = e->atom; st = 0; }
     ntk_kl_rel(); return st;
 }
+K(RtlDeleteAtomFromAtomTable)(struct katab *t, u16 atom);
+/* NtAddAtom / NtFindAtom: in a session the global atoms are shared by its processes (window properties and DDE name things with them) */
+static int ntk_global_atom(const u16 *nm, u32 chars, int add, u16 *atom, u32 *st)
+{
+    if (kp_fd < 0 || !kp_h) return 0;
+    u16 buf[KAT_NAME + 1], a = 0; if (chars > KAT_NAME) { *st = 0xC0000106; return 1; }
+    memcpy(buf, nm, chars * 2); buf[chars] = 0;
+    struct katab *t = kp_h->gatoms;
+    if (!t) {
+        struct katab *n = ntk_salloc(sizeof *n); if (!n) { *st = 0xC0000017; return 1; }
+        n->magic = 0x4154424b; n->next = 0xC000;
+        ntk_kl_acq(); if (!kp_h->gatoms) { kp_h->gatoms = n; n = NULL; } ntk_kl_rel();
+        if (n) kp_free(n); t = kp_h->gatoms;
+    }
+    if (add < 0) { *st = (u32)k_RtlDeleteAtomFromAtomTable(t, *atom); return 1; }
+    *st = (u32)(add ? k_RtlAddAtomToAtomTable(t, buf, &a) : k_RtlLookupAtomInAtomTable(t, buf, &a));
+    if (!*st && atom) *atom = a;
+    return 1;
+}
 K(RtlDeleteAtomFromAtomTable)(struct katab *t, u16 atom)
 {
     if (kp_fd < 0) return ((u64 MS (*)(void *, u32))ntk_ntdll_fn("RtlDeleteAtomFromAtomTable"))(t, atom);
@@ -832,6 +851,18 @@ K(RtlQueryAtomInAtomTable)(struct katab *t, u16 atom, u32 *refs, u32 *pins, u16 
     if (atom < 0xC000) { if (!atom) st = 0xC0000008; else { if (refs) *refs = 1; if (pins) *pins = 1; if (name && namelen) { char b[8]; int n = snprintf(b, sizeof b, "#%u", atom); u32 cap = *namelen / 2; if (cap > (u32)n) { for (int i = 0; i < n; i++) name[i] = b[i]; name[n] = 0; *namelen = n * 2; } else { *namelen = n * 2; st = 0xC0000023; } } } }
     else { struct katom *e = kat_atom(t, atom); if (!e) st = 0xC0000008; else { if (refs) *refs = e->refs; if (pins) *pins = e->pinned; if (name && namelen) { u32 cap = *namelen / 2; if (cap > e->len) { memcpy(name, e->name, e->len * 2); name[e->len] = 0; *namelen = e->len * 2; } else { *namelen = e->len * 2; st = 0xC0000023; } } } }
     ntk_kl_rel(); return st;
+}
+/* NtQueryInformationAtom, AtomBasicInformation: {u16 usage, flags, namelen; WCHAR name[]} */
+static int ntk_query_atom(u16 atom, void *out, u32 len, u32 *retlen, u32 *st)
+{
+    if (kp_fd < 0 || !kp_h) return 0;
+    if (!out || len < 8) { *st = 0xC0000004; return 1; }
+    if (!kp_h->gatoms && atom >= 0xC000) { *st = 0xC0000008; return 1; }
+    u16 *o = out; u32 refs = 0, pins = 0, n = len - 6;
+    *st = (u32)k_RtlQueryAtomInAtomTable(kp_h->gatoms, atom, &refs, &pins, o + 3, &n);
+    if (!*st) { o[0] = (u16)refs; o[1] = (u16)pins; o[2] = (u16)n; }
+    if (retlen) *retlen = 6 + n + 2;
+    return 1;
 }
 /* the logon id of the token: always 0, which is the user LUID of the window station here (nothing ever calls NtUserSetWindowStationUser), so that every process is interactive on it (win32k compares LUIDs) */
 K(SeQueryAuthenticationIdToken)(void *tok, u32 *luid) { if (luid) { luid[0] = 0; luid[1] = 0; } return 0; }
