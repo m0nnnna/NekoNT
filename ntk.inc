@@ -957,7 +957,7 @@ K(ObOpenObjectByName)(struct objattr *oa, u64 type, u32 mode, void *state, u32 a
     if (trace) fprintf(stderr, "[ntk] ObOpenObjectByName: '%s' not found\n", n);
     return ST_NOT_FOUND;
 }
-K(ObCloseHandle)(u64 handle, u32 mode) { struct handle *h = h_get(handle); if (h && h->type != H_NONE) { h_unarm(h); h->type = H_NONE; } return 0; }
+K(ObCloseHandle)(u64 handle, u32 mode) { if (ntk_reaping) return 0;   /* the value is from the dead process's table: here it names one of our own handles */ struct handle *h = h_get(handle); if (h && h->type != H_NONE) { h_unarm(h); h->type = H_NONE; } return 0; }
 K(ObGetObjectType)(u64 body) { return ((struct kobj *)body - 1)->type; }
 K(ObSetHandleAttributes)(void) { return 0; }
 K(ObFindHandleForObject)(void) { return ST_NOT_FOUND; }
@@ -2036,6 +2036,14 @@ static int ntk_ti_clientinfo(u64 wt)
     for (int o = 0; o < 0x300; o += 8) if (*(u64 *)(wt + o) == (u64)teb + 0x800) return off = o;
     return 0;
 }
+/* PROCESSINFO.hwinsta is a handle in the dead process's own table, which we cannot look up. Without a window station, win32k leaves the dead
+   windows linked in the clipboard lists after freeing them. Found like pClientInfo: by our own value in our own PROCESSINFO. */
+static int ntk_pi_hwinsta(u64 wp)
+{
+    static int off; if (off || !wp || !ntk_hwinsta) return off;
+    for (int o = 8; o < 0x400; o += 8) if (*(u64 *)(wp + o) == ntk_hwinsta) return off = o;
+    return 0;
+}
 static void ntk_reap_dead_processes(void)
 {
     if (kp_fd < 0 || !kp_h || ntk_attach || !ntk_callouts || !ntk_session_done || ntk_exiting || ntk_cbdepth || !ntk_is_main_thread()) return;
@@ -2050,6 +2058,9 @@ static void ntk_reap_dead_processes(void)
         if (!ci) { fprintf(stderr, "[session %d] THREADINFO.pClientInfo not found; not cleaning up after process %d\n", (int)getpid(), upid); continue; }
         ntk_exiting = 1; ntk_reaping = 1;
         ntk_eprocess = (u8 *)ep; ntk_w32_process = *(u64 *)((u8 *)ep + ET_W32);
+        int wso = ntk_pi_hwinsta(s_wp); u64 dead_ws = 0;
+        if (!wso) fprintf(stderr, "[session %d] PROCESSINFO.hwinsta not found; process %d may stay in the clipboard lists\n", (int)getpid(), upid);
+        else if (ntk_w32_process) { dead_ws = *(u64 *)(ntk_w32_process + wso); *(u64 *)(ntk_w32_process + wso) = ntk_hwinsta; }
         for (int k = 0; k < r->nthr; k++) {
             u8 *et = (u8 *)r->thr[k].et; if (!et || *(u64 *)(et + ET_EPROC) != ep || !*(u64 *)(et + 0x1c8)) continue;
             ntk_ethread = et; ntk_w32_thread = *(u64 *)(et + 0x1c8);
@@ -2059,6 +2070,7 @@ static void ntk_reap_dead_processes(void)
             if (tc) { tc(et, 1 /* PsW32ThreadCalloutExit */); nt++; }
         }
         ntk_ethread = s_et; ntk_w32_thread = s_wt;
+        if (dead_ws) *(u64 *)(ntk_w32_process + wso) = dead_ws;   /* the process callout must not close our handle */
         if (ntk_w32_process && pc) pc((void *)ep, 0);
         ntk_eprocess = s_ep; ntk_w32_process = s_wp; ntk_exiting = 0; ntk_reaping = 0;
         while (ntk_reap_npages) munmap(ntk_reap_pages[--ntk_reap_npages], 0x1000);
