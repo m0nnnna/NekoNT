@@ -82,13 +82,14 @@ static void idev_rel_move(int dx, int dy)
    active, [10] relative mode, published for ntview-wl (it then locks the host pointer and sends type 4). While relative, an absolute host
    move (type 1: an unlocked viewer, ntview X11, NT_INJECT_*) is turned into the delta from the previous host position.
    NT_RELMOUSE=0 disables. */
-static u32 *idev_curblk(void); static void ntk_view_wake(void); static void ntk_input_lost(void);
+static u32 *idev_curblk(void); static u32 ntk_shared_warp_prev(void); static void ntk_view_wake(void); static void ntk_input_lost(void);
 static int idev_btns, idev_rel, idev_ax = -1, idev_ay;
 static u32 idev_warp_prev;   /* ms|1 of the SetCursorPos before the latest one (ntk.inc): two within 250 ms = a centre-warp loop */
 static u32 idev_rel_off_ms;  /* when relative mode last went off (|1) */
 static u32 idev_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (u32)((u64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000); }
 static void idev_relmode_update(void)
 {
+    { u32 sw = ntk_shared_warp_prev(); if (sw) idev_warp_prev = sw; }   /* warps may come from another process of the session */
     static int off = -1; if (off < 0) { const char *s = getenv("NT_RELMOUSE"); off = s && *s == '0'; }
     u32 *c = idev_curblk(); if (off || !c || c[0] != 0x5543544e) { idev_rel = 0; return; }
     u32 w = c[8], age = w ? idev_ms() - w : 0xffffffffu;

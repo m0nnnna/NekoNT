@@ -483,7 +483,8 @@ static void *ntk_make_stub(const char *name)
 /* What the first process to bring up win32k publishes for the others (see ntk_publish_session / ntk_attach_session). */
 struct kreg {
     volatile int w32state;   /* 0 nobody has started win32k, 1 one process is bringing it up, 2 it is up */
-    u64 ssdt, ssdt_limit, sspt; u8 callouts[0x100]; u64 vdev, ddev;   /* the creator binary's \Device\Video0 and DxgKrnl device objects (static addresses, per binary) */
+    u64 ssdt, ssdt_limit, sspt; u8 callouts[0x100]; volatile u32 warp_prev;   /* ms|1 of the SetCursorPos before the latest (any process): the presenter's relative-mode policy reads it */
+    u64 vdev, ddev;   /* the creator binary's \Device\Video0 and DxgKrnl device objects (static addresses, per binary) */
     u64 wstype;   /* the creator binary's window-station object type tag (a static address that differs per binary) */
     int nkm; struct { char name[64]; u64 base; } km[8];
     int nnamed; u64 named[512];
@@ -993,6 +994,7 @@ static u8 *ntk_fb; static int ntk_fb_fd = -1;
 #define NTK_WL_MAX 32
 struct ntk_wle { u32 hwnd; i32 x, y, w, h; u32 style, exstyle, owner, pad[4]; char title[128]; };
 #define NTK_FB_TOTAL (NTK_WL_OFF + 16 + NTK_WL_MAX * sizeof(struct ntk_wle))
+static u32 ntk_shared_warp_prev(void) { return kp_fd >= 0 && kp_h ? kp_h->reg.warp_prev : 0; }
 static u32 *idev_curblk(void) { return ntk_fb ? (u32 *)(ntk_fb + NTK_CUR_OFF) : NULL; }
 /* wakes the viewer's waiter thread, which FUTEX_WAITs on cursor-block word [14] (the fb seqlock) through its own mapping of the memfd:
    shared, not _PRIVATE. Called after each published frame, cursor change and relative-mode change, so the viewer never polls for them. */
@@ -2183,7 +2185,7 @@ static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
        WoW's mouse-look clips and hides the cursor, reads raw input, never warps, and on button release puts the cursor back with one
        SetCursorPos(press point). Adjusted, that restore was shifted by the whole look (log: "warp 1367,859 keeps -140,-12"), leaving the
        cursor far from the still-locked host pointer, which then snapped it back on the next host move: the release "position reset". */
-    if (ntk_fb && id && id == id_2p && (u32)a[2] == 0x6f) { warp = 1; u32 *cb = idev_curblk(); u32 now = idev_ms() | 1, prev = cb[8]; idev_warp_prev = prev; cb[8] = now;
+    if (ntk_fb && id && id == id_2p && (u32)a[2] == 0x6f) { warp = 1; u32 *cb = idev_curblk(); u32 now = idev_ms() | 1, prev = cb[8]; idev_warp_prev = prev; if (kp_fd >= 0) kp_h->reg.warp_prev = prev; cb[8] = now;
         int loop = prev && now - prev < 250;
         if (loop && seen_by && seen_by == (void *)ntk_tls_me && cb[10]) { i32 cp[2] = { seen_x, seen_y };
             if (id_1p && ((kfn16)ntk_ssdt[id_1p - 0x1000])((u64)cp, 0x26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) && (cp[0] != seen_x || cp[1] != seen_y)) {
