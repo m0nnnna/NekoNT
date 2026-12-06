@@ -957,7 +957,7 @@ K(ObOpenObjectByName)(struct objattr *oa, u64 type, u32 mode, void *state, u32 a
     if (trace) fprintf(stderr, "[ntk] ObOpenObjectByName: '%s' not found\n", n);
     return ST_NOT_FOUND;
 }
-K(ObCloseHandle)(u64 handle, u32 mode) { if (ntk_reaping) return 0;   /* the value is from the dead process's table: here it names one of our own handles */ struct handle *h = h_get(handle); if (h && h->type != H_NONE) { h_unarm(h); h->type = H_NONE; } return 0; }
+K(ObCloseHandle)(u64 handle, u32 mode) { if (ntk_reaping) return 0;   /* the value is from the dead process's table: here it names one of our own handles */ struct handle *h = h_get(handle); if (h && h->type != H_NONE) { h_unarm(h); h->type = H_NONE; int ix = (int)(h - htab); h_closed[ix].tid = (int)syscall(SYS_gettid); h_closed[ix].how = 'O'; } return 0; }
 K(ObGetObjectType)(u64 body) { return ((struct kobj *)body - 1)->type; }
 K(ObSetHandleAttributes)(void) { return 0; }
 K(ObFindHandleForObject)(void) { return ST_NOT_FOUND; }
