@@ -310,6 +310,7 @@ static void *ntk_thread_tramp(void *a)
 {
     struct nthread *me = a; ntk_tls_me = me; me->tid = (u32)syscall(SYS_gettid);
     size_t asz = 8 << 20; void *as = mmap(0, asz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    mprotect(as, 0x1000, PROT_NONE); as = (char *)as + 0x1000; asz -= 0x1000;   /* guard page below the altstack */
     stack_t ss = { as, SS_AUTODISARM, asz }; sigaltstack(&ss, NULL); alt_lo = (unsigned long)as; alt_hi = alt_lo + asz; nt_dtop = (alt_lo + 0x10000) & ~0xfull;
     me->teb = mmap(0, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     u8 *t = me->teb;
@@ -1526,7 +1527,10 @@ K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
                 memset((void *)fr, 0, 0x58);
                 *(u64 *)(fr + 0x20) = buf; *(u32 *)(fr + 0x28) = inlen; *(u32 *)(fr + 0x2c) = api;
                 *(u64 *)(fr + 0x30) = urip; *(u64 *)(fr + 0x38) = 0x33; *(u64 *)(fr + 0x40) = 0x202; *(u64 *)(fr + 0x48) = ursp; *(u64 *)(fr + 0x50) = 0x2b;
-                *(u64 *)(teb + 8) = o_usb; *(u64 *)(teb + 0x10) = o_usl;   /* the guest's own limits while its code runs */
+                { u64 gsl = o_usl; if (alt_hi && gsl >= alt_lo && gsl <= alt_hi && !(o_usb >= alt_lo && o_usb <= alt_hi)) {   /* never hand the guest the altstack limit */
+                    u64 ds = *(u64 *)(teb + 0x1478); gsl = ds && ds < o_usb && ursp >= ds && ursp < o_usb ? ds : (ursp - 0x100000) & ~0xfffull;
+                    static int nw; if (nw++ < 4) { char b[200]; int n = snprintf(b, sizeof b, "[cbstack] guest StackLimit %#lx was on the altstack (base %#lx, rsp %#lx); using %#lx\n", o_usl, o_usb, ursp, gsl); write(2, b, n); } }
+                  *(u64 *)(teb + 8) = o_usb; *(u64 *)(teb + 0x10) = gsl; }   /* the guest's own limits while its code runs */
                 u64 here; __asm__ volatile("mov %%rsp, %0" : "=r"(here)); here = (here - 0x400) & ~0xfull;
                 stack_t ss = { (void *)alt_lo, SS_AUTODISARM, here - alt_lo }; syscall(SYS_sigaltstack, &ss, NULL);
                 int rel = ntk_par() && ntk_held && ntk_tls_me; if (rel) ntk_baton_release(ntk_tls_me);   /* NtCallbackReturn comes back holding it */
@@ -1558,6 +1562,7 @@ K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
     }
     int depth = ntk_cbdepth++;
     if (ism) ntk_main_depth = 0;
+    u64 f_usb = user_sb, f_usl = user_sl;   /* NtCallbackReturn longjmps past the nested syscall's own restore */
     if (setjmp(ntk_cbjb[depth]) == 0) {
         int rel = ntk_par() && ntk_held && ntk_tls_me; if (rel) ntk_baton_release(ntk_tls_me);   /* user code runs without the baton; NtCallbackReturn comes back holding it */
         ut_cb_user_enter();
@@ -1565,9 +1570,9 @@ K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
         ((NTSTATUS MS (*)(void *, u32))fn)(in, inlen);
         sud_selector = BLOCK; ut_cb_kernel_enter();
         if (rel) ntk_baton_acquire(ntk_tls_me);
-        ntk_cbdepth = depth; if (ism) ntk_main_depth = o_md; if (out) *out = 0; if (outlen) *outlen = 0; return 0;
+        user_sb = f_usb; user_sl = f_usl; ntk_cbdepth = depth; if (ism) ntk_main_depth = o_md; if (out) *out = 0; if (outlen) *outlen = 0; return 0;
     }
-    sud_selector = BLOCK; ut_cb_kernel_enter(); ntk_cbdepth = depth; if (ism) ntk_main_depth = o_md;
+    sud_selector = BLOCK; ut_cb_kernel_enter(); user_sb = f_usb; user_sl = f_usl; ntk_cbdepth = depth; if (ism) ntk_main_depth = o_md;
     if (getenv("NT_CBLOG")) { fprintf(stderr, "[ntk]   callback %u returned len=%lu status=%#x", api, ntk_cb_len, (u32)ntk_cb_st); if (api == 0 && ntk_cb_len >= 0x40) fprintf(stderr, " result=%#lx", *(u64 *)((u8 *)ntk_cb_res + 0x38)); if (api == 6 && ntk_cb_len >= 8) fprintf(stderr, " result=%#lx", *(u64 *)ntk_cb_res); fprintf(stderr, "\n"); }
     if (out) *out = ntk_cb_res; if (outlen) *outlen = (u32)ntk_cb_len;
     return ntk_cb_st;

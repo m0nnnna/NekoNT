@@ -53,6 +53,7 @@ static __thread unsigned long alt_lo, alt_hi;   /* this thread's sigaltstack (SS
 #define MS __attribute__((ms_abi))
 typedef uint64_t u64; typedef uint32_t u32; typedef uint16_t u16; typedef uint8_t u8;
 typedef int32_t NTSTATUS; typedef int64_t *i64p; typedef int32_t *i32p;
+static int alt_floor_hit(u64 rsp, u64 fr, const char *what);
 #define ST_OK 0
 #define ST_NOTIMPL ((NTSTATUS)0xC0000002)
 #define ST_INVALID_HANDLE ((NTSTATUS)0xC0000008)
@@ -3000,6 +3001,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (disp && uctx && uer && ++nre < 100000) {
             if (nre <= 4 && !getenv("NT_QUIET")) fprintf(stderr, "[seh] NtRaiseException %#x first chance -> KiUserExceptionDispatcher\n", *(u32 *)uer);
             u64 rsp0 = *(u64 *)(uctx + 0x98), fr = (rsp0 - 0x80 - 0x5c0) & ~0xfull; u8 *cx = (u8 *)fr, *er = cx + 0x4f0, *mf = cx + 0x590;
+            if (alt_floor_hit(rsp0, fr, "NtRaiseException")) goto nre_fatal;
             u8 tmpc[0x4d0], tmpe[0x98]; memcpy(tmpc, uctx, 0x4d0); memcpy(tmpe, uer, 0x98);
             memset(cx, 0, 0x5c0); memcpy(cx, tmpc, 0x4d0); memcpy(er, tmpe, 0x98);
             *(u64 *)mf = *(u64 *)(cx + 0xf8); *(u64 *)(mf + 8) = 0x33; *(u64 *)(mf + 0x10) = *(u32 *)(cx + 0x44); *(u64 *)(mf + 0x18) = rsp0; *(u64 *)(mf + 0x20) = 0x2b;
@@ -3007,7 +3009,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             return (NTSTATUS)0x7fffffff;
         }
     }
-    if (IS("NtRaiseException")) { u8 *er = (u8 *)A(0); { u8 *cx = (u8 *)A(1); if (cx && getenv("NT_CTXDUMP")) fprintf(stderr, "[fatal]   regs rax=%#lx rcx=%#lx rdx=%#lx rbx=%#lx rsp=%#lx rbp=%#lx rsi=%#lx rdi=%#lx r8=%#lx r9=%#lx r10=%#lx r11=%#lx r12=%#lx r13=%#lx r14=%#lx r15=%#lx exc.p1=%#lx p2=%#lx\n", *(u64 *)(cx + 0x78), *(u64 *)(cx + 0x80), *(u64 *)(cx + 0x88), *(u64 *)(cx + 0x90), *(u64 *)(cx + 0x98), *(u64 *)(cx + 0xa0), *(u64 *)(cx + 0xa8), *(u64 *)(cx + 0xb0), *(u64 *)(cx + 0xb8), *(u64 *)(cx + 0xc0), *(u64 *)(cx + 0xc8), *(u64 *)(cx + 0xd0), *(u64 *)(cx + 0xd8), *(u64 *)(cx + 0xe0), *(u64 *)(cx + 0xe8), *(u64 *)(cx + 0xf0), *(u64 *)(er + 0x20), *(u64 *)(er + 0x28)); } fprintf(stderr, "[fatal] NtRaiseException code=%#x flags=%#x addr=%#lx nparams=%u first=%d\n", *(u32 *)er, *(u32 *)(er + 4), *(u64 *)(er + 0x10), *(u32 *)(er + 0x18), (int)(u8)A(2)); { u64 sb = user_sb, sl = user_sl; u8 *cx = (u8 *)A(1); fprintf(stderr, "[fatal]   ctx rsp=%#llx rip=%#llx teb stack %#llx..%#llx\n", *(unsigned long long *)(cx + 0x98), *(unsigned long long *)(cx + 0xf8), (unsigned long long)sl, (unsigned long long)sb);
+    if (IS("NtRaiseException")) nre_fatal: { u8 *er = (u8 *)A(0); { u8 *cx = (u8 *)A(1); if (cx && getenv("NT_CTXDUMP")) fprintf(stderr, "[fatal]   regs rax=%#lx rcx=%#lx rdx=%#lx rbx=%#lx rsp=%#lx rbp=%#lx rsi=%#lx rdi=%#lx r8=%#lx r9=%#lx r10=%#lx r11=%#lx r12=%#lx r13=%#lx r14=%#lx r15=%#lx exc.p1=%#lx p2=%#lx\n", *(u64 *)(cx + 0x78), *(u64 *)(cx + 0x80), *(u64 *)(cx + 0x88), *(u64 *)(cx + 0x90), *(u64 *)(cx + 0x98), *(u64 *)(cx + 0xa0), *(u64 *)(cx + 0xa8), *(u64 *)(cx + 0xb0), *(u64 *)(cx + 0xb8), *(u64 *)(cx + 0xc0), *(u64 *)(cx + 0xc8), *(u64 *)(cx + 0xd0), *(u64 *)(cx + 0xd8), *(u64 *)(cx + 0xe0), *(u64 *)(cx + 0xe8), *(u64 *)(cx + 0xf0), *(u64 *)(er + 0x20), *(u64 *)(er + 0x28)); } fprintf(stderr, "[fatal] NtRaiseException code=%#x flags=%#x addr=%#lx nparams=%u first=%d\n", *(u32 *)er, *(u32 *)(er + 4), *(u64 *)(er + 0x10), *(u32 *)(er + 0x18), (int)(u8)A(2)); { u64 sb = user_sb, sl = user_sl; u8 *cx = (u8 *)A(1); fprintf(stderr, "[fatal]   ctx rsp=%#llx rip=%#llx teb stack %#llx..%#llx\n", *(unsigned long long *)(cx + 0x98), *(unsigned long long *)(cx + 0xf8), (unsigned long long)sl, (unsigned long long)sb);
         { u64 ro = 0; const char *rm = mod_for(*(u64 *)(cx + 0xf8), &ro); u64 tg; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(tg)); fprintf(stderr, "[fatal]   rip in %s+%#llx tid %u\n", rm, (unsigned long long)ro, (u32)tg); }
         if (wow64) { u8 *tb; __asm__ volatile("mov %%gs:0x30,%0" : "=r"(tb)); u8 *t32 = tb + 0x2000; u8 *cpu = *(u8 **)(tb + 0x1488);
             fprintf(stderr, "[fatal]   teb64=%p teb32 ExceptionList=%#x StackBase=%#x StackLimit=%#x DeallocationStack=%#x", tb, *(u32 *)t32, *(u32 *)(t32 + 4), *(u32 *)(t32 + 8), *(u32 *)(t32 + 0xe0c));
@@ -3248,10 +3250,25 @@ static int rd_fast(u32 id, greg_t *r);   /* cached NtReadFile, below */
    fiber's committed limit (one page for CreateFiber(0, ...)), and RtlUnwindEx then rejects its own deeper Rsp
    (RtlpIsStackPointerValid) and returns: a __try/__except around Wow_loader's int3 handler (+0xaa2680 on its worker
    fibers) never reaches its target and the breakpoint ends up unhandled. Widen to DeallocationStack while rsp is in it. */
+/* Guest exception frames built on the host altstack (guest code dispatched from a handler, or an exception loop unwinding host frames)
+   must stop well above its bottom: below alt_lo lies the rest of .bss (and the direct-call stack sits in the lowest 64K), and a runaway
+   nested dispatch there silently corrupts host state before it dies. Refuse instead, so the fault is reported where it starts. */
+static int alt_floor_hit(u64 rsp, u64 fr, const char *what)
+{
+    if (!alt_hi || rsp < alt_lo || rsp >= alt_hi || fr >= alt_lo + 0x40000) return 0;
+    static int nw; if (nw++ < 4) { char b[240]; u64 sb = teb ? *(u64 *)(teb + 8) : 0, sl = teb ? *(u64 *)(teb + 0x10) : 0;
+        int n = snprintf(b, sizeof b, "[altfloor] %s frame at %#llx near the bottom of the host altstack %#lx..%#lx (teb stack %#llx..%#llx); not dispatched\n", what, (unsigned long long)fr, alt_lo, alt_hi, (unsigned long long)sl, (unsigned long long)sb); write(2, b, n); }
+    return 1;
+}
 static inline void widen_sl64(u64 rsp)
 {
     if (!teb) return; u64 sb = *(u64 *)(teb + 8), sl = *(u64 *)(teb + 0x10), ds = *(u64 *)(teb + 0x1478);
     if (ds && ds < sl && sl <= sb && sb - ds <= 0x40000000ull && rsp >= ds && rsp < sb) *(u64 *)(teb + 0x10) = ds;
+    /* a mixed TEB (StackBase = guest top, StackLimit = host altstack, from a fiber switched out while guest code ran with the
+       altstack limits) lets RtlDispatchException/RtlVirtualUnwind walk host frames; give the guest its own limit back */
+    else if (alt_hi && sl >= alt_lo && sl <= alt_hi && !(sb >= alt_lo && sb <= alt_hi) && ds && ds < sb && sb - ds <= 0x40000000ull && rsp >= ds && rsp < sb) {
+        *(u64 *)(teb + 0x10) = ds;
+        static int nw; if (nw++ < 4) { char b[200]; int n = snprintf(b, sizeof b, "[mixedteb] StackLimit %#llx was on the altstack (base %#llx, rsp %#llx); set to %#llx\n", (unsigned long long)sl, (unsigned long long)sb, (unsigned long long)rsp, (unsigned long long)ds); write(2, b, n); } }
 }
     /* WoW64 stack growth: reservations are mapped RW up front, so no guard page ever lowers TEB32 StackLimit (the
        kernel's MiCheckForUserStackOverflow). Fibers (CreateFiber + SwitchToFiber) reload the committed limit, and 32-bit
@@ -3342,7 +3359,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
     ut_note_regs(r);
     ut_preempt();
     widen_sl64((u64)r[REG_RSP]);
-    u64 save_sb = *(u64 *)(teb + 8), save_sl = *(u64 *)(teb + 0x10); user_sb = save_sb; user_sl = save_sl; if (alt_hi) { *(u64 *)(teb + 8) = alt_hi; *(u64 *)(teb + 0x10) = alt_lo; }
+    u64 save_sb = *(u64 *)(teb + 8), save_sl = *(u64 *)(teb + 0x10), save_usb = user_sb, save_usl = user_sl; user_sb = save_sb; user_sl = save_sl;   /* user_sb/sl are restored at exit: a nested call made from guest code on the altstack must not leave the altstack limits behind for the outer call's user-mode callbacks */ if (alt_hi) { *(u64 *)(teb + 8) = alt_hi; *(u64 *)(teb + 0x10) = alt_lo; }
     u64 save_ursp = sc_user_rsp, save_urip = sc_user_rip; sc_user_rsp = (u64)r[REG_RSP]; sc_user_rip = (u64)r[REG_RIP];
     if ((r[REG_CSGSFS] & 0xffff) == 0x23 || (alt_hi && sc_user_rsp >= alt_lo && sc_user_rsp < alt_hi)) sc_user_rsp = 0;   /* not a 64-bit guest stack */
     u32 id = (u32)r[REG_RAX];
@@ -3429,7 +3446,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
         if (apc_alertable && (st == (NTSTATUS)0xC0 || SCIS(name, "NtTestAlert")) && nuapc) apc_deliver(r, uc);
     }
     apc_alertable = 0;
-    *(u64 *)(teb + 8) = save_sb; *(u64 *)(teb + 0x10) = save_sl; sc_user_rsp = save_ursp; sc_user_rip = save_urip;
+    *(u64 *)(teb + 8) = save_sb; *(u64 *)(teb + 0x10) = save_sl; sc_user_rsp = save_ursp; sc_user_rip = save_urip; user_sb = save_usb; user_sl = save_usl;
     if (slow) { u64 t2 = slow_now(), wait = slow_bw_ns - sl_w0, run = t2 - sl_t1; slow_run_ns += run; slow_calls++;
         if ((wait >= slow_ns || run >= slow_ns) && (slow_block || !slow_blocking(name))) {
             int oi = slow_oa_arg(name); if (oi >= 0 && st >= 0 && c.a[oi]) slow_oa_name(c.a[oi], sl_path, sizeof sl_path);
@@ -3455,6 +3472,7 @@ static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si)
     if (exc_code_override) code = exc_code_override;
     if ((r[REG_CSGSFS] & 0xffff) != 0x23) widen_sl64((u64)r[REG_RSP]);
     u64 fr = ((u64)r[REG_RSP] - 0x80 - 0x5c0) & ~0xfull; u8 *cx = (u8 *)fr, *er = cx + 0x4f0, *mf = cx + 0x590;
+    if (alt_floor_hit((u64)r[REG_RSP], fr, "exception")) return 0;
     if (!mem_readable(cx, 0x640)) {
         fprintf(stderr, "[seh] no room for exception %#x frame: rip=%s+%#llx rsp=%#llx teb sb=%#llx sl=%#llx ds=%#llx\n", code, mn, (unsigned long long)off,
                 (unsigned long long)r[REG_RSP], teb ? *(unsigned long long *)(teb + 8) : 0ULL, teb ? *(unsigned long long *)(teb + 0x10) : 0ULL, teb ? *(unsigned long long *)(teb + 0x1478) : 0ULL);
@@ -4424,7 +4442,8 @@ int main(int argc, char **argv)
       *(u64 *)(teb + 0x08) = (u64)ns + ssz; *(u64 *)(teb + 0x10) = (u64)ns; *(u64 *)(teb + 0x1478) = (u64)ns; stkz_arm((u64)ns, (u64)ns + ssz); (void)sp0; if (getenv("NT_VMLOG")) fprintf(stderr, "[vm] main stack %p..%p\n", ns, ns + ssz); }
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, teb)) { perror("ARCH_SET_GS"); return 1; }
 
-    static char sysstk[16 << 20]; stack_t sst = { sysstk, SS_AUTODISARM, sizeof sysstk }; sigaltstack(&sst, NULL); alt_lo = (unsigned long)sysstk; alt_hi = alt_lo + sizeof sysstk; nt_dtop = (alt_lo + 0x10000) & ~0xfull;
+    static char sysstk[16 << 20] __attribute__((aligned(4096)));   /* the lowest page is a guard: below it lies the rest of .bss */
+    mprotect(sysstk, 0x1000, PROT_NONE); stack_t sst = { sysstk + 0x1000, SS_AUTODISARM, sizeof sysstk - 0x1000 }; sigaltstack(&sst, NULL); alt_lo = (unsigned long)sysstk + 0x1000; alt_hi = (unsigned long)sysstk + sizeof sysstk; nt_dtop = (alt_lo + 0x10000) & ~0xfull;
 #ifdef NT_VKD
     vkd_thread_init();
 #endif

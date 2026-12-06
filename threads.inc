@@ -363,7 +363,9 @@ struct ut_start { struct uthread *ut; struct nthread *nth; };
 static void *ut_tramp(void *a)
 {
     struct ut_start *st = a; struct uthread *ut = st->ut; struct nthread *me = st->nth; free(st); ntk_tls_me = me; me->tid = (u32)syscall(SYS_gettid);
-    size_t asz = 8 << 20; void *as = mmap(0, asz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); stack_t ss = { as, SS_AUTODISARM, asz }; sigaltstack(&ss, NULL); alt_lo = (unsigned long)as; alt_hi = alt_lo + asz; nt_dtop = (alt_lo + 0x10000) & ~0xfull;
+    size_t asz = 8 << 20; void *as = mmap(0, asz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    mprotect(as, 0x1000, PROT_NONE); as = (char *)as + 0x1000; asz -= 0x1000;   /* guard page: an altstack overflow faults instead of corrupting the mapping below */
+    stack_t ss = { as, SS_AUTODISARM, asz }; sigaltstack(&ss, NULL); alt_lo = (unsigned long)as; alt_hi = alt_lo + asz; nt_dtop = (alt_lo + 0x10000) & ~0xfull;
 #ifdef NT_VKD
     vkd_thread_init();
 #endif
@@ -374,7 +376,7 @@ static void *ut_tramp(void *a)
         sud_selector = ALLOW; stack_t again = { as, SS_AUTODISARM, asz }; sigaltstack(&again, NULL);   /* disarmed if we left a signal handler */
         ut_gone(ut_me, &mask);
         prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
-        stack_t off = { NULL, SS_DISABLE, 0 }; sigaltstack(&off, NULL); munmap(as, asz); alt_lo = alt_hi = 0; nt_dtop = 0;
+        stack_t off = { NULL, SS_DISABLE, 0 }; sigaltstack(&off, NULL); munmap((char *)as - 0x1000, asz + 0x1000); alt_lo = alt_hi = 0; nt_dtop = 0;
         return NULL;
     }
     if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)&__executable_start, (unsigned long)((char *)&etext - (char *)&__executable_start), &sud_selector)) fprintf(stderr, "[ut] SUD enable failed: %s\n", strerror(errno));
