@@ -858,8 +858,8 @@ K(RtlQueryAtomInAtomTable)(struct katab *t, u16 atom, u32 *refs, u32 *pins, u16 
 {
     if (kp_fd < 0) return ((u64 MS (*)(void *, u32, void *, void *, void *, void *))ntk_ntdll_fn("RtlQueryAtomInAtomTable"))(t, atom, refs, pins, name, namelen);
     ntk_kl_acq(); u64 st = 0;
-    if (atom < 0xC000) { if (!atom) st = 0xC0000008; else { if (refs) *refs = 1; if (pins) *pins = 1; if (name && namelen) { char b[8]; int n = snprintf(b, sizeof b, "#%u", atom); u32 cap = *namelen / 2; if (cap > (u32)n) { for (int i = 0; i < n; i++) name[i] = b[i]; name[n] = 0; *namelen = n * 2; } else { *namelen = n * 2; st = 0xC0000023; } } } }
-    else { struct katom *e = kat_atom(t, atom); if (!e) st = 0xC0000008; else { if (refs) *refs = e->refs; if (pins) *pins = e->pinned; if (name && namelen) { u32 cap = *namelen / 2; if (cap > e->len) { memcpy(name, e->name, e->len * 2); name[e->len] = 0; *namelen = e->len * 2; } else { *namelen = e->len * 2; st = 0xC0000023; } } } }
+    if (atom < 0xC000) { if (!atom) st = 0xC0000008; else { if (refs) *refs = 1; if (pins) *pins = 1; if (name && namelen) { char b[8]; int n = snprintf(b, sizeof b, "#%u", atom); u32 cap = *namelen / 2; if (cap > (u32)n) { for (int i = 0; i < n; i++) name[i] = b[i]; name[n] = 0; *namelen = n * 2; } else { *namelen = n * 2; st = 0xC0000023; } } else if (namelen) { char b[8]; *namelen = snprintf(b, sizeof b, "#%u", atom) * 2; } } }
+    else { struct katom *e = kat_atom(t, atom); if (!e) st = 0xC0000008; else { if (refs) *refs = e->refs; if (pins) *pins = e->pinned; if (name && namelen) { u32 cap = *namelen / 2; if (cap > e->len) { memcpy(name, e->name, e->len * 2); name[e->len] = 0; *namelen = e->len * 2; } else { *namelen = e->len * 2; st = 0xC0000023; } } else if (namelen) *namelen = e->len * 2; /* size query: win32k sizes user32's icon module-name buffer from this */ } }
     ntk_kl_rel(); return st;
 }
 /* NtQueryInformationAtom, AtomBasicInformation: {u16 usage, flags, namelen; WCHAR name[]} */
