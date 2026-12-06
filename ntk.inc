@@ -1497,15 +1497,17 @@ K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
                     u64 n = sp >= alt_lo && sp < alt_hi ? alt_hi - sp : 0x2000; if (n > 0x4000) n = sizeof ntk_cbsnap[0];
                     ntk_cbsnap_sp[depth] = sp; ntk_cbsnap_n[depth] = n; memcpy(ntk_cbsnap[depth], (void *)sp, n); o_lim[depth] = nt_cb_limit; nt_cb_limit = here;
                     if (!(sp >= alt_lo && sp < alt_hi)) fprintf(stderr, "[cbclobber] callback %u from a stack outside the altstack: sp=%#lx alt %#lx..%#lx\n", api, sp, alt_lo, alt_hi); }
+                { unsigned k = nt_cbring_n++ % 16; nt_cbring[k].api = api; nt_cbring[k].depth = depth; nt_cbring[k].ret = 0; nt_cbring[k].sp = here; }
                 sud_selector = BLOCK;
                 __asm__ volatile("mov %0, %%rsp\n\tcld\n\tjmp *%1" :: "r"(fr), "r"(kucd) : "memory");
                 __builtin_unreachable();
             }
             /* back from NtCallbackReturn (longjmp, on this frame): the nested signal left the altstack disarmed, as it is for this handler */
             sud_selector = BLOCK; ut_cb_kernel_enter();
+            { unsigned k = nt_cbring_n++ % 16; nt_cbring[k].api = api; nt_cbring[k].depth = depth; nt_cbring[k].ret = 1; __asm__ volatile("mov %%rsp, %0" : "=r"(nt_cbring[k].sp)); }
             if (ntk_cbsnap_n[depth]) { u64 *now = (u64 *)ntk_cbsnap_sp[depth], *was = (u64 *)ntk_cbsnap[depth], cnt = 0, lo = 0, hi = 0;
-                for (u64 i = 0; i < ntk_cbsnap_n[depth] / 8; i++) if (now[i] != was[i]) { if (!cnt) lo = i * 8; hi = i * 8; cnt++; }
-                if (cnt > 8) fprintf(stderr, "[cbclobber] callback %u depth %d changed %lu caller qwords, sp+%#lx..%#lx (sp=%#lx, returned on depth %d)\n", api, depth, cnt, lo, hi, ntk_cbsnap_sp[depth], ntk_cbdepth);
+                for (u64 i = 0; i < ntk_cbsnap_n[depth] / 8; i++) if (now[i] != was[i] && i * 8 >= 0xe0) {   /* below sp+0xe0: our own locals and spills; above: our saved xmm6-15 and registers, then the callers */ if (!cnt) lo = i * 8; hi = i * 8; if (cnt++ < 8) fprintf(stderr, "[cbclobber]   callback %u depth %d sp+%#lx: %#lx -> %#lx\n", api, depth, i * 8, was[i], now[i]); }
+                if (cnt) fprintf(stderr, "[cbclobber] callback %u depth %d changed %lu caller qwords, sp+%#lx..%#lx (sp=%#lx, returned on depth %d)\n", api, depth, cnt, lo, hi, ntk_cbsnap_sp[depth], ntk_cbdepth);
                 ntk_cbsnap_n[depth] = 0; nt_cb_limit = o_lim[depth]; }
             { stack_t ss = { NULL, SS_DISABLE, 0 }; syscall(SYS_sigaltstack, &ss, NULL); }
             *(u64 *)(teb + 8) = o_sb; *(u64 *)(teb + 0x10) = o_sl; user_sb = o_usb; user_sl = o_usl; sc_user_rsp = ursp; sc_user_rip = urip;
