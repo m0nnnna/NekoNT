@@ -111,7 +111,7 @@ static u32 ut_tid_of_handle(u64 hv) { struct uthread *u = ut_of_handle(h_get(hv)
 static void ut_note_regs(greg_t *r) { static __thread struct uthread *me; if (!me) me = ut_cur(); if (me) me->regs = r; }
 /* SIGUSR2: dump every NT thread's current syscall and the module addresses on its guest stack. Installed directly (not via nt_sig_entry, so fs/gs stay
    the interrupted thread's own); ntlayer's text is SUD-exempt, so sud_selector is left alone. Uses only snprintf+write (no stdio locks). */
-static void ut_dump_handler(int sig, siginfo_t *si, void *ctx)
+static void ut_dump_body(int sig, siginfo_t *si, void *ctx)
 {
     char b[400]; int n; u64 off; const char *m;
     n = snprintf(b, sizeof b, "[DUMP] pid %d host tid %ld, %d threads\n", (int)getpid(), (long)syscall(SYS_gettid), nuthreads); write(2, b, n);
@@ -149,6 +149,18 @@ static void ut_dump_handler(int sig, siginfo_t *si, void *ctx)
                     hits = 0; for (int k = 0; k < 8192 && hits < 40; k++) { u32 v; struct iovec l3 = { &v, 4 }, r3 = { (void *)(u64)(esp + 4 * k), 4 }; if (syscall(SYS_process_vm_readv, getpid(), &l3, 1, &r3, 1, 0) != 4) break;
                         m = mod_for(v, &off); if (strcmp(m, "?")) { n = snprintf(b, sizeof b, "   s32[+%#x] %s+%#llx\n", k * 4, m, (unsigned long long)off); write(2, b, n); hits++; } } } } }
     }
+}
+/* A thread interrupted in WoW64 code has fs = its TEB32, and the dump uses glibc: borrow this thread's own TLS base from nt_tmap for the dump.
+   The selector goes in the sigcontext slot nt_restorer reloads it from, as nt_sig_entry does. */
+__attribute__((no_stack_protector))
+static void ut_dump_handler(int sig, siginfo_t *si, void *ctx)
+{
+    u16 sel; __asm__ volatile("movw %%fs, %0" : "=r"(sel)); *(u16 *)((u8 *)ctx + 188) = sel;
+    u32 tid = (u32)syscall(SYS_gettid), i = tid & 4095; u64 old = 0, own = 0; syscall(SYS_arch_prctl, ARCH_GET_FS, &old);
+    for (int k = 0; k < 4096 && nt_tm_tid[i]; k++, i = (i + 1) & 4095) if (nt_tm_tid[i] == tid) { own = nt_tm_fs[i]; break; }
+    if (own && own != old) syscall(SYS_arch_prctl, ARCH_SET_FS, own);
+    ut_dump_body(sig, si, ctx);
+    if (own && own != old) syscall(SYS_arch_prctl, ARCH_SET_FS, old);
 }
 static void stackon_dump(const u8 *buf, u32 len)
 {
