@@ -437,7 +437,12 @@ static u8 *ntk_eprocess;
 static void *ntk_callouts;
 static u64 *ntk_ssdt; static u32 ntk_ssdt_limit; static u8 *ntk_sspt;
 static int ntk_unimpl_calls;
-static u64 ntk_objtype_blocks[16][32];
+static u64 ntk_objtype_local[16][32];
+static void *ntk_salloc(u64 sz);
+/* object type tags: objects in the session's pool carry the address of their type, so the tags live in the shared pool too (a per-binary static
+   array has a different address in ntlayer and ntlayer-direct, and a type compare in the other binary fails) */
+static u64 (*ntk_otb(void))[32];
+#define ntk_objtype_blocks ntk_otb()
 
 void MS nt_unimpl_c(u32 idx)
 {
@@ -485,6 +490,7 @@ struct kreg {
     volatile int w32state;   /* 0 nobody has started win32k, 1 one process is bringing it up, 2 it is up */
     u64 ssdt, ssdt_limit, sspt; u8 callouts[0x100]; volatile u32 warp_prev;   /* ms|1 of the SetCursorPos before the latest (any process): the presenter's relative-mode policy reads it */
     u64 vdev, ddev;   /* the creator binary's \Device\Video0 and DxgKrnl device objects (static addresses, per binary) */
+    u64 otypes;   /* the object type tags (16 x 32 u64) in the shared pool, same address in every process */
     u64 wstype;   /* the creator binary's window-station object type tag (a static address that differs per binary) */
     int nkm; struct { char name[64]; u64 base; } km[8];
     int nnamed; u64 named[512];
@@ -563,6 +569,16 @@ static void *kp_alloc(u64 sz)
 }
 /* kernel objects (EPROCESS, ETHREAD, object bodies) go in the shared arena in a session so that every process can follow the pointers win32k keeps */
 static void *ntk_salloc(u64 sz) { if (!kp_base) kp_map(); return kp_fd >= 0 ? kp_alloc(sz) : calloc(1, sz); }
+#undef ntk_objtype_blocks
+static u64 (*ntk_otb(void))[32]
+{
+    if (!kp_base) kp_map();
+    if (kp_fd < 0) return ntk_objtype_local;
+    u64 v = __atomic_load_n(&kp_h->reg.otypes, __ATOMIC_ACQUIRE);
+    if (!v) { u64 n = (u64)ntk_salloc(sizeof ntk_objtype_local), z = 0; if (__atomic_compare_exchange_n(&kp_h->reg.otypes, &z, n, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) v = n; else v = z; }
+    return (u64 (*)[32])v;
+}
+#define ntk_objtype_blocks ntk_otb()
 static void kp_free(void *p)
 {
     if (!p) return; if (!kp_in(p)) { free(p); return; }
@@ -642,7 +658,10 @@ K(PsGetProcessSessionId)(void *p) { return 1; }
 K(PsGetCurrentProcessSessionId)(void) { return 1; }
 K(ExGetPreviousMode)(void) { return 1; }
 K(RtlAssert)(char *a, char *f, u32 l, char *m) { sud_selector = ALLOW; fprintf(stderr, "[ntk] ASSERT %s at %s:%u\n", a, f, l); sud_selector = BLOCK; return 0; }
-K(ExInitializePagedLookasideList)(u8 *l, void *alloc, void *fr, u32 flags, u64 size, u32 tag, u16 depth) { memset(l, 0, 0x80); *(u32 *)(l + 40) = tag; *(u32 *)(l + 44) = (u32)size; *(void **)(l + 48) = alloc ? alloc : (void *)k_ExAllocatePoolWithTag; *(void **)(l + 56) = fr ? fr : (void *)k_ExFreePoolWithTag; return 0; }
+/* Routines of ours that win32k keeps in its shared data are handed out as kernel thunks (ntk_kthunk, after dxgkrnl.inc) */
+enum { KT_POOLALLOC, KT_POOLFREE, KT_DXGUNSUP, KT_DXGKMT, KT_SHADOWHOOK, KT_N };
+static void *ntk_kthunk(int which);
+K(ExInitializePagedLookasideList)(u8 *l, void *alloc, void *fr, u32 flags, u64 size, u32 tag, u16 depth) { memset(l, 0, 0x80); *(u32 *)(l + 40) = tag; *(u32 *)(l + 44) = (u32)size; *(void **)(l + 48) = alloc ? alloc : ntk_kthunk(KT_POOLALLOC); *(void **)(l + 56) = fr ? fr : ntk_kthunk(KT_POOLFREE); return 0; }
 K(ExpInterlockedPopEntrySList)(u64 *hdr) { u64 *e = (u64 *)hdr[0]; if (!e) return 0; hdr[0] = *e; return (u64)e; }
 K(ExpInterlockedPushEntrySList)(u64 *hdr, u64 *e) { u64 first = hdr[0]; *e = first; hdr[0] = (u64)e; return first; }
 K(ExQueryDepthSList)(u64 *hdr) { int n = 0; for (u64 *e = (u64 *)hdr[0]; e && n < 100000; e = (u64 *)*e) n++; return n; }
@@ -1080,11 +1099,11 @@ static void ntk_scanout_publish(void)
     if (ntk_shadow_off < 0) ntk_shadow_off = getenv("NT_SHADOW_STRIPES") != NULL;   /* A/B switch: framebuf's own striped publishing */
     if (ntk_shadow_off || !ntk_fb) return;
     u8 *p = ntk_spdev;
-    if (!p || !ntk_pdev_ok(p) || *(void **)(p + PD_PUBLISH) != (void *)ntk_shadow_hook) {
+    if (!p || !ntk_pdev_ok(p) || *(void **)(p + PD_PUBLISH) != ntk_kthunk(KT_SHADOWHOOK)) {
         p = NULL; for (int i = 0; i < 8 && !p; i++) if (ntk_pdev_ok(ntk_pdevs[i])) p = ntk_pdevs[i];
         if (!p) return;
-        void **hk = (void **)(p + PD_PUBLISH); if (*hk && *hk != (void *)ntk_shadow_hook) return;   /* someone else's hook: leave it */
-        *hk = (void *)ntk_shadow_hook; ntk_spdev = p;
+        void **hk = (void **)(p + PD_PUBLISH); if (*hk && *hk != ntk_kthunk(KT_SHADOWHOOK)) return;   /* someone else's hook: leave it */
+        *hk = ntk_kthunk(KT_SHADOWHOOK); ntk_spdev = p;
         /* the driver's own queue no longer drains once the hook is set: take it over by republishing the whole screen */
         *(u32 *)(p + PD_FLUSHVALID) = 0; *(u32 *)(p + PD_PENDVALID) = 0; *(u32 *)(p + PD_FLUSHSTARTED) = 0;
         ntk_dirty_add(0, 0, (i32)*(u32 *)(p + PD_W), (i32)*(u32 *)(p + PD_H));
@@ -1355,6 +1374,23 @@ static NTSTATUS ntk_video_ioctl(struct kirp *q, u64 *info)
     }
 }
 #include "dxgkrnl.inc"
+/* Kernel thunks. win32k keeps some of our routines in its data, which a session shares: lookaside lists hold their Allocate/Free routines (and
+   call them inline), the DxgKrnl interface table holds DispatchKmtIoctl, the framebuf PDEV holds the shadow publish hook. Those routines have
+   different addresses in ntlayer and ntlayer-direct, so what win32k is given is a thunk on a private page that sits at the same address in
+   every process and jumps to this binary's routine. */
+#define NTK_THUNKVA 0x7ff4fff00000ull
+static void *ntk_kthunk(int which)
+{
+    static u8 *pg;
+    void *t[KT_N] = { (void *)k_ExAllocatePoolWithTag, (void *)k_ExFreePoolWithTag, (void *)dxg_unsupported, (void *)dxg_dispatch_kmt, (void *)ntk_shadow_hook };
+    if (!pg) {
+        u8 *p = mmap((void *)NTK_THUNKVA, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p != (u8 *)NTK_THUNKVA) { fprintf(stderr, "[ntk] cannot map the kernel thunk page at %#llx\n", NTK_THUNKVA); if (p != MAP_FAILED) munmap(p, 0x1000); return t[which]; }
+        for (int i = 0; i < KT_N; i++) { u8 *q = p + i * 16; q[0] = 0x48; q[1] = 0xb8; memcpy(q + 2, &t[i], 8); q[10] = 0xff; q[11] = 0xe0; }   /* mov rax,fn; jmp rax */
+        mprotect(p, 0x1000, PROT_READ | PROT_EXEC); pg = p;
+    }
+    return pg + which * 16;
+}
 K(IoGetDeviceObjectPointer)(struct ustr *name, u32 acc, u64 *fobj, u64 *dobj)
 {
     char n[128]; u16_to_ascii(name->buf, name->len / 2, n, sizeof n);
@@ -1726,6 +1762,7 @@ static u8 *ntk_load(const char *sysname, int force)
     char path[1100]; snprintf(path, sizeof path, "c:\\windows\\system32\\%s", sysname);
     char hp[1100]; if (nt_to_host(path, hp, sizeof hp)) snprintf(path, sizeof path, "c:\\windows\\system32\\drivers\\%s", sysname);
     if (nt_to_host(path, hp, sizeof hp)) { fprintf(stderr, "[ntk] cannot find %s in sysroot\n", sysname); return NULL; }
+    ntk_kthunk(0);   /* before any module code runs: the session's shared data may point at the thunks */
     int fd = open(hp, O_RDONLY); struct pe pe;
     static u64 nextbase = 0x7ff500000000ull; u64 want = ntk_reg_base(sysname); if (!want) want = nextbase;
     u8 *m = map_image(fd, &pe, want); if (want >= nextbase) nextbase = want + 0x1000000;

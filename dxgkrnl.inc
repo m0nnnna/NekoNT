@@ -200,9 +200,9 @@ static NTSTATUS dxg_device_ioctl(u32 code, u8 *in, u32 insz, u8 *out, u32 outsz,
         u32 ver = *(u32 *)in, size = *(u32 *)(in + 4);
         if (dxg_trace()) fprintf(stderr, "[dxg] EXCHANGE_INTERFACE version=%u size=%u\n", ver, size);
         if (ver != 8 || outsz < size) return DXGST_NOT_SUPPORTED;    /* win32k retries with its older prefixes; only the current table is provided */
-        u64 *t = (u64 *)out; for (u32 i = 0; i < size / 8; i++) t[i] = (u64)dxg_unsupported;
+        u64 *t = (u64 *)out; for (u32 i = 0; i < size / 8; i++) t[i] = (u64)ntk_kthunk(KT_DXGUNSUP);
         /* slot order from REACTOS_WIN32K_DXGKRNL_INTERFACE: DispatchKmtIoctl is the last (version 8) slot */
-        t[size / 8 - 1] = (u64)dxg_dispatch_kmt; *info = size; return 0; }
+        t[size / 8 - 1] = (u64)ntk_kthunk(KT_DXGKMT);   /* win32k's data is shared in a session: see ntk_kthunk */ *info = size; return 0; }
     if (fn == 0x201) { *info = 0; return 0; }
     return dxg_kmt_ioctl(code, in, insz, out, outsz, &(NTSTATUS){0}, info) ? 0 : DXGST_NOT_SUPPORTED;
 }
