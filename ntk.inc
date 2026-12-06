@@ -612,13 +612,13 @@ K(KeBugCheck)(u32 code) { sud_selector = ALLOW; fprintf(stderr, "[ntk] KeBugChec
 K(KeAddSystemServiceTable)(u64 *base, u32 *cnt, u32 limit, u8 *num, u32 idx) { ntk_ssdt = base; ntk_ssdt_limit = limit; ntk_sspt = num; fprintf(stderr, "[ntk] KeAddSystemServiceTable base=%p limit=%u index=%u\n", base, limit, idx); return 1; }
 K(PsEstablishWin32Callouts)(void *c) { static u8 copy[0x100]; memcpy(copy, c, 0x88); ntk_callouts = copy; return 0; }
 K(MmPageEntireDriver)(u64 addr) { return (u64)w32k_img; }
-K(PsGetCurrentProcessId)(void) { return NTID(getpid()); }
+K(PsGetCurrentProcessId)(void) { if (ntk_reaping && *(u64 *)(ntk_eprocess + ET_PID)) return *(u64 *)(ntk_eprocess + ET_PID); return NTID(getpid()); }   /* reaping answers as the dead process, or win32k deletes our own GDI objects */
 /* NT thread ids are the TEB ClientId (teb+0x48), not NTID(gettid): threads made by NtCreateThreadEx get ut_next_tid ids, which are what
    GetCurrentThreadId returns. win32k's IntTID2PTI (SetWindowsHookEx, PostThreadMessage, AttachThreadInput) checks PsGetThreadId(Lookup(id)) == id,
    so the lookup, the id and the Win32Thread all have to name the target thread (Qt: "failed to install GetMessage hook: 87" on worker threads). */
 static u64 ntk_cur_ntid(void) { u64 id = teb ? *(u64 *)(teb + 0x48) : 0; return id ? id : NTID(syscall(SYS_gettid)); }
 static struct nthread *ut_nth_by_ntid(u32 tid); static u32 ut_ntid_by_ethread(void *et, struct nthread **nth);   /* threads.inc */
-K(PsGetCurrentThreadId)(void) { return ntk_cur_ntid(); }
+K(PsGetCurrentThreadId)(void) { if (ntk_reaping && ntk_ethread && *(u64 *)(ntk_ethread + ET_TID)) return *(u64 *)(ntk_ethread + ET_TID); return ntk_cur_ntid(); }
 K(PsGetCurrentProcessWin32Process)(void) { return ntk_w32_process; }
 K(PsGetCurrentThreadWin32Thread)(void) { return ntk_w32_thread; }
 K(PsGetProcessWin32Process)(void *p) { if (kp_fd >= 0 && p && (u8 *)p != ntk_eprocess) return *(u64 *)((u8 *)p + ET_W32); return ntk_w32_process; }
