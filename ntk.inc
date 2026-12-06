@@ -495,6 +495,7 @@ struct kreg {
     int nfv; struct { char path[256]; u64 off, size, va; } fv[64]; u64 fvnext;   /* file-backed views win32k keeps in session space */
     volatile int presenter;   /* pid of the process that shows the session's screen and feeds it host input */
     volatile int drawn;       /* some process of the session has drawn something */
+    u8 *pdevs[8];             /* display driver PDEVs (session pool): whichever process draws has to publish to scan-out */
 };
 struct kphdr { u32 magic; volatile int alock; u8 *next; void *freel[64]; volatile int klock; struct klk locks[4096]; struct kreg reg; struct katab *gatoms; };
 _Static_assert(sizeof(struct kphdr) <= KP_HDR, "the session header outgrew its space");
@@ -1028,7 +1029,9 @@ static void ntk_fb_init(void)
 #define NTK_FB_SEQ 14
 enum { PD_W = 0x1c, PD_H = 0x20, PD_DELTA = 0x24, PD_BPP = 0x28, PD_SCREEN = 0x40, PD_SHADOWPTR = 0x58, PD_SHADOWON = 0x60, PD_PUBLISH = 0x68,
        PD_FLUSHVALID = 0x90, PD_PENDVALID = 0x94, PD_FLUSHSTARTED = 0x98 };
-static u8 *ntk_pdevs[8], *ntk_spdev; static i32 ntk_dirty[4]; static int ntk_dirty_on, ntk_shadow_off = -1;
+static u8 *ntk_own_pdevs[8], *ntk_spdev;
+#define ntk_pdevs (kp_fd >= 0 && kp_h ? kp_h->reg.pdevs : ntk_own_pdevs)
+static i32 ntk_dirty[4]; static int ntk_dirty_on, ntk_shadow_off = -1;
 static void ntk_pdev_note(void *p, int add)
 {
     if (add) { for (int i = 0; i < 8; i++) if (!ntk_pdevs[i]) { ntk_pdevs[i] = p; return; } return; }
