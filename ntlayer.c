@@ -812,7 +812,9 @@ static int peer_proc_image(int pid, char *img, size_t isz, int *ppid)
     { char ex[PATH_MAX]; snprintf(p, sizeof p, "/proc/%d/exe", pid); ssize_t l = readlink(p, ex, sizeof ex - 1); if (l <= 0 || !ml) return 0; ex[l] = 0;
       const char *d = " (deleted)"; size_t dl = strlen(d); if ((size_t)l > dl && !strcmp(ex + l - dl, d)) ex[l - dl] = 0;   /* binary replaced while running */
       char mm[PATH_MAX]; snprintf(mm, sizeof mm, "%s", me); size_t m2 = strlen(mm); if (m2 > dl && !strcmp(mm + m2 - dl, d)) mm[m2 - dl] = 0;
-      if (strcmp(ex, mm)) return 0; }
+      if (strcmp(ex, mm)) {   /* the direct build (ntlayer-direct) runs beside the static one: same directory, both named ntlayer* */
+          char *ds = strrchr(ex, '/'), *dm = strrchr(mm, '/');
+          if (!ds || !dm || ds - ex != dm - mm || strncmp(ex, mm, (size_t)(ds - ex)) || strncmp(ds + 1, "ntlayer", 7) || strncmp(dm + 1, "ntlayer", 7)) return 0; } }
     snprintf(p, sizeof p, "/proc/%d/cmdline", pid); int fd = open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
     ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return 0; b[n] = 0;
     char *a1 = b + strlen(b) + 1; if (a1 >= b + n) return 0; char *a2 = a1 + strlen(a1) + 1; if (a2 >= b + n) return 0;
@@ -3842,7 +3844,12 @@ struct share_req { int idx, op; };
    mutexes can be asked for by any nekoNT process of this user, e.g. a sibling holding a PROCESS_DUP_HANDLE. */
 static int share_same_runtime(int pid)
 {
-    char p[64]; snprintf(p, sizeof p, "/proc/%d/exe", pid); struct stat a, b; return !stat(p, &a) && !stat("/proc/self/exe", &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    char p[64]; snprintf(p, sizeof p, "/proc/%d/exe", pid); struct stat a, b;
+    if (!stat(p, &a) && !stat("/proc/self/exe", &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino) return 1;
+    /* the direct build (ntlayer-direct) is the same runtime in a sibling binary: same directory, both named ntlayer* */
+    char x[PATH_MAX], y[PATH_MAX]; ssize_t lx = readlink(p, x, sizeof x - 1), ly = readlink("/proc/self/exe", y, sizeof y - 1); if (lx <= 0 || ly <= 0) return 0; x[lx] = y[ly] = 0;
+    char *dx = strrchr(x, '/'), *dy = strrchr(y, '/');
+    return dx && dy && dx - x == dy - y && !strncmp(x, y, (size_t)(dx - x)) && !strncmp(dx + 1, "ntlayer", 7) && !strncmp(dy + 1, "ntlayer", 7);
 }
 static int share_descends(int pid, int anc)
 {
