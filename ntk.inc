@@ -1437,6 +1437,7 @@ static void ntk_gdi_flush(void)
 /* ---- kernel -> user callbacks: direct call; NtCallbackReturn longjmps back ---- */
 #include <setjmp.h>
 static __thread jmp_buf ntk_cbjb[16]; static __thread int ntk_cbdepth;
+static __thread u8 (*ntk_cbsnap)[0x4000]; static __thread u64 ntk_cbsnap_sp[16], ntk_cbsnap_n[16], o_lim[16];
 static __thread u64 ntk_cb_res, ntk_cb_len; static __thread NTSTATUS ntk_cb_st;
 static __thread u8 *ntk_cb_rb[16]; static __thread u64 ntk_cb_rbn[16];   /* copies of callback results, one per depth */
 static void ntk_cb_free(void) { for (int i = 0; i < 16; i++) { free(ntk_cb_rb[i]); ntk_cb_rb[i] = NULL; ntk_cb_rbn[i] = 0; } }
@@ -1491,12 +1492,21 @@ K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
                 stack_t ss = { (void *)alt_lo, SS_AUTODISARM, here - alt_lo }; syscall(SYS_sigaltstack, &ss, NULL);
                 int rel = ntk_par() && ntk_held && ntk_tls_me; if (rel) ntk_baton_release(ntk_tls_me);   /* NtCallbackReturn comes back holding it */
                 ut_cb_user_enter();
+                /* diag (NT_PROCLOG): the caller's frames must come back from the callback unchanged */
+                if (getenv("NT_PROCLOG") && (ntk_cbsnap || (ntk_cbsnap = malloc(16 * 0x4000)))) { u64 sp; __asm__ volatile("mov %%rsp, %0" : "=r"(sp));
+                    u64 n = sp >= alt_lo && sp < alt_hi ? alt_hi - sp : 0x2000; if (n > 0x4000) n = sizeof ntk_cbsnap[0];
+                    ntk_cbsnap_sp[depth] = sp; ntk_cbsnap_n[depth] = n; memcpy(ntk_cbsnap[depth], (void *)sp, n); o_lim[depth] = nt_cb_limit; nt_cb_limit = here;
+                    if (!(sp >= alt_lo && sp < alt_hi)) fprintf(stderr, "[cbclobber] callback %u from a stack outside the altstack: sp=%#lx alt %#lx..%#lx\n", api, sp, alt_lo, alt_hi); }
                 sud_selector = BLOCK;
                 __asm__ volatile("mov %0, %%rsp\n\tcld\n\tjmp *%1" :: "r"(fr), "r"(kucd) : "memory");
                 __builtin_unreachable();
             }
             /* back from NtCallbackReturn (longjmp, on this frame): the nested signal left the altstack disarmed, as it is for this handler */
             sud_selector = BLOCK; ut_cb_kernel_enter();
+            if (ntk_cbsnap_n[depth]) { u64 *now = (u64 *)ntk_cbsnap_sp[depth], *was = (u64 *)ntk_cbsnap[depth], cnt = 0, lo = 0, hi = 0;
+                for (u64 i = 0; i < ntk_cbsnap_n[depth] / 8; i++) if (now[i] != was[i]) { if (!cnt) lo = i * 8; hi = i * 8; cnt++; }
+                if (cnt > 8) fprintf(stderr, "[cbclobber] callback %u depth %d changed %lu caller qwords, sp+%#lx..%#lx (sp=%#lx, returned on depth %d)\n", api, depth, cnt, lo, hi, ntk_cbsnap_sp[depth], ntk_cbdepth);
+                ntk_cbsnap_n[depth] = 0; nt_cb_limit = o_lim[depth]; }
             { stack_t ss = { NULL, SS_DISABLE, 0 }; syscall(SYS_sigaltstack, &ss, NULL); }
             *(u64 *)(teb + 8) = o_sb; *(u64 *)(teb + 0x10) = o_sl; user_sb = o_usb; user_sl = o_usl; sc_user_rsp = ursp; sc_user_rip = urip;
             ntk_cbdepth = depth; if (ism) ntk_main_depth = o_md;

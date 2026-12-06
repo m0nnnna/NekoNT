@@ -11,6 +11,7 @@
 #ifndef SS_AUTODISARM
 #define SS_AUTODISARM (1U << 31)
 #endif
+static __thread unsigned long nt_cb_limit;   /* diag: lowest live kernel frame while a user callback is outstanding */
 static __thread unsigned long alt_lo, alt_hi;   /* this thread's sigaltstack (SS_AUTODISARM hides it from sigaltstack(NULL) inside handlers) */
 #include <unistd.h>
 #include <fcntl.h>
@@ -3316,6 +3317,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
         hostsys_forward(uc); sud_selector = BLOCK; return; }   /* a host library, not Windows */
 #endif
     sud_selector = ALLOW; int tf_in = (r[REG_EFL] & 0x100) != 0;
+    if (nt_cb_limit && (unsigned long)ctx >= nt_cb_limit && (unsigned long)ctx < alt_hi) { char b[200]; int n = snprintf(b, sizeof b, "[cbclobber] signal frame %p above callback limit %#lx (alt %#lx..%#lx) id=%#llx rip=%#llx ss=%p+%#lx\n", ctx, nt_cb_limit, alt_lo, alt_hi, (unsigned long long)r[REG_RAX], (unsigned long long)r[REG_RIP], uc->uc_stack.ss_sp, (unsigned long)uc->uc_stack.ss_size); write(2, b, n); }
     if (sst_on()) { struct sst *ss = sst_get(); if (ss) { u32 sid = (u32)r[REG_RAX] & 8191; ss->nt[sid]++; ss->total++;
         if (sysnames[sid] && !strcmp(sysnames[sid], "NtQueryPerformanceCounter")) sst_timer_trap(ss, r);
         sst_tick(ss, ws_is_main_fwd()); } }
