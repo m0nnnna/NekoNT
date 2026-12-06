@@ -2135,7 +2135,10 @@ static void ntk_reap_dead_processes(void)
             if (tc) { tc(et, 1 /* PsW32ThreadCalloutExit */); nt++; }
         }
         ntk_ethread = s_et; ntk_w32_thread = s_wt;
-        if (dead_ws) *(u64 *)(ntk_w32_process + wso) = dead_ws;   /* the process callout must not close our handle */
+        /* the dead process's handle values (PROCESSINFO.hwinsta, the EPROCESS's cached Win32WindowStation) belong to its own table: win32k closes
+           them in the process callout, which here would close whatever handle of the same number this process (e.g. libcef) owns */
+        if (dead_ws && ntk_w32_process) *(u64 *)(ntk_w32_process + wso) = 0;
+        *(u64 *)((u8 *)ep + 0x2C8) = 0;
         if (ntk_w32_process && pc) pc((void *)ep, 0);
         ntk_eprocess = s_ep; ntk_w32_process = s_wp; ntk_exiting = 0; ntk_reaping = 0;
         while (ntk_reap_npages) munmap(ntk_reap_pages[--ntk_reap_npages], 0x1000);
