@@ -144,7 +144,7 @@ void Backend::resetPrefix() {
 
 QProcessEnvironment Backend::buildEnv(const QVariantMap &app) const {
     auto env = QProcessEnvironment::systemEnvironment();
-    env.insert("NT_WIN32K", "1"); env.insert("NT_W32K_SESSION", "1");
+    env.insert("NT_WIN32K", "1"); env.insert("NT_W32K_SESSION", "1"); env.insert("NT_SESSION", "1");
     env.insert("NT_PRESENT", "1"); env.insert("NT_VIEWER", binDir());
     if (!m_settings["debug"].toBool() && !app["_verbose"].toBool()) env.insert("NT_QUIET", "1");
     else env.insert("NT_SLOWCALL", "500");
