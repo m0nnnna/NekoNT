@@ -427,7 +427,7 @@ static NTSTATUS ut_create(u64 *phandle, u64 *cid, const u8 *ctx, const u8 *itcb,
     *(u16 *)(tb + 0x1258) = 0; *(u16 *)(tb + 0x125a) = 522; *(u64 *)(tb + 0x1260) = (u64)(tb + 0x1268);
     if (ut_kstk) { resv_own(ut_kstk, ut->tid); ut_kstk = 0; }
     if (!wow64) stkz_arm(*(u64 *)(tb + 0x10), *(u64 *)(tb + 0x08));   /* ntlayer.c: inaccessible bottom page + STATUS_STACK_OVERFLOW zone */
-    ut->et = et_alloc(); *(u64 *)(tb + 0x188) = (u64)ut->et; ntk_et_ident(ut->et, NTID(ut->tid));
+    ut->et = et_alloc(); *(u64 *)(tb + 0x188) = (u64)ut->et; ntk_et_ident(ut->et, ut->tid);   /* the TEB ClientId, as is: ut ids are already NT ids */
     if (wow64) {   /* TEB32 always; the CPU area (32-bit RtlUserThreadStart(eax = start, ebx = arg)) only for a 32-bit start address (psthread.c:640) */
         u8 *s32 = ut_wow_stk; u64 ssz = ut_wow_ssz;
         if (ut_wow_ctx) { wow_init_teb32(tb, (u8 *)(u64)ut_wow_lo, (u8 *)(u64)ut_wow_hi, (u32)NTID(getpid()), ut->tid); u64 top64 = *(u64 *)(tb + 0x08); wow_init_cpu(tb, &top64, ut_wow_eip, ut_wow_eax, ut_wow_ebx, ut_wow_esp); *(u64 *)(tb + 0x08) = top64; ut_wow_ctx = 0; }
