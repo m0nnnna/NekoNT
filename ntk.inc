@@ -1527,7 +1527,7 @@ K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
                 memset((void *)fr, 0, 0x58);
                 *(u64 *)(fr + 0x20) = buf; *(u32 *)(fr + 0x28) = inlen; *(u32 *)(fr + 0x2c) = api;
                 *(u64 *)(fr + 0x30) = urip; *(u64 *)(fr + 0x38) = 0x33; *(u64 *)(fr + 0x40) = 0x202; *(u64 *)(fr + 0x48) = ursp; *(u64 *)(fr + 0x50) = 0x2b;
-                { u64 gsl = o_usl; if (alt_hi && gsl >= alt_lo && gsl <= alt_hi && !(o_usb >= alt_lo && o_usb <= alt_hi)) {   /* never hand the guest the altstack limit */
+                { u64 gsl = o_usl; if (alt_hi && gsl >= alt_lo && gsl < alt_hi && !(o_usb > alt_lo && o_usb <= alt_hi)) {   /* never hand the guest the altstack limit */
                     u64 ds = *(u64 *)(teb + 0x1478); gsl = ds && ds < o_usb && ursp >= ds && ursp < o_usb ? ds : (ursp - 0x100000) & ~0xfffull;
                     static int nw; if (nw++ < 4) { char b[200]; int n = snprintf(b, sizeof b, "[cbstack] guest StackLimit %#lx was on the altstack (base %#lx, rsp %#lx); using %#lx\n", o_usl, o_usb, ursp, gsl); write(2, b, n); } }
                   *(u64 *)(teb + 8) = o_usb; *(u64 *)(teb + 0x10) = gsl; }   /* the guest's own limits while its code runs */
@@ -1541,6 +1541,7 @@ K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
                     ntk_cbsnap_sp[depth] = sp; ntk_cbsnap_n[depth] = n; memcpy(ntk_cbsnap[depth], (void *)sp, n); o_lim[depth] = nt_cb_limit; nt_cb_limit = here;
                     if (!(sp >= alt_lo && sp < alt_hi)) fprintf(stderr, "[cbclobber] callback %u from a stack outside the altstack: sp=%#lx alt %#lx..%#lx\n", api, sp, alt_lo, alt_hi); }
                 { unsigned k = nt_cbring_n++ % 16; nt_cbring[k].api = api; nt_cbring[k].depth = depth; nt_cbring[k].ret = 0; nt_cbring[k].sp = here; }
+                sc_user_rsp = 0; sc_user_rip = 0;   /* the callback's frames are below ursp: guest code it runs on the altstack has no user rsp to inherit */
                 sud_selector = BLOCK;
                 __asm__ volatile("mov %0, %%rsp\n\tcld\n\tjmp *%1" :: "r"(fr), "r"(kucd) : "memory");
                 __builtin_unreachable();
@@ -1774,6 +1775,7 @@ static u8 *ntk_load(const char *sysname, int force)
     if (!m) { fprintf(stderr, "[ntk] map failed for %s\n", sysname); return NULL; }
     struct kmod *km = &kmods[nkmods++]; snprintf(km->name, sizeof km->name, "%s", sysname); km->base = m; km->pe = pe;
     mod_note((u64)m, pe.size, sysname);
+    if (nt_kmod_nrng < 16) { nt_kmod_rng[nt_kmod_nrng][0] = (u64)m; nt_kmod_rng[nt_kmod_nrng][1] = (u64)m + pe.size; __atomic_store_n(&nt_kmod_nrng, nt_kmod_nrng + 1, __ATOMIC_RELEASE); }   /* nt_veh_filter */
     { u8 *o2 = m + *(u32 *)(m + 0x3c) + 24; u32 prva = *(u32 *)(o2 + 112 + 3 * 8), psz = *(u32 *)(o2 + 112 + 3 * 8 + 4); void *raf = find_export(ntdll_img, "RtlAddFunctionTable");
       if (prva && raf) { ((u64 MS (*)(void *, u32, u64))raf)(m + prva, psz / 12, (u64)m); } }
     { int npatch = 0; for (u64 o = 0; o + 8 <= pe.size; o++) { u32 hi = *(u32 *)(m + o + 4), lo = *(u32 *)(m + o); if (hi == 0xfffff780u && lo < 0x1000) { *(u64 *)(m + o) = 0x7ffe0000ull + lo; npatch++; o += 7; } }

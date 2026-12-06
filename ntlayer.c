@@ -3266,9 +3266,9 @@ static inline void widen_sl64(u64 rsp)
     if (ds && ds < sl && sl <= sb && sb - ds <= 0x40000000ull && rsp >= ds && rsp < sb) *(u64 *)(teb + 0x10) = ds;
     /* a mixed TEB (StackBase = guest top, StackLimit = host altstack, from a fiber switched out while guest code ran with the
        altstack limits) lets RtlDispatchException/RtlVirtualUnwind walk host frames; give the guest its own limit back */
-    else if (alt_hi && sl >= alt_lo && sl <= alt_hi && !(sb >= alt_lo && sb <= alt_hi) && ds && ds < sb && sb - ds <= 0x40000000ull && rsp >= ds && rsp < sb) {
-        *(u64 *)(teb + 0x10) = ds;
-        static int nw; if (nw++ < 4) { char b[200]; int n = snprintf(b, sizeof b, "[mixedteb] StackLimit %#llx was on the altstack (base %#llx, rsp %#llx); set to %#llx\n", (unsigned long long)sl, (unsigned long long)sb, (unsigned long long)rsp, (unsigned long long)ds); write(2, b, n); } }
+    else if (alt_hi && sl >= alt_lo && sl < alt_hi && !(sb > alt_lo && sb <= alt_hi) && ds && ds < sb && sb - ds <= 0x40000000ull && rsp >= ds && rsp < sb) {
+        *(u64 *)(teb + 0x10) = ds;   /* sl < alt_hi: a guest stack mapped right above the altstack has StackLimit == alt_hi and is not mixed */
+        static int nw; if (sl != ds && nw++ < 4) { char b[200]; int n = snprintf(b, sizeof b, "[mixedteb] StackLimit %#llx was on the altstack (base %#llx, rsp %#llx); set to %#llx\n", (unsigned long long)sl, (unsigned long long)sb, (unsigned long long)rsp, (unsigned long long)ds); write(2, b, n); } }
 }
     /* WoW64 stack growth: reservations are mapped RW up front, so no guard page ever lowers TEB32 StackLimit (the
        kernel's MiCheckForUserStackOverflow). Fibers (CreateFiber + SwitchToFiber) reload the committed limit, and 32-bit
@@ -3286,6 +3286,54 @@ static inline void widen_sl32(void)
             if (nl < sb && sl != nl) *(u32 *)(t32 + 8) = nl; } }
 }
 static __thread u32 exc_code_override;   /* set by a caller that knows the NT status better than the signal does (int 0x2c, syscall TF) */
+/* Vectored handlers never see kernel-mode exceptions on NT. Here a fault in win32k (deliver_nt_exception) or its ExRaiseStatus
+   (ntdll!RtlRaiseStatus) is dispatched by the in-process RtlDispatchException, which calls the guest's vectored handlers first, on
+   the host altstack with the altstack TEB limits. Wow_loader's handler then runs its int3/fiber machinery there: a fiber switched
+   out records StackLimit = altstack, switching back gives StackBase = guest top / StackLimit = altstack, and int3 dispatches nest
+   down the altstack to its floor (the [mixedteb]/[altfloor] crash at ntdll+0x6295b). RtlAddVectoredException/ContinueHandler are
+   patched to register a per-handler thunk that returns EXCEPTION_CONTINUE_SEARCH when ExceptionAddress is in a kernel module
+   (win32k's own __try handlers still get the exception) and otherwise jumps to the guest's handler untouched. No TLS: guest fs
+   may be 0. NT_NOVEHFILTER=1 disables. */
+u64 nt_kmod_rng[16][2]; int nt_kmod_nrng; u64 nt_vehadd_ret[2]; static u8 *veh_pool; static int veh_n;
+extern void nt_veh_filter(void), nt_vehadd_hook0(void), nt_vehadd_hook1(void);
+__attribute__((ms_abi, no_stack_protector, used)) void *nt_veh_wrap(void *h)
+{
+    if (!h || !veh_pool) return h;
+    int i = __atomic_fetch_add(&veh_n, 1, __ATOMIC_RELAXED); if (i >= 0x1000 / 32) return h;
+    u8 *p = veh_pool + i * 32;
+    p[0] = 0x48; p[1] = 0xB8; *(u64 *)(p + 2) = (u64)h;                            /* movabs rax, handler */
+    p[10] = 0x49; p[11] = 0xBB; *(u64 *)(p + 12) = (u64)nt_veh_filter;           /* movabs r11, nt_veh_filter */
+    p[20] = 0x41; p[21] = 0xFF; p[22] = 0xE3;                                     /* jmp r11 */
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    return p;
+}
+__asm__(".text\n.globl nt_veh_filter\nnt_veh_filter:\n"            /* rcx = EXCEPTION_POINTERS, rax = the guest's handler */
+        "  movq (%rcx), %r10\n  testq %r10, %r10\n  jz 3f\n  movq 0x10(%r10), %r10\n"
+        "  leaq nt_kmod_rng(%rip), %r11\n  movl nt_kmod_nrng(%rip), %r9d\n"
+        "1:\n  testl %r9d, %r9d\n  jz 3f\n  cmpq (%r11), %r10\n  jb 2f\n  cmpq 8(%r11), %r10\n  jae 2f\n"
+        "  xorl %eax, %eax\n  ret\n"                                           /* EXCEPTION_CONTINUE_SEARCH */
+        "2:\n  addq $16, %r11\n  decl %r9d\n  jmp 1b\n"
+        "3:\n  jmp *%rax\n"
+        /* entry of Rtl*Add*Handler(First = ecx, Handler = rdx): wrap the handler, then run the 12 prologue bytes the jump replaced */
+        ".globl nt_vehadd_hook0\nnt_vehadd_hook0:\n  leaq nt_vehadd_ret(%rip), %rax\n  jmp 4f\n"
+        ".globl nt_vehadd_hook1\nnt_vehadd_hook1:\n  leaq nt_vehadd_ret+8(%rip), %rax\n"
+        "4:\n  pushq %rax\n  pushq %rcx\n  pushq %rdx\n  subq $0x20, %rsp\n  movq %rdx, %rcx\n  call nt_veh_wrap\n  addq $0x20, %rsp\n"
+        "  popq %rdx\n  popq %rcx\n  movq %rax, %rdx\n  popq %rax\n"
+        "  pushq %rsi\n  pushq %rdi\n  pushq %rbx\n  subq $0x20, %rsp\n  movq %rdx, %rbx\n  movl %ecx, %edi\n  jmp *(%rax)\n");
+static void veh_filter_install(void)
+{
+    static const u8 pro[12] = { 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd3, 0x89, 0xcf };   /* push rsi/rdi/rbx; sub rsp,0x20; mov rbx,rdx; mov edi,ecx */
+    static const char *nm[2] = { "RtlAddVectoredExceptionHandler", "RtlAddVectoredContinueHandler" };
+    void (*hk[2])(void) = { nt_vehadd_hook0, nt_vehadd_hook1 };
+    if (getenv("NT_NOVEHFILTER")) return;
+    veh_pool = mmap(0, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (veh_pool == MAP_FAILED) { veh_pool = NULL; return; }
+    for (int i = 0; i < 2; i++) {
+        u8 *f = find_export(ntdll_img, nm[i]);
+        if (!f || memcmp(f, pro, sizeof pro)) { fprintf(stderr, "[vehfilter] %s: unexpected prologue, kernel-mode exceptions reach its handlers\n", nm[i]); continue; }
+        nt_vehadd_ret[i] = (u64)f + sizeof pro;
+        f[0] = 0x48; f[1] = 0xB8; *(u64 *)(f + 2) = (u64)hk[i]; f[10] = 0xFF; f[11] = 0xE0;   /* movabs rax, hook; jmp rax */
+    }
+}
 static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si);
 /* A syscall executed with TF set (pushfq; or [rsp],0x100; popfq; syscall; ret: Wow_loader's direct-syscall probe). Windows reports
    STATUS_SINGLE_STEP with Rip at the instruction after the syscall, before it runs; returning to Linux with TF still set traps one
@@ -3361,7 +3409,12 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
     widen_sl64((u64)r[REG_RSP]);
     u64 save_sb = *(u64 *)(teb + 8), save_sl = *(u64 *)(teb + 0x10), save_usb = user_sb, save_usl = user_sl; user_sb = save_sb; user_sl = save_sl;   /* user_sb/sl are restored at exit: a nested call made from guest code on the altstack must not leave the altstack limits behind for the outer call's user-mode callbacks */ if (alt_hi) { *(u64 *)(teb + 8) = alt_hi; *(u64 *)(teb + 0x10) = alt_lo; }
     u64 save_ursp = sc_user_rsp, save_urip = sc_user_rip; sc_user_rsp = (u64)r[REG_RSP]; sc_user_rip = (u64)r[REG_RIP];
-    if ((r[REG_CSGSFS] & 0xffff) == 0x23 || (alt_hi && sc_user_rsp >= alt_lo && sc_user_rsp < alt_hi)) sc_user_rsp = 0;   /* not a 64-bit guest stack */
+    if ((r[REG_CSGSFS] & 0xffff) == 0x23) sc_user_rsp = 0;   /* not a 64-bit guest stack */
+    else if (alt_hi && sc_user_rsp >= alt_lo && sc_user_rsp < alt_hi) {
+        /* guest code running on the altstack (a vectored handler or callback reached from kernel mode): its callbacks go below the
+           enclosing call's user rsp with that call's guest limits, as NT would run them, not on the altstack with the altstack limits
+           (a fiber switched there records StackLimit = altstack, the mixed TEB that unwinds into host frames). 0 if there is none. */
+        sc_user_rsp = save_ursp; sc_user_rip = save_urip; if (save_ursp) { user_sb = save_usb; user_sl = save_usl; } }
     u32 id = (u32)r[REG_RAX];
     if (ENVC("NT_ENTRY")) { char b[80]; int n = snprintf(b, sizeof b, "ENTRY id=%#x rip=%#llx rsp=%#llx\n", id, (unsigned long long)r[REG_RIP], (unsigned long long)r[REG_RSP]); write(2, b, n); }
     { extern void wle_arm_ext(u64); static int wa = -1; if (wa < 0) wa = getenv("NT_WATCHLE32") != NULL; if (wa && teb && *(u64 *)(teb + 0x1488)) wle_arm_ext((u64)teb); }
@@ -4293,6 +4346,7 @@ int main(int argc, char **argv)
     /* RtlRestoreContext reloads FS from CONTEXT.SegFs (always 0 on Linux), which zeroes the FS base that libc's TLS lives in. This
        breaks any unwind that lands back in host C code (e.g. a win32k SEH handler returning into the syscall shim). NOP it out. */
     { int np = 0; for (u64 o = 0; o + 3 <= ntdll_pe.size; o++) { u8 *q = ntdll_img + o; if (q[0] == 0x8e && q[1] == 0x61 && q[2] == 0x3e) { q[0] = 0x0f; q[1] = 0x1f; q[2] = 0x00; np++; } } if (getenv("NT_SEHDBG")) fprintf(stderr, "[ntl] patched %d mov-fs in ntdll\n", np); }
+    veh_filter_install();
     nt_fsgs_ok = (getauxval(AT_HWCAP2) & 2) && !getenv("NT_NOFSGS");   /* HWCAP2_FSGSBASE: nt_sig_entry's syscall-free fs/gs path */
     build_sysnames(ntdll_img); nt_direct_patch(ntdll_img); img_secprot(ntdll_img);
     fprintf(stderr, "ntdll at %p, %u syscalls named\n", ntdll_img, sysnum_max + 1);
