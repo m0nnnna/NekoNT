@@ -1894,7 +1894,13 @@ static void ntk_session_setup(void)
     { u8 *w = NULL; for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, "win32k.sys")) w = kmods[i].base;
       if (w) { void MS (*enter_excl)(void) = (void *)(w + ntk_syms.enter_excl), MS (*leave)(void) = (void *)(w + ntk_syms.leave);
           u32 MS (*graphics_check)(u32) = (void *)(w + ntk_syms.graphics_check);
-          enter_excl(); u32 ready = graphics_check(1); leave(); fprintf(stderr, "[ntk] display set up -> %u\n", ready); } }
+          enter_excl(); u32 ready = graphics_check(1);
+          /* A shared win32k outlives the process that set the display up. When the last GUI process exits, win32k takes the desktop
+             graphics down, and the next one's first DC redoes them by sending the desktop window a message; its thread is gone with
+             the first process, so that never returns. Hold one extra count for as long as the session lives. */
+          if (kp_fd >= 0 && ready) { if (ntk_syms.gui_apps) __atomic_add_fetch((int *)(w + ntk_syms.gui_apps), 1, __ATOMIC_SEQ_CST);
+              else fprintf(stderr, "[session %d] win32k.syms has no NrGuiAppsRunning; rewrite it with tools/win32k_syms.py\n", (int)getpid()); }
+          leave(); fprintf(stderr, "[ntk] display set up -> %u\n", ready); } }
     ntk_app_draws = 0;   /* DCs that user32's callbacks asked for during the setup are not the program drawing */
     ntk_publish_session();
 }

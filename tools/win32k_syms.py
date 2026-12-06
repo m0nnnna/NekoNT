@@ -6,6 +6,8 @@ usage: win32k_syms.py <win32k.sys> <out>"""
 import hashlib, lzma, os, struct, sys
 
 NAMES = ('SynchronizeDriver', 'UserEnterShared', 'UserEnterExclusive', 'UserLeave', 'ProcessTimers', 'co_IntGraphicsCheck', 'MasterTimer')
+# written when the file has them; ntlayer starts without
+OPTIONAL = ('NrGuiAppsRunning',)
 
 
 class SymsError(Exception):
@@ -83,8 +85,10 @@ def read_symbols(pe_path):
 def write_syms(pe_path, out_path):
     data, symbols = _read(pe_path)
     lines = ['sha256 ' + hashlib.sha256(data).hexdigest()]
-    for name in NAMES:
+    for name in NAMES + OPTIONAL:
         found = [rva for rva, n in symbols if n == name]
+        if name in OPTIONAL and not found:
+            continue
         if len(found) != 1 or not found[0]:
             raise SymsError(f'{pe_path}: expected one address for {name}, found {len(found)}')
         lines.append(f'{name} {found[0]:#x}')
