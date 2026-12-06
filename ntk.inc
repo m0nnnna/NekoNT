@@ -1918,6 +1918,21 @@ static u64 ntk_mkname(struct objattr *oa, struct ustr *us, u16 *buf, const char 
 }
 static u64 ntk_hwinsta;
 static void ntk_publish_session(void);
+/* NrGuiAppsRunning when win32k.syms predates it (a prefix keeps the file it was made with): co_IntGraphicsCheck(TRUE) counts the
+   process in with "lock xadd reg, [rip+disp]" and takes it out with "lock dec dword [rip+disp]"; both must name the same address */
+static u32 ntk_gui_apps_from_code(u8 *w)
+{
+    u8 *f = w + ntk_syms.graphics_check; u32 add = 0, dec = 0;
+    for (int i = 0; i < 0x100 && !(add && dec); i++) {
+        if (f[i] == 0xf0 && f[i + 1] == 0x0f && f[i + 2] == 0xc1 && (f[i + 3] & 0xc7) == 0x05 && !add)
+            add = (u32)(f + i + 8 + *(int32_t *)(f + i + 4) - w);
+        if (f[i] == 0xf0 && f[i + 1] == 0xff && f[i + 2] == 0x0d && !dec)
+            dec = (u32)(f + i + 7 + *(int32_t *)(f + i + 3) - w);
+        if (f[i] == 0xc3 && add) break;
+    }
+    fprintf(stderr, "[session %d] win32k.syms has no NrGuiAppsRunning; co_IntGraphicsCheck counts at %#x/%#x\n", (int)getpid(), add, dec);
+    return add && add == dec ? add : 0;
+}
 static void ntk_session_setup(void)
 {
     struct objattr oa; struct ustr us; static u16 b1[64], b2[64];
@@ -1955,8 +1970,9 @@ static void ntk_session_setup(void)
           /* A shared win32k outlives the process that set the display up. When the last GUI process exits, win32k takes the desktop
              graphics down, and the next one's first DC redoes them by sending the desktop window a message; its thread is gone with
              the first process, so that never returns. Hold one extra count for as long as the session lives. */
-          if (kp_fd >= 0 && ready) { if (ntk_syms.gui_apps) __atomic_add_fetch((int *)(w + ntk_syms.gui_apps), 1, __ATOMIC_SEQ_CST);
-              else fprintf(stderr, "[session %d] win32k.syms has no NrGuiAppsRunning; rewrite it with tools/win32k_syms.py\n", (int)getpid()); }
+          if (kp_fd >= 0 && ready) { u32 apps = ntk_syms.gui_apps ? ntk_syms.gui_apps : ntk_gui_apps_from_code(w);
+              if (apps) __atomic_add_fetch((int *)(w + apps), 1, __ATOMIC_SEQ_CST);
+              else fprintf(stderr, "[session %d] cannot find NrGuiAppsRunning; rewrite win32k.syms with tools/win32k_syms.py\n", (int)getpid()); }
           leave(); fprintf(stderr, "[ntk] display set up -> %u\n", ready); } }
     ntk_app_draws = 0;   /* DCs that user32's callbacks asked for during the setup are not the program drawing */
     ntk_publish_session();
