@@ -769,11 +769,12 @@ static u64 ntk_map_sec(struct ksec *k, u64 *pbase, u64 *psize, u64 off, int kern
    instruction while the selector is BLOCK (win32k runs inside a handled syscall) and reach the Linux kernel itself, which answered -EINVAL (0xFFFFFFEA):
    the commit failed at random, the heap allocation with it, and the Teams threads that needed it ended */
 K(ZwAllocateVirtualMemory)(void *proc, u64 *base, u64 zb, u64 *size, u32 type, u32 prot) { u32 old = 0; return (u32)vm_op('A', base, size, type, prot, &old); }
-K(ZwFreeVirtualMemory)(void *proc, u64 *base, u64 *size, u32 type) { u32 old = 0; return (u32)vm_op('F', base, size, type, 0, &old); }
+/* While reaping, user addresses belong to the dead process: the same address here is our own memory, so nothing there is freed or unmapped. */
+K(ZwFreeVirtualMemory)(void *proc, u64 *base, u64 *size, u32 type) { u32 old = 0; if (ntk_reaping && base && *base < 0x7ff000000000ull) return 0; return (u32)vm_op('F', base, size, type, 0, &old); }
 K(MmMapViewInSessionSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0, 1); }
 K(MmMapViewInSystemSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0, 1); }
 K(MmMapViewOfSection)(struct ksec *k, void *proc, u64 *base, u64 zb, u64 commit, i64p off, u64 *size, u32 inh, u32 alloc, u32 prot) { u64 r = ntk_map_sec(k, base, size, off ? (u64)*off : 0, 0); if (getenv("NT_MMLOG")) fprintf(stderr, "[ntk] MmMapViewOfSection k=%p size=%#lx -> %#lx\n", k, size ? *size : 0, r); return r; }
-K(MmUnmapViewOfSection)(void *proc, void *base) { return ntk_unmap_view((u64)base); }
+K(MmUnmapViewOfSection)(void *proc, void *base) { if (ntk_reaping && (u64)base < 0x7ff000000000ull) return 0; return ntk_unmap_view((u64)base); }
 K(MmUnmapViewInSessionSpace)(void *base) { return ntk_unmap_view((u64)base); }
 K(MmUnmapViewInSystemSpace)(void *base) { return ntk_unmap_view((u64)base); }
 /* Atom tables. ntdll's allocate their entries from the process heap, which is private to the process that made the table; win32k keeps the window
@@ -2023,6 +2024,14 @@ static void ntk_forget_ident(u64 ep, u64 et)
 #define TI_LOCKCOUNTS 0x354
 #define TI_NTYPES 64      /* bytes: USHORT per GDI object type */
 #define TI_REFLIST 0x328   /* THREADINFO.ReferencesList in this tree's win32k */
+/* THREADINFO.pClientInfo points into the thread's TEB. A dead 32-bit process's TEB address is ordinary memory here (often our own TEB), and the
+   exit callouts write through it, so the reaper points it at a scratch CLIENTINFO. The offset is found in our own THREADINFO. */
+static int ntk_ti_clientinfo(u64 wt)
+{
+    static int off; if (off || !wt || !teb) return off;
+    for (int o = 0; o < 0x300; o += 8) if (*(u64 *)(wt + o) == (u64)teb + 0x800) return off = o;
+    return 0;
+}
 static void ntk_reap_dead_processes(void)
 {
     if (kp_fd < 0 || !kp_h || ntk_attach || !ntk_callouts || !ntk_session_done || ntk_exiting || ntk_cbdepth || !ntk_is_main_thread()) return;
@@ -2033,11 +2042,14 @@ static void ntk_reap_dead_processes(void)
         if (!ep || upid <= 0 || upid == (int)getpid() || !ntk_pid_gone(upid)) continue;
         u8 *s_ep = ntk_eprocess, *s_et = ntk_ethread; u64 s_wp = ntk_w32_process, s_wt = ntk_w32_thread;
         NTSTATUS MS (*pc)(void *, u8) = ((void **)ntk_callouts)[0]; NTSTATUS MS (*tc)(void *, u32) = ((void **)ntk_callouts)[1];
-        int nt = 0; ntk_exiting = 1; ntk_reaping = 1;
+        int nt = 0, ci = ntk_ti_clientinfo(s_wt); static u8 ci_scratch[0x1000];
+        if (!ci) { fprintf(stderr, "[session %d] THREADINFO.pClientInfo not found; not cleaning up after process %d\n", (int)getpid(), upid); continue; }
+        ntk_exiting = 1; ntk_reaping = 1;
         ntk_eprocess = (u8 *)ep; ntk_w32_process = *(u64 *)((u8 *)ep + ET_W32);
         for (int k = 0; k < r->nthr; k++) {
             u8 *et = (u8 *)r->thr[k].et; if (!et || *(u64 *)(et + ET_EPROC) != ep || !*(u64 *)(et + 0x1c8)) continue;
             ntk_ethread = et; ntk_w32_thread = *(u64 *)(et + 0x1c8);
+            memset(ci_scratch, 0, sizeof ci_scratch); *(u64 *)(ntk_w32_thread + ci) = (u64)ci_scratch;
             *(u64 *)(ntk_w32_thread + TI_REFLIST) = 0;   /* its entries are locals on the dead thread's private kernel stack: drop them (the objects keep a reference) */
             *(u32 *)(ntk_w32_thread + TI_NLOCKS) = 0; memset((void *)(ntk_w32_thread + TI_LOCKCOUNTS), 0, TI_NTYPES);   /* GDI locks it was killed holding */
             if (tc) { tc(et, 1 /* PsW32ThreadCalloutExit */); nt++; }
