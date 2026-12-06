@@ -503,7 +503,7 @@ static u8 *kp_base;
 static int kp_in(const void *p) { return (u64)p >= KPOOL_BASE && (u64)p < KPOOL_BASE + KPOOL_SIZE; }
 static void kp_map(void)
 {
-    int shared = getenv("NT_SESSION") && *getenv("NT_SESSION"), fd = -1, first = 1;
+    int shared = getenv("NT_SESSION") && *getenv("NT_SESSION") && strcmp(getenv("NT_SESSION"), "0"), fd = -1, first = 1;
     if (shared) {
         const char *e = getenv("NT_SESSION_FD");
         if (e && (fd = atoi(e)) > 2 && lseek(fd, 0, SEEK_END) >= (off_t)KPOOL_SIZE) first = 0; else fd = -1;
