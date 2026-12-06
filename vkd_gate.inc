@@ -126,9 +126,20 @@ void vkd_no_stack(void) { sud_selector = ALLOW; fprintf(stderr, "[gpu] direct: d
 
 /* in: eax = id, rsp -> return address, Windows x64 arguments. Host frame (rsp 16-aligned):
    0..31 shadow space, 32..223 stack arguments, 240 rcx/rax-result, 248 rdx, 256 r8, 264 r9, 272 xmm0..xmm3, 336 caller rsp, 344 id.
-   xmm6..xmm15, which Windows code expects back, are not saved here: see vkd_enter */
+   xmm6..xmm15, which Windows code expects back, are not saved here: see vkd_enter.
+   fs first: Windows code may reload the fs selector (mov %fs,%ax ; mov %ax,%fs - harmless on Windows, where it reads 0x53), but under Linux the
+   selector reads 0 and loading it clears the fs base, so a guest thread can arrive here with fs = 0 and no signal since to heal it (Wow's
+   protector does this on the main thread). If rdfsbase is not a registered ntlayer TLS, look this thread's up in nt_tmap (as nt_sig_entry
+   does) and wrfsbase it; unknown threads keep fs as it is. Only r10/r11 (volatile, not arguments) are touched on the fast path. */
 __asm__(".text\n.p2align 4\n.globl vkd_gate\n.type vkd_gate,@function\nvkd_gate:\n"
-        "  movq %fs:vkd_top@tpoff, %r11\n  testq %r11, %r11\n  jz 9f\n"
+        "  cmpb $0, nt_fsgs_ok(%rip)\n  je 8f\n  rdfsbase %r11\n  testq %r11, %r11\n  jz 7f\n  movq %r11, %r10\n  shrq $12, %r10\n"
+        "  imull $-1640531535, %r10d, %r10d\n  shrl $20, %r10d\n  cmpq %r11, nt_fsk(,%r10,8)\n  je 8f\n  xorl $1, %r10d\n  cmpq %r11, nt_fsk(,%r10,8)\n  je 8f\n"
+        "7:\n  pushq %rax\n  pushq %rcx\n  pushq %rdx\n  pushq %rsi\n  pushq %r8\n"
+        "  movl $186, %eax\n  syscall\n  movl %eax, %edx\n  andl $4095, %edx\n  movl $4096, %r8d\n"
+        "6:\n  movl nt_tm_tid(,%rdx,4), %esi\n  cmpl %esi, %eax\n  je 5f\n  testl %esi, %esi\n  jz 4f\n  incl %edx\n  andl $4095, %edx\n  decl %r8d\n  jnz 6b\n  jmp 4f\n"
+        "5:\n  movq nt_tm_fs(,%rdx,8), %rsi\n  testq %rsi, %rsi\n  jz 4f\n  wrfsbase %rsi\n"
+        "4:\n  popq %r8\n  popq %rsi\n  popq %rdx\n  popq %rcx\n  popq %rax\n"
+        "8:\n  movq %fs:vkd_top@tpoff, %r11\n  testq %r11, %r11\n  jz 9f\n"
         "  movq %rbx, %fs:vkd_nv@tpoff\n  movq %rbp, %fs:vkd_nv@tpoff+8\n  movq %r12, %fs:vkd_nv@tpoff+16\n  movq %r13, %fs:vkd_nv@tpoff+24\n"
         "  movq %r14, %fs:vkd_nv@tpoff+32\n  movq %r15, %fs:vkd_nv@tpoff+40\n  movq %rsi, %fs:vkd_nv@tpoff+48\n  movq %rdi, %fs:vkd_nv@tpoff+56\n"
         "  movq %rsp, %r10\n  leaq -768(%r11), %rsp\n"
