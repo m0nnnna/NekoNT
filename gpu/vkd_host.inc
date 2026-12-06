@@ -100,7 +100,8 @@ static void vkd_fill_table(struct vkd_disp *d, VkInstance i, VkDevice dev)   /* 
 #include <limits.h>
 static u32 vkd_dmaw[VKB_DMA_MAX][VKB_DMA_STRIDE / 4] __attribute__((aligned(64)));   /* the slots' control words */
 static volatile u32 *dma_word(u32 slot, int w) { return (volatile u32 *)vkd_dmaw[(slot & 0xff) % VKB_DMA_MAX] + w; }
-static int dma_owner_pid(void) { return (int)getpid(); }
+/* the viewer is a child of the session's presenter (the first process, or whichever took over), not of every process */
+static int dma_owner_pid(void) { int p = (kp_fd >= 0 && kp_h) ? kp_h->reg.presenter : 0; return p > 0 ? p : (int)getpid(); }
 #define DMA_ALLOC(n) vkd_alloc(n)
 #define DMA_TAG "[gpu]"
 static int vkd_dma_tracing(void) { static int t = -1; if (t < 0) t = getenv("NT_GPU_TRACE") != NULL; return t; }
