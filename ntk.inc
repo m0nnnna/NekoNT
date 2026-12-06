@@ -483,7 +483,8 @@ static void *ntk_make_stub(const char *name)
 /* What the first process to bring up win32k publishes for the others (see ntk_publish_session / ntk_attach_session). */
 struct kreg {
     volatile int w32state;   /* 0 nobody has started win32k, 1 one process is bringing it up, 2 it is up */
-    u64 ssdt, ssdt_limit, sspt; u8 callouts[0x100]; u64 wstype;   /* the creator binary's window-station object type tag (a static address that differs per binary) */
+    u64 ssdt, ssdt_limit, sspt; u8 callouts[0x100]; u64 vdev, ddev;   /* the creator binary's \Device\Video0 and DxgKrnl device objects (static addresses, per binary) */
+    u64 wstype;   /* the creator binary's window-station object type tag (a static address that differs per binary) */
     int nkm; struct { char name[64]; u64 base; } km[8];
     int nnamed; u64 named[512];
     u64 fb_addr; int fb_fd_num;
@@ -1377,8 +1378,8 @@ K(IofCallDriver)(void *dev, u8 *irp)
 {
     u8 *cur = *(u8 **)(irp + 0xb8) - 0x48; *(u8 **)(irp + 0xb8) = cur; *(u64 *)(cur + 0x28) = (u64)dev;   /* IoCallDriver: step into the callee's stack location */
     u32 code = *(u32 *)(cur + 0x18), inlen = *(u32 *)(cur + 0x10), outlen = *(u32 *)(cur + 8); u8 *in = *(u8 **)(irp + 0x18), *out = *(u8 **)(irp + 0x78); u64 info = 0; NTSTATUS st;
-    if (dev == ntk_video_dev) { struct kirp q = { 0x49525021, code, in, inlen, out, outlen, NULL, NULL }; st = ntk_video_ioctl(&q, &info); }
-    else if (dev == ntk_dxg_dev) st = dxg_device_ioctl(code, in, inlen, out, outlen, &info);
+    if (dev == (void *)ntk_video_dev || (kp_fd >= 0 && (u64)dev == kp_h->reg.vdev)) { struct kirp q = { 0x49525021, code, in, inlen, out, outlen, NULL, NULL }; st = ntk_video_ioctl(&q, &info); }
+    else if (dev == (void *)ntk_dxg_dev || (kp_fd >= 0 && (u64)dev == kp_h->reg.ddev)) st = dxg_device_ioctl(code, in, inlen, out, outlen, &info);
     else st = ST_NOTIMPL;
     *(u32 *)(irp + 0x30) = (u32)st; *(u64 *)(irp + 0x38) = info;
     /* IoCompleteRequest: the completion routine registered in this location, then the I/O manager's copy to UserIosb and the event signal */
@@ -2037,7 +2038,7 @@ static void ntk_publish_session(void)
 {
     if (kp_fd < 0 || ntk_attach) return;
     struct kreg *r = &kp_h->reg;
-    r->wstype = (u64)ntk_objtype_blocks[2]; r->ssdt = (u64)ntk_ssdt; r->ssdt_limit = ntk_ssdt_limit; r->sspt = (u64)ntk_sspt; if (ntk_callouts) memcpy(r->callouts, ntk_callouts, 0x100);
+    r->wstype = (u64)ntk_objtype_blocks[2]; r->vdev = (u64)ntk_video_dev; r->ddev = (u64)ntk_dxg_dev; r->ssdt = (u64)ntk_ssdt; r->ssdt_limit = ntk_ssdt_limit; r->sspt = (u64)ntk_sspt; if (ntk_callouts) memcpy(r->callouts, ntk_callouts, 0x100);
     r->nkm = nkmods; for (int i = 0; i < nkmods && i < 8; i++) { snprintf(r->km[i].name, sizeof r->km[i].name, "%s", kmods[i].name); r->km[i].base = (u64)kmods[i].base; }
     r->presenter = (int)getpid();
     __atomic_store_n(&r->w32state, 2, __ATOMIC_RELEASE);
