@@ -1146,6 +1146,7 @@ static void ntk_presenter_check(void)
     if (!__atomic_compare_exchange_n(&kp_h->reg.presenter, &old, (int)getpid(), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     u32 *wl = (u32 *)(ntk_fb + NTK_WL_OFF); if (wl[1] & 1) wl[1]++;   /* it died while writing the list */
     ntk_attach = 0; ntk_viewer_up = 0;
+    idev_on = 0;   /* win32k's raw input thread lived in the first process: inject through NtUserSendInput from here instead */
     fprintf(stderr, "[session %d] process %d is gone, presenting the session from here\n", (int)getpid(), old);
 }
 static void ntk_viewer_maybe(void)
