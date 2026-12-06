@@ -483,7 +483,7 @@ static void *ntk_make_stub(const char *name)
 /* What the first process to bring up win32k publishes for the others (see ntk_publish_session / ntk_attach_session). */
 struct kreg {
     volatile int w32state;   /* 0 nobody has started win32k, 1 one process is bringing it up, 2 it is up */
-    u64 ssdt, ssdt_limit, sspt; u8 callouts[0x100];
+    u64 ssdt, ssdt_limit, sspt; u8 callouts[0x100]; u64 wstype;   /* the creator binary's window-station object type tag (a static address that differs per binary) */
     int nkm; struct { char name[64]; u64 base; } km[8];
     int nnamed; u64 named[512];
     u64 fb_addr; int fb_fd_num;
@@ -939,7 +939,7 @@ K(ObOpenObjectByName)(struct objattr *oa, u64 type, u32 mode, void *state, u32 a
         if (rh && rh->attrs == 0x4B4F && rh->base) {
             struct kobj *ro = (struct kobj *)rh->base - 1;
             void **co = (void **)ntk_callouts;
-            if (co && co[14] && ro->type == (u64)ntk_objtype_blocks[2]) {
+            if (co && co[14] && (ro->type == (u64)ntk_objtype_blocks[2] || (kp_fd >= 0 && ro->type == kp_h->reg.wstype))) {
                 struct ustr remaining = *oa->name, complete = *oa->name; u64 outobj = 0;
                 struct { u64 parseobj, objtype, access; u8 mode; u32 attrs; struct ustr *complete; struct ustr *remaining; void *ctx; void *qos; u64 *object; } pp;
                 memset(&pp, 0, sizeof pp); static __thread u32 as[64]; memset(as, 0, sizeof as); as[4] = 0; as[5] = acc ? acc : 0x02000000; as[6] = acc;   /* an ACCESS_STATE that grants what was asked: win32k's parse routines read it (RemainingDesiredAccess +0x10, PreviouslyGrantedAccess +0x14) */
@@ -2037,7 +2037,7 @@ static void ntk_publish_session(void)
 {
     if (kp_fd < 0 || ntk_attach) return;
     struct kreg *r = &kp_h->reg;
-    r->ssdt = (u64)ntk_ssdt; r->ssdt_limit = ntk_ssdt_limit; r->sspt = (u64)ntk_sspt; if (ntk_callouts) memcpy(r->callouts, ntk_callouts, 0x100);
+    r->wstype = (u64)ntk_objtype_blocks[2]; r->ssdt = (u64)ntk_ssdt; r->ssdt_limit = ntk_ssdt_limit; r->sspt = (u64)ntk_sspt; if (ntk_callouts) memcpy(r->callouts, ntk_callouts, 0x100);
     r->nkm = nkmods; for (int i = 0; i < nkmods && i < 8; i++) { snprintf(r->km[i].name, sizeof r->km[i].name, "%s", kmods[i].name); r->km[i].base = (u64)kmods[i].base; }
     r->presenter = (int)getpid();
     __atomic_store_n(&r->w32state, 2, __ATOMIC_RELEASE);

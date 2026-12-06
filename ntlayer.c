@@ -1050,7 +1050,9 @@ static int ctl_fd_parent_wait(struct handle *h, i64p tmo)
     int ms = -1; if (tmo && *tmo < 0) ms = (int)((u64)(-*tmo) / 10000); else if (tmo) ms = 0;
     int w = ms ? ntk_share_window_open() : 0; int r = poll(&p, 1, ms); ntk_share_window_close(w); if (r <= 0) return 0;
     u32 st = 0; ssize_t n = read(h->ctl, &st, 4); h->exit_status = n == 4 ? st : 0xC0000005; h->exited = 1;
-    int wst; waitpid(h->pid, &wst, WNOHANG); return 1;
+    int wst = 0; pid_t wr = waitpid(h->pid, &wst, WNOHANG);
+    if (getenv("NT_PROCLOG")) fprintf(stderr, "[proc %d] child %d ended: status %#x, reaped=%d wait=%#x%s\n", (int)getpid(), (int)h->pid, h->exit_status, (int)wr, wst, n == 4 ? "" : " (ctl closed with no status)");
+    return 1;
 }
 static int *ev_sig(struct handle *h) { return h->base ? (int *)(h->base + 4) : h->sigp ? h->sigp : &h->signaled; }
 #include "nsobj.inc"
