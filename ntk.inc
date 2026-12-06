@@ -1921,6 +1921,58 @@ static void ntk_session_setup(void)
     ntk_app_draws = 0;   /* DCs that user32's callbacks asked for during the setup are not the program drawing */
     ntk_publish_session();
 }
+
+/* diag (NT_CBTRAP): co_MsqDispatchOneSentMessage keeps its thread's win32k info in rsi, and it has come back wrong after one of its
+   calls. Send every call through a thunk that checks rsi, names the call that changed it and puts it back. Offsets are for the one
+   win32k build this was written against (the prologue is checked); the thunks have no unwind data, so this is for diagnosis only. */
+static u64 MS nt_trap_report(u64 site, u64 want, u64 got)
+{
+    fprintf(stderr, "[cbtrap] pid=%d tid=%ld call at win32k+%#llx changed rsi %#llx -> %#llx (restored)\n", (int)getpid(), (long)syscall(SYS_gettid), (unsigned long long)site, (unsigned long long)want, (unsigned long long)got);
+    return 0;
+}
+static void ntk_trap_install(u8 *w)
+{
+    static const u32 site[] = { 0x93d58, 0x93da5, 0x93daf, 0x93dd2, 0x93df5, 0x93e2a, 0x93e52, 0x93ef9, 0x93f03, 0x93f2f, 0x93f3a, 0x93f44, 0x93f5f,
+                                0x93fec, 0x93ff6, 0x9400f, 0x94033, 0x9406d, 0x94088, 0x9409a, 0x940a5, 0x940cb, 0x9411d, 0x9412f };
+    if (memcmp(w + 0x93ca0, "\x56\x57\x53\x48\x83\xec\x30\x48\x89\xce", 10)) { fprintf(stderr, "[cbtrap] different win32k build, not installed\n"); return; }
+    u8 *t = MAP_FAILED;   /* within rel32 of the calls */
+    for (long d = 0x400000; t == MAP_FAILED && d < 0x60000000l; d += 0x100000) {
+        void *h = (void *)(((uintptr_t)w + d) & ~0xfffful); t = mmap(h, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (t == MAP_FAILED) { h = (void *)(((uintptr_t)w - d) & ~0xfffful); t = mmap(h, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0); }
+    }
+    if (t == MAP_FAILED || llabs((long long)(t - w)) > 0x70000000ll) { fprintf(stderr, "[cbtrap] no memory near win32k\n"); return; }
+    u8 *p = t; int n = 0;
+#define B(...) do { const u8 b_[] = { __VA_ARGS__ }; memcpy(p, b_, sizeof b_); p += sizeof b_; } while (0)
+#define Q(v) do { u64 v_ = (u64)(v); memcpy(p, &v_, 8); p += 8; } while (0)
+    for (unsigned i = 0; i < sizeof site / sizeof *site; i++) {
+        u8 *c = w + site[i], *target; int len, ind = 0; i32 rel;
+        if (c[0] == 0xe8) { memcpy(&rel, c + 1, 4); target = c + 5 + rel; len = 5; }
+        else if (c[0] == 0xff && c[1] == 0x15) { memcpy(&rel, c + 2, 4); target = c + 6 + rel; len = 6; ind = 1; }
+        else continue;
+        u8 *th = p;
+        B(0x56, 0x48, 0x83, 0xec, 0x30);                                   /* push rsi; sub rsp,0x30 */
+        B(0x48, 0x8b, 0x44, 0x24, 0x60, 0x48, 0x89, 0x44, 0x24, 0x20);     /* pass on the 5th and 6th arguments */
+        B(0x48, 0x8b, 0x44, 0x24, 0x68, 0x48, 0x89, 0x44, 0x24, 0x28);
+        B(0x48, 0xb8); Q(target); if (ind) B(0x48, 0x8b, 0x00);            /* mov rax,target (through the import slot) */
+        B(0xff, 0xd0, 0x48, 0x83, 0xc4, 0x30);                             /* call rax; add rsp,0x30 */
+        B(0x48, 0x39, 0x34, 0x24, 0x74, 0x00); u8 *je = p;                 /* cmp [rsp],rsi; je ok */
+        B(0x50, 0x48, 0x83, 0xec, 0x28);                                   /* push rax; sub rsp,0x28 */
+        B(0x48, 0xb9); Q(site[i]);                                         /* rcx = site */
+        B(0x48, 0x8b, 0x54, 0x24, 0x30, 0x49, 0x89, 0xf0);                 /* rdx = wanted, r8 = got */
+        B(0x48, 0xb8); Q(nt_trap_report); B(0xff, 0xd0);
+        B(0x48, 0x83, 0xc4, 0x28, 0x58, 0x48, 0x8b, 0x34, 0x24);           /* add rsp,0x28; pop rax; mov rsi,[rsp] */
+        je[-1] = (u8)(p - je);
+        B(0x48, 0x83, 0xc4, 0x08, 0xc3);                                   /* add rsp,8; ret */
+        rel = (i32)(th - (c + 5));
+        uintptr_t pg = (uintptr_t)c & ~0xffful; mprotect((void *)pg, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC);
+        c[0] = 0xe8; memcpy(c + 1, &rel, 4); if (len == 6) c[5] = 0x90;
+        mprotect((void *)pg, 0x2000, PROT_READ | PROT_EXEC); n++;
+    }
+#undef B
+#undef Q
+    mprotect(t, 0x1000, PROT_READ | PROT_EXEC);
+    fprintf(stderr, "[cbtrap] installed on %d calls\n", n);
+}
 static int ntk_booted;
 static void ntk_boot(void)
 {
@@ -1944,6 +1996,7 @@ static void ntk_boot(void)
     }
     ntk_init_dbg(); w32k_img = ntk_load("win32k.sys", 1);
     if (!w32k_img) return;
+    if (getenv("NT_CBTRAP")) { u8 *w = NULL; for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, "win32k.sys")) w = kmods[i].base; if (w) ntk_trap_install(w); }
     if (ntk_attach) {   /* the same modules at the same addresses, and the registrations DriverEntry made in the first process */
         struct kreg *r = &kp_h->reg;
         for (int k = 0; k < r->nkm; k++) { int have = 0; for (int j = 0; j < nkmods; j++) if (!strcasecmp(kmods[j].name, r->km[k].name)) have = 1; if (!have) ntk_load(r->km[k].name, 0); }
