@@ -8,7 +8,7 @@
 #include <string.h>
 
 struct w32k_syms { unsigned sync_driver, enter_shared, enter_excl, leave, process_timers, graphics_check, master_timer,
-    gui_apps, mouse_dev, kbd_dev, pending_sys, pti_raw /* optional, 0 if absent */; };
+    gui_apps, mouse_dev, kbd_dev, pending_sys, pti_raw, cur_session /* optional, 0 if absent */; };
 
 struct w32k_sha { uint32_t h[8]; uint8_t block[64]; uint64_t len; };
 static void w32k_sha_block(struct w32k_sha *s)
@@ -56,11 +56,12 @@ static int w32k_sha_file(const char *path, char hex[65])
 /* 0, or -1 with the reason in err */
 static int w32k_syms_load(const char *syms_path, const char *win32k_path, struct w32k_syms *out, char *err, size_t errlen)
 {
-    enum { NSYMS = 12 };
+    enum { NSYMS = 13 };
     static const char *const names[NSYMS] = { "SynchronizeDriver", "UserEnterShared", "UserEnterExclusive", "UserLeave", "ProcessTimers", "co_IntGraphicsCheck", "MasterTimer",
-        "NrGuiAppsRunning", "ghMouseDevice", "ghKeyboardDevice", "gdwPendingSystemThreads", "ptiRawInput" };
+        "NrGuiAppsRunning", "ghMouseDevice", "ghKeyboardDevice", "gdwPendingSystemThreads", "ptiRawInput",
+        "UserGetCurrentSession" };
     unsigned *const slots[NSYMS] = { &out->sync_driver, &out->enter_shared, &out->enter_excl, &out->leave, &out->process_timers, &out->graphics_check, &out->master_timer,
-        &out->gui_apps, &out->mouse_dev, &out->kbd_dev, &out->pending_sys, &out->pti_raw };
+        &out->gui_apps, &out->mouse_dev, &out->kbd_dev, &out->pending_sys, &out->pti_raw, &out->cur_session };
     /* the first fix keeps what is installed in the tree; remaking it does not */
     char fix[2600]; snprintf(fix, sizeof fix, "To keep what is installed, rewrite it from the NekoNT source folder:\n"
         "  python3 tools/win32k_syms.py '%s' '%s'\n"

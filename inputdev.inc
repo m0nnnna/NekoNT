@@ -9,6 +9,7 @@ struct ntin { u32 type; i32 a, b, c; };
 #define IDEV_MOU 2
 #define IDEV_Q 512
 static int idev_on = -1;                       /* raw input thread mode (default on; NT_LEGACY_INPUT=1 -> old SendInput injection) */
+static int idev_opened;                        /* IDEV_KBD|IDEV_MOU once opened; ntk_rit_restart clears it */
 static int idev_w = 1024, idev_h = 768;          /* set from the NT screen size by ntk_screen_cfg (ntk.inc) */
 static u8 idev_kq[IDEV_Q][12], idev_mq[IDEV_Q][24]; static int idev_kh, idev_kt, idev_mh, idev_mt;
 struct idev_pend { int active; u8 *buf; u32 len; u64 *iosb; u8 *evt; };
@@ -28,7 +29,7 @@ static int idev_open(const char *n, u64 *ph, u64 iosb)
     u8 *fo = calloc(1, 0x100); *(u32 *)fo = 0x4B46494C; *(int *)(fo + 8) = dup(htab[i].fd);
     fo[0x98] = 0; fo[0x9a] = 6;                 /* FILE_OBJECT.Event: notification event, unsignalled */
     htab[i].base = fo; *ph = I2H(i); if (iosb) { ((u64 *)iosb)[0] = 0; ((u64 *)iosb)[1] = 1; }
-    if (trace) fprintf(stderr, "[idev] opened %s\n", n);
+    idev_opened |= k; if (trace) fprintf(stderr, "[idev] opened %s\n", n);
     return 1;
 }
 static void lp_tick(void); static void lp_rit(int kind);

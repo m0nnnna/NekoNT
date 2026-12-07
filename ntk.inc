@@ -600,6 +600,9 @@ K(KeSetEvent)(u8 *ev, i32 inc, u8 wait) { u32 p = *(u32 *)(ev + 4); *(u32 *)(ev 
 K(KeClearEvent)(u8 *ev) { *(u32 *)(ev + 4) = 0; return 0; }
 K(KeReadStateEvent)(u8 *ev) { return *(u32 *)(ev + 4); }
 K(KePulseEvent)(u8 *ev, i32 inc, u8 wait) { return *(u32 *)(ev + 4); }
+/* No system shutdown here: an event that is never set. LiberNT's raw input thread waits on it and leaves its loop when it is signalled; a
+   stub that left *ev alone handed it stack garbage, which ntk_sig counts as signalled for most bytes, so the thread could return at once. */
+K(PoRequestShutdownEvent)(void **ev) { static u8 never[24]; k_KeInitializeEvent(never, 0, 0); if (ev) *ev = never; return 0; }
 static int ntk_sig(u8 *o) { return (o[0] == 0 || o[0] == 1 || o[0] == 8 || o[0] == 9) ? *(u32 *)(o + 4) != 0 : 1; }
 static void ntk_consume(u8 *o) { if (o[0] == 1 || o[0] == 9 || o[0] == 8) *(u32 *)(o + 4) = 0; }
 /* set while the main thread is inside a message-retrieval service; a kernel wait made there is the idle message wait (win32k's locks do not come through here) */
@@ -1174,10 +1177,14 @@ static void ntk_presenter_check(void)
     /* win32k's raw input thread lived there too. Host input keeps going to the class devices (queued meanwhile) and a new raw input thread is
        started here once the reaper has cleaned up after that process (ntk_rit_restart); without the names it needs, through NtUserSendInput. */
     if (!idev_enabled()) return;
-    if (ntk_syms.mouse_dev && ntk_syms.kbd_dev && ntk_syms.pending_sys && ntk_syms.pti_raw && ntk_callouts && !wow64 /* its user32 is called from a host thread */) { ntk_rit_dead = old; ntk_rit_since = n; return; }
+    /* ReactOS-style win32k: gdwPendingSystemThreads and the device handles; LiberNT: the session's PendingSystemThreads (its Start
+       functions make fresh device tables) */
+    int names = ntk_syms.pti_raw && ((ntk_syms.pending_sys && ntk_syms.mouse_dev && ntk_syms.kbd_dev) || ntk_syms.cur_session);
+    if (names && ntk_callouts && !wow64 /* its user32 is called from a host thread */) { ntk_rit_dead = old; ntk_rit_since = n; return; }
     idev_on = 0;
-    fprintf(stderr, "[session %d] win32k.syms lacks ghMouseDevice/ghKeyboardDevice/gdwPendingSystemThreads/ptiRawInput: raw input (WM_INPUT, mouse-look) is off "
-        "from here. Rewrite it with tools/win32k_syms.py\n", (int)getpid());
+    fprintf(stderr, "[session %d] %s: raw input (WM_INPUT, mouse-look) is off from here%s\n", (int)getpid(),
+        !names ? "win32k.syms lacks ptiRawInput and UserGetCurrentSession (or gdwPendingSystemThreads/ghMouseDevice/ghKeyboardDevice)" : "no raw input thread for a WoW64 process",
+        !names ? ". Rewrite it with tools/win32k_syms.py" : "");
 }
 static void ntk_viewer_maybe(void)
 {
@@ -1657,7 +1664,7 @@ static const struct kfn kfns[] = {
     { "PsGetProcessWow64Process", (void *)k_PsGetProcessWow64Process }, { "PsGetCurrentProcessWow64Process", (void *)k_PsGetProcessWow64Process }, KF(PsGetProcessPeb32),
     { "PsIsSystemProcess", (void *)k_Nop }, { "PsIsSystemThread", (void *)k_Nop }, { "PsIsThreadTerminating", (void *)k_Nop },
     { "PsGetProcessExitProcessCalled", (void *)k_Nop }, { "InbvDiscardBootScreen", (void *)k_Nop }, { "InbvNotifyDisplayOwnershipLost", (void *)k_Nop },
-    { "PoRegisterPowerSettingCallback", (void *)k_Nop }, { "PoUnregisterPowerSettingCallback", (void *)k_Nop }, { "PoRequestShutdownEvent", (void *)k_Nop },
+    { "PoRegisterPowerSettingCallback", (void *)k_Nop }, { "PoUnregisterPowerSettingCallback", (void *)k_Nop }, { "PoRequestShutdownEvent", (void *)k_PoRequestShutdownEvent },
     { "PsDereferencePrimaryToken", (void *)k_Nop }, { "ObAssignSecurity", (void *)k_Nop }, { "PsGetProcessJob", (void *)k_Nop },
     { "PsGetJobUIRestrictionsClass", (void *)k_Nop }, { "PsGetProcessMitigationPolicyFlags", (void *)k_Nop }, { "PsGetThreadFreezeCount", (void *)k_Nop },
     { "PsGetProcessSessionIdEx", (void *)k_PsGetProcessSessionId }, { "PsGetProcessSequenceNumber", (void *)k_Nop }, { "PsGetProcessCreateTimeQuadPart", (void *)k_Nop },
@@ -2220,12 +2227,13 @@ static void ntk_reap_dead_processes(void)
     }
 }
 /* Session: the presenter died, and win32k's raw input thread with it; its globals still name that thread's THREADINFO and that process's
-   device handles (RawInputThreadMain only opens a device while its handle is NULL). Once the reaper has run the dead threads' exit callouts
-   (which free the old THREADINFO and its TMRF_RIT timers), clear them and ask for a new raw input thread, the way UserCreateSystemThread
-   does, in this process. If it is not reading both devices a few seconds later, host input falls back to NtUserSendInput. */
+   device handles (ReactOS-style RawInputThreadMain only opens a device while its handle is NULL; LiberNT's input Start functions replace
+   their tables). Once the reaper has run the dead threads' exit callouts (which free the old THREADINFO and its TMRF_RIT timers), clear
+   them and ask for a new raw input thread, the way UserCreateSystemThread does, in this process: the ST_RIT bit goes into
+   gdwPendingSystemThreads, or into this process's USER_SESSION.PendingSystemThreads (LiberNT session.h, offset 0x20). If it is not reading both devices a few seconds later, host input falls back to NtUserSendInput. */
 static void ntk_rit_restart(void)
 {
-    static int stage; struct kreg *r = &kp_h->reg;
+    static int stage; static u32 *pending; struct kreg *r = &kp_h->reg;
     if (!ntk_rit_dead || kp_fd < 0 || !kp_h || !ntk_is_main_thread() || ntk_cbdepth) return;
     i64 n = ntk_now100();
     u8 *w = NULL; for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, "win32k.sys")) w = kmods[i].base;
@@ -2236,24 +2244,32 @@ static void ntk_rit_restart(void)
         else {
             void MS (*enter_excl)(void) = (void *)(w + ntk_syms.enter_excl), MS (*leave)(void) = (void *)(w + ntk_syms.leave);
             enter_excl();
-            *(u64 *)(w + ntk_syms.mouse_dev) = 0; *(u64 *)(w + ntk_syms.kbd_dev) = 0; *(u64 *)(w + ntk_syms.pti_raw) = 0;
-            *(u32 *)(w + ntk_syms.pending_sys) |= 1 /* ST_RIT */;
+            if (ntk_syms.pending_sys) pending = (u32 *)(w + ntk_syms.pending_sys);
+            else { u64 MS (*cur)(void) = (void *)(w + ntk_syms.cur_session); u8 *ses = (u8 *)cur(); pending = ses ? (u32 *)(ses + 0x20) /* USER_SESSION.PendingSystemThreads */ : NULL; }
+            if (pending) {
+                if (ntk_syms.mouse_dev) *(u64 *)(w + ntk_syms.mouse_dev) = 0;
+                if (ntk_syms.kbd_dev) *(u64 *)(w + ntk_syms.kbd_dev) = 0;
+                *(u64 *)(w + ntk_syms.pti_raw) = 0; *pending |= 1 /* ST_RIT */; idev_opened = 0;
+            }
             leave();
-            ntk_spawn_thread("rit", ntk_csrss_user_thread);
-            stage = 1; ntk_rit_since = n;
-            fprintf(stderr, "[session %d] starting a raw input thread here\n", (int)getpid());
-            return;
+            if (!pending) why = "win32k has no USER session for this process";
+            else {
+                ntk_spawn_thread("rit", ntk_csrss_user_thread);
+                stage = 1; ntk_rit_since = n;
+                fprintf(stderr, "[session %d] starting a raw input thread here\n", (int)getpid());
+                return;
+            }
         }
     }
     if (!why) {
-        if (*(u64 *)(w + ntk_syms.pti_raw) && *(u64 *)(w + ntk_syms.mouse_dev) && *(u64 *)(w + ntk_syms.kbd_dev)) {
+        if (*(u64 *)(w + ntk_syms.pti_raw) && idev_opened == (IDEV_KBD | IDEV_MOU)) {
             fprintf(stderr, "[session %d] raw input thread running\n", (int)getpid());
             ntk_rit_dead = 0; stage = 0; return;
         }
         if (n - ntk_rit_since < 50000000) return;
         why = "the new raw input thread did not open the input devices";
     }
-    if (w && stage == 1) { u32 *p = (u32 *)(w + ntk_syms.pending_sys); __atomic_and_fetch(p, ~1u, __ATOMIC_SEQ_CST); }   /* a thread that never got there */
+    if (stage == 1 && pending) __atomic_and_fetch(pending, ~1u, __ATOMIC_SEQ_CST);   /* a thread that never got there */
     idev_on = 0; ntk_rit_dead = 0; stage = 0;
     fprintf(stderr, "[session %d] %s: raw input (WM_INPUT, mouse-look) is off, host input goes through NtUserSendInput\n", (int)getpid(), why);
 }

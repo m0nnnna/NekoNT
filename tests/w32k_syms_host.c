@@ -35,6 +35,9 @@ int main(int argc, char **argv)
     CHECK(load(&s) == 0);
     CHECK(s.sync_driver == 0xfbc30 && s.enter_shared == 0x905a0 && s.enter_excl == 0x90100);
     CHECK(s.leave == 0x90290 && s.process_timers == 0xa4cd0 && s.master_timer == 0x23b8f8 && s.graphics_check == 0x5d250);
+    CHECK(!s.pti_raw && !s.cur_session && !s.pending_sys);
+    { char b[1000]; snprintf(b, sizeof b, "%sptiRawInput 0x266a10\nUserGetCurrentSession 0xaf110\n", GOOD); put_syms(ABC, b); }
+    CHECK(load(&s) == 0); CHECK(s.pti_raw == 0x266a10 && s.cur_session == 0xaf110 && !s.mouse_dev && !s.pending_sys);
 
     /* a file longer than one read buffer, hashed by the system's sha256sum; also every length around the SHA-256 padding boundary */
     static unsigned char big[200003];
