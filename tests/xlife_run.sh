@@ -1,6 +1,6 @@
 #!/bin/sh
 # Session lifecycle: (1) the process that brought win32k up exits while a second one is running; (2) a second process exits while the first one goes
-# on. Needs MinGW-w64.
+# on; (3) the process holding win32k's raw input thread exits and the one taking over must start its own. Needs MinGW-w64.
 # usage: tests/xlife_run.sh <ntlayer> <sysroot>
 [ $# = 2 ] || { sed -n 2,4p "$0"; exit 2; }
 NT=$1; ROOT=$2; fail=0
@@ -20,6 +20,12 @@ run 'C:\xlife.exe' K
 if grep -q 'K OK' "$ROOT/c/xlife_k.txt" 2>/dev/null; then echo "PASS xlife killed process's window is removed"; else echo "FAIL xlife killed process's window is removed: $(tr -d '\r' < "$ROOT/c/xlife_k.txt" 2>/dev/null | tr '\n' '|')"; fail=1; fi
 run 'C:\xlife.exe' S
 if grep -q 'S OK' "$ROOT/c/xlife_s.txt" 2>/dev/null; then echo "PASS xlife killing busy processes"; else echo "FAIL xlife killing busy processes: $(tr -d '\r' < "$ROOT/c/xlife_s.txt" 2>/dev/null | tail -2 | tr '\n' '|')"; fail=1; fi
+# input injected into whichever process presents (times count from its own first poll): Q presents by then
+printf '5000 1 300 250 0\n5300 1 400 300 0\n5600 3 30 0 0\n5700 3 30 2 0\n6000 1 500 350 0\n6300 3 30 0 0\n6400 3 30 2 0\n' > "$d/inj.txt"
+NT_INJECT_SCRIPT="$d/inj.txt" run 'C:\xlife.exe' R
+i=0; while [ ! -f "$ROOT/c/xlife_q.txt" ] && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+if grep -q 'Q OK' "$ROOT/c/xlife_q.txt" 2>/dev/null; then echo "PASS xlife raw input after the presenter exited"; else echo "FAIL xlife raw input after the presenter exited: $(tr -d '\r' < "$ROOT/c/xlife_q.txt" 2>/dev/null | tr '\n' '|')"; fail=1; fi
+if grep -q 'raw input thread running' "$d/run.log"; then echo "PASS xlife raw input thread restarted"; else echo "FAIL xlife raw input thread restarted: $(grep 'raw input' "$d/run.log" | tail -1)"; fail=1; fi
 rm -f "$ROOT"/c/xlife_*.txt "$ROOT/c/xlife.exe"
 rm -r "$d"
 exit $fail

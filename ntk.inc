@@ -53,6 +53,7 @@ static int ntk_mouse_x, ntk_mouse_y;
 static void ntk_viewer_maybe(void);
 static void ntk_presenter_check(void);
 static void ntk_reap_dead_processes(void);
+static void ntk_rit_restart(void); static int ntk_rit_dead; static i64 ntk_rit_since;   /* session: the presenter that died with the raw input thread (pid), and since when */
 static int lp_state; static void lp_after_sync(i64 t1, i64 t2);
 static int ntk_in_timers, ntk_present_ok; static int ntk_booted; static int ntk_input_fd = -1;
 static u64 ntk_call(const char *name, int nargs, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
@@ -137,9 +138,9 @@ static void ntk_master_timer(void)
 static void ntk_timers_poll(void)
 {
     if (ntk_in_timers) return;
-    if (ntk_present_ok && idev_enabled()) { ntk_in_timers = 1; ntk_inject_script(idev_feed); idev_poll(ntk_input_fd); ntk_in_timers = 0; }
+    if (ntk_present_ok && idev_enabled()) { ntk_in_timers = 1; ntk_inject_script(idev_feed); idev_poll(ntk_input_fd); if (ntk_rit_dead) ntk_master_timer(); ntk_in_timers = 0; }
     else if (ntk_present_ok) { ntk_in_timers = 1; ntk_input_pump(); ntk_master_timer(); ntk_in_timers = 0; }
-    { static i64 last; i64 n = ntk_now100(); if (ntk_present_ok && n - last > 160000) { last = n; ntk_in_timers = 1; ntk_sync_drain(); ntk_in_timers = 0; ntk_presenter_check(); ntk_viewer_maybe(); ntk_in_timers = 1; ntk_reap_dead_processes(); ntk_in_timers = 0; } }
+    { static i64 last; i64 n = ntk_now100(); if (ntk_present_ok && n - last > 160000) { last = n; ntk_in_timers = 1; ntk_sync_drain(); ntk_in_timers = 0; ntk_presenter_check(); ntk_viewer_maybe(); ntk_in_timers = 1; ntk_reap_dead_processes(); ntk_in_timers = 0; ntk_rit_restart(); } }
     ntk_in_timers = 1; i64 now = ntk_now100();
     for (int i = 0; i < 128; i++) if (ntk_timers[i].active && ntk_timers[i].deadline <= now) {
         struct ktimer_ent e = ntk_timers[i]; ntk_timers[i].active = 0;
@@ -1169,8 +1170,14 @@ static void ntk_presenter_check(void)
     if (!__atomic_compare_exchange_n(&kp_h->reg.presenter, &old, (int)getpid(), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     u32 *wl = (u32 *)(ntk_fb + NTK_WL_OFF); if (wl[1] & 1) wl[1]++;   /* it died while writing the list */
     ntk_attach = 0; ntk_viewer_up = 0;
-    idev_on = 0;   /* win32k's raw input thread lived in the first process: inject through NtUserSendInput from here instead */
     fprintf(stderr, "[session %d] process %d is gone, presenting the session from here\n", (int)getpid(), old);
+    /* win32k's raw input thread lived there too. Host input keeps going to the class devices (queued meanwhile) and a new raw input thread is
+       started here once the reaper has cleaned up after that process (ntk_rit_restart); without the names it needs, through NtUserSendInput. */
+    if (!idev_enabled()) return;
+    if (ntk_syms.mouse_dev && ntk_syms.kbd_dev && ntk_syms.pending_sys && ntk_syms.pti_raw && ntk_callouts && !wow64 /* its user32 is called from a host thread */) { ntk_rit_dead = old; ntk_rit_since = n; return; }
+    idev_on = 0;
+    fprintf(stderr, "[session %d] win32k.syms lacks ghMouseDevice/ghKeyboardDevice/gdwPendingSystemThreads/ptiRawInput: raw input (WM_INPUT, mouse-look) is off "
+        "from here. Rewrite it with tools/win32k_syms.py\n", (int)getpid());
 }
 static void ntk_viewer_maybe(void)
 {
@@ -1448,7 +1455,9 @@ static u8 *ntk_user32_base(void) { for (int i = 0; i < nmods; i++) if (!strcasec
 static void ntk_csrss_user_thread(void)
 {
     void **co = (void **)ntk_callouts; NTSTATUS MS (*tc)(void *, u32) = co ? co[1] : NULL;
-    if (tc) { NTSTATUS st = tc(ntk_ethread, 0); if (trace) fprintf(stderr, "[ntk] csrss thread callout -> %#x (w32thread=%#lx)\n", (u32)st, ntk_w32_thread); }
+    /* "rit": a raw input thread started again in a process that is not CSRSS (ntk_rit_restart). Its thread callout makes a user callback
+       (ClientThreadSetup), which needs the user frame of a system call: it gets the callout at its first win32k call instead (ntk_syscall). */
+    if (tc && strcmp(ntk_tls_me->name, "rit")) { NTSTATUS st = tc(ntk_ethread, 0); if (trace) fprintf(stderr, "[ntk] csrss thread callout -> %#x (w32thread=%#lx)\n", (u32)st, ntk_w32_thread); }
     /* WoW64: the process user32 is 32-bit and cannot be called from host (64-bit) code; do what CreateSystemThreads does */
     if (wow64) { ntk_call("NtUserCallOneParam", 2, 1, 0x22 /* ONEPARAM_ROUTINE_CREATESYSTEMTHREADS */, 0, 0, 0, 0); return; }
     u8 *u32b = ntk_user32_base(); void *cst = u32b ? find_export(u32b, "CreateSystemThreads") : NULL;
@@ -2210,6 +2219,44 @@ static void ntk_reap_dead_processes(void)
         fprintf(stderr, "[session %d] cleaned up after process %d (%d threads)\n", (int)getpid(), upid, nt);
     }
 }
+/* Session: the presenter died, and win32k's raw input thread with it; its globals still name that thread's THREADINFO and that process's
+   device handles (RawInputThreadMain only opens a device while its handle is NULL). Once the reaper has run the dead threads' exit callouts
+   (which free the old THREADINFO and its TMRF_RIT timers), clear them and ask for a new raw input thread, the way UserCreateSystemThread
+   does, in this process. If it is not reading both devices a few seconds later, host input falls back to NtUserSendInput. */
+static void ntk_rit_restart(void)
+{
+    static int stage; struct kreg *r = &kp_h->reg;
+    if (!ntk_rit_dead || kp_fd < 0 || !kp_h || !ntk_is_main_thread() || ntk_cbdepth) return;
+    i64 n = ntk_now100();
+    u8 *w = NULL; for (int i = 0; i < nkmods; i++) if (!strcasecmp(kmods[i].name, "win32k.sys")) w = kmods[i].base;
+    const char *why = !w ? "win32k.sys is not loaded" : NULL;
+    if (!why && stage == 0) {
+        int reaped = 1; for (int i = 0; i < r->nproc; i++) if (r->proc[i].ep && r->proc[i].upid == ntk_rit_dead) reaped = 0;
+        if (!reaped) { if (n - ntk_rit_since < 100000000) return; why = "the old presenter was not cleaned up after"; }
+        else {
+            void MS (*enter_excl)(void) = (void *)(w + ntk_syms.enter_excl), MS (*leave)(void) = (void *)(w + ntk_syms.leave);
+            enter_excl();
+            *(u64 *)(w + ntk_syms.mouse_dev) = 0; *(u64 *)(w + ntk_syms.kbd_dev) = 0; *(u64 *)(w + ntk_syms.pti_raw) = 0;
+            *(u32 *)(w + ntk_syms.pending_sys) |= 1 /* ST_RIT */;
+            leave();
+            ntk_spawn_thread("rit", ntk_csrss_user_thread);
+            stage = 1; ntk_rit_since = n;
+            fprintf(stderr, "[session %d] starting a raw input thread here\n", (int)getpid());
+            return;
+        }
+    }
+    if (!why) {
+        if (*(u64 *)(w + ntk_syms.pti_raw) && *(u64 *)(w + ntk_syms.mouse_dev) && *(u64 *)(w + ntk_syms.kbd_dev)) {
+            fprintf(stderr, "[session %d] raw input thread running\n", (int)getpid());
+            ntk_rit_dead = 0; stage = 0; return;
+        }
+        if (n - ntk_rit_since < 50000000) return;
+        why = "the new raw input thread did not open the input devices";
+    }
+    if (w && stage == 1) { u32 *p = (u32 *)(w + ntk_syms.pending_sys); __atomic_and_fetch(p, ~1u, __ATOMIC_SEQ_CST); }   /* a thread that never got there */
+    idev_on = 0; ntk_rit_dead = 0; stage = 0;
+    fprintf(stderr, "[session %d] %s: raw input (WM_INPUT, mouse-look) is off, host input goes through NtUserSendInput\n", (int)getpid(), why);
+}
 static void ntk_w32_process_exit(void)
 {
     if (kp_fd < 0 || !ntk_callouts || !ntk_session_done || ntk_exiting) return;
@@ -2224,9 +2271,9 @@ static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
     if (!ntk_booted) ntk_boot();
     if (ntk_booted < 0 || !ntk_ssdt) return (NTSTATUS)0xC000001C;
     /* an NT user thread other than the first one makes its first win32k call: give it a win32k THREADINFO like PsW32ThreadCallout would at thread creation */
-    if (ntk_callouts && ntk_tls_me && !ntk_w32_thread && !ntk_is_main_thread() && !strcmp(ntk_tls_me->name, "user")) {
+    if (ntk_callouts && ntk_tls_me && !ntk_w32_thread && !ntk_is_main_thread() && (!strcmp(ntk_tls_me->name, "user") || !strcmp(ntk_tls_me->name, "rit"))) {
         void **co = (void **)ntk_callouts; NTSTATUS MS (*tc)(void *, u32) = co[1]; if (tc) { NTSTATUS st = tc(ntk_ethread, 0); if (trace) fprintf(stderr, "[ntk] thread callout for user thread -> %#x (w32thread=%#lx)\n", (u32)st, ntk_w32_thread); }
-        if (ntk_hdesk) { u64 ok = ntk_call("NtUserSetThreadDesktop", 1, ntk_hdesk, 0, 0, 0, 0, 0); if (trace) fprintf(stderr, "[ntk] user thread attached to the desktop -> %#lx\n", ok); } }
+        if (ntk_hdesk && strcmp(ntk_tls_me->name, "rit")) { u64 ok = ntk_call("NtUserSetThreadDesktop", 1, ntk_hdesk, 0, 0, 0, 0, 0); if (trace) fprintf(stderr, "[ntk] user thread attached to the desktop -> %#lx\n", ok); } }
     u32 idx = id - 0x1000; if (idx >= ntk_ssdt_limit) return (NTSTATUS)0xC000001C;
     kfn16 f = (kfn16)ntk_ssdt[idx];
     if (!ntk_app_draws && id < 8192 && sysnames[id] && (!strcmp(sysnames[id], "NtUserCreateWindowEx") || !strcmp(sysnames[id], "NtUserGetDC") ||

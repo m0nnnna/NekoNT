@@ -7,7 +7,7 @@ import hashlib, lzma, os, struct, sys
 
 NAMES = ('SynchronizeDriver', 'UserEnterShared', 'UserEnterExclusive', 'UserLeave', 'ProcessTimers', 'co_IntGraphicsCheck', 'MasterTimer')
 # written when the file has them; ntlayer starts without
-OPTIONAL = ('NrGuiAppsRunning',)
+OPTIONAL = ('NrGuiAppsRunning', 'ghMouseDevice', 'ghKeyboardDevice', 'gdwPendingSystemThreads', 'ptiRawInput')
 
 
 class SymsError(Exception):

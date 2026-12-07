@@ -7,7 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-struct w32k_syms { unsigned sync_driver, enter_shared, enter_excl, leave, process_timers, graphics_check, master_timer, gui_apps /* optional, 0 if absent */; };
+struct w32k_syms { unsigned sync_driver, enter_shared, enter_excl, leave, process_timers, graphics_check, master_timer,
+    gui_apps, mouse_dev, kbd_dev, pending_sys, pti_raw /* optional, 0 if absent */; };
 
 struct w32k_sha { uint32_t h[8]; uint8_t block[64]; uint64_t len; };
 static void w32k_sha_block(struct w32k_sha *s)
@@ -55,21 +56,24 @@ static int w32k_sha_file(const char *path, char hex[65])
 /* 0, or -1 with the reason in err */
 static int w32k_syms_load(const char *syms_path, const char *win32k_path, struct w32k_syms *out, char *err, size_t errlen)
 {
-    static const char *const names[8] = { "SynchronizeDriver", "UserEnterShared", "UserEnterExclusive", "UserLeave", "ProcessTimers", "co_IntGraphicsCheck", "MasterTimer", "NrGuiAppsRunning" };
-    unsigned *const slots[8] = { &out->sync_driver, &out->enter_shared, &out->enter_excl, &out->leave, &out->process_timers, &out->graphics_check, &out->master_timer, &out->gui_apps };
+    enum { NSYMS = 12 };
+    static const char *const names[NSYMS] = { "SynchronizeDriver", "UserEnterShared", "UserEnterExclusive", "UserLeave", "ProcessTimers", "co_IntGraphicsCheck", "MasterTimer",
+        "NrGuiAppsRunning", "ghMouseDevice", "ghKeyboardDevice", "gdwPendingSystemThreads", "ptiRawInput" };
+    unsigned *const slots[NSYMS] = { &out->sync_driver, &out->enter_shared, &out->enter_excl, &out->leave, &out->process_timers, &out->graphics_check, &out->master_timer,
+        &out->gui_apps, &out->mouse_dev, &out->kbd_dev, &out->pending_sys, &out->pti_raw };
     /* the first fix keeps what is installed in the tree; remaking it does not */
     char fix[2600]; snprintf(fix, sizeof fix, "To keep what is installed, rewrite it from the NekoNT source folder:\n"
         "  python3 tools/win32k_syms.py '%s' '%s'\n"
         "or make the tree again with mksysroot.py (./build.sh --fresh-sysroot ERASES sysroot/c)", win32k_path, syms_path);
     char want[65] = "", have[65], line[256];
-    for (int i = 0; i < 8; i++) *slots[i] = 0;
+    for (int i = 0; i < NSYMS; i++) *slots[i] = 0;
     FILE *f = fopen(syms_path, "r");
     if (!f) { snprintf(err, errlen, "cannot read %s (%s). %s", syms_path, strerror(errno), fix); return -1; }
     while (fgets(line, sizeof line, f)) {
         char *val = strchr(line, ' '); if (!val) continue;
         *val++ = 0; val[strcspn(val, "\r\n")] = 0;
         if (!strcmp(line, "sha256")) { if (strlen(val) == 64) memcpy(want, val, 65); continue; }
-        for (int i = 0; i < 8; i++) if (!strcmp(line, names[i])) {
+        for (int i = 0; i < NSYMS; i++) if (!strcmp(line, names[i])) {
             char *end = val; unsigned long long a = !strncmp(val, "0x", 2) ? strtoull(val, &end, 16) : 0;
             *slots[i] = (*end || a > 0xffffffffull) ? 0 : (unsigned)a;
         }
