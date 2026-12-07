@@ -378,6 +378,15 @@ static struct klk *ntk_lk(u64 a)
 }
 static int ntk_nolocks = -1;
 static __thread u64 ntk_waitlk; static __thread int ntk_waitlk_sh;   /* the klock this thread is blocked on, for the SIGUSR2 dump */
+/* the locks taken while cleaning up after a dead process (ntk_reap_jb set): a failure in there releases them, or the next acquirer would wait
+   on this live process forever */
+static __thread struct { u64 a; int mode; } ntk_reap_held[64]; static __thread int ntk_reap_nheld;
+static void ntk_reap_note(u64 a, int mode) { if (ntk_reap_jb && ntk_reap_nheld < 64) { ntk_reap_held[ntk_reap_nheld].a = a; ntk_reap_held[ntk_reap_nheld++].mode = mode; } }
+static void ntk_reap_unnote(u64 a, int mode)
+{
+    if (!ntk_reap_jb) return;
+    for (int i = ntk_reap_nheld - 1; i >= 0; i--) if (ntk_reap_held[i].a == a && (!mode || ntk_reap_held[i].mode == mode)) { ntk_reap_held[i] = ntk_reap_held[--ntk_reap_nheld]; return; }
+}
 static int ntk_lock_x(u64 a, int wait)
 {
     if (ntk_nolocks < 0) ntk_nolocks = getenv("NT_NOLOCKS") != NULL; if (ntk_nolocks) return 1;
@@ -386,7 +395,7 @@ static int ntk_lock_x(u64 a, int wait)
         ntk_kl_acq(); struct klk *l = ntk_lk(a);
         if (ntk_tok_dead(l->owner)) { ntk_unstick_gdi_object(l->addr, (int)(l->owner >> 32)); l->owner = 0; l->excl = 0; }
         int held = ntk_sharers(l); if (held) { ntk_drop_dead_sharers(l); held = ntk_sharers(l); }
-        if ((!l->owner || l->owner == me) && !held) { l->owner = me; l->excl++; ntk_kl_rel(); return 1; }
+        if ((!l->owner || l->owner == me) && !held) { l->owner = me; l->excl++; ntk_kl_rel(); ntk_reap_note(a, 1); return 1; }
         ntk_kl_rel();
         if (!wait) return 0;
         ntk_watch_reset(); ntk_watch(l); ntk_waitlk = a; ntk_waitlk_sh = 0; ntk_sleep(4000); ntk_waitlk = 0;
@@ -401,7 +410,7 @@ static int ntk_lock_s(u64 a, int wait)
         if (ntk_tok_dead(l->owner)) { ntk_unstick_gdi_object(l->addr, (int)(l->owner >> 32)); l->owner = 0; l->excl = 0; }
         if (!l->owner || l->owner == me) {
             int i = 0; while (i < KL_NSH && l->sh[i]) i++;
-            if (i < KL_NSH) { l->sh[i] = (int)getpid(); ntk_kl_rel(); return 1; }
+            if (i < KL_NSH) { l->sh[i] = (int)getpid(); ntk_kl_rel(); ntk_reap_note(a, 2); return 1; }
             ntk_drop_dead_sharers(l);   /* every slot taken: wait for one */
         }
         ntk_kl_rel();
@@ -412,6 +421,7 @@ static int ntk_lock_s(u64 a, int wait)
 static void ntk_unlock(u64 a, int mode)
 {
     if (ntk_nolocks) return;
+    ntk_reap_unnote(a, mode);
     u64 me = ntk_tok(); ntk_kl_acq(); struct klk *l = ntk_lk(a); int kick = 0;
     if (mode == 1 || (mode == 0 && l->owner == me && l->excl > 0)) { if (l->excl > 0) { l->excl--; if (!l->excl) { l->owner = 0; kick = 1; } } }
     else for (int i = 0; i < KL_NSH; i++) if (l->sh[i] == (int)getpid()) { l->sh[i] = 0; kick = !ntk_sharers(l); break; }
@@ -630,8 +640,8 @@ K(KeWaitForMultipleObjects)(u32 n, u8 **objs, u32 type, u32 r, u32 m, u8 a, i64p
 K(KeDelayExecutionThread)(u32 m, u8 a, i64p iv) { if (iv && *iv < 0) { u64 us = (u64)(-*iv) / 10; if (us > 2000000) us = 2000000; if (ntk_nthreads > 1) { struct timespec a0, a1; clock_gettime(CLOCK_MONOTONIC, &a0); for (;;) { clock_gettime(CLOCK_MONOTONIC, &a1); u64 el = (u64)((a1.tv_sec - a0.tv_sec) * 1000000 + (a1.tv_nsec - a0.tv_nsec) / 1000); if (el >= us) break; ntk_watch_reset(); ntk_sleep((i64)(us - el)); } } else usleep(us); } else ntk_yield(); return 0; }
 K(KeQueryPerformanceCounter)(i64p freq) { if (freq) *freq = 10000000; return qpc_now(); }
 K(KeQueryTimeIncrement)(void) { return 156250; }
-K(KeBugCheckEx)(u32 code, u64 a, u64 b, u64 c, u64 d) { sud_selector = ALLOW; fprintf(stderr, "[ntk] KeBugCheckEx %#x (%#lx,%#lx,%#lx,%#lx)\n", code, a, b, c, d); _exit(94); }
-K(KeBugCheck)(u32 code) { sud_selector = ALLOW; fprintf(stderr, "[ntk] KeBugCheck %#x\n", code); _exit(94); }
+K(KeBugCheckEx)(u32 code, u64 a, u64 b, u64 c, u64 d) { sud_selector = ALLOW; fprintf(stderr, "[ntk] KeBugCheckEx %#x (%#lx,%#lx,%#lx,%#lx)\n", code, a, b, c, d); if (ntk_reap_jb) siglongjmp(*ntk_reap_jb, 2); _exit(94); }
+K(KeBugCheck)(u32 code) { sud_selector = ALLOW; fprintf(stderr, "[ntk] KeBugCheck %#x\n", code); if (ntk_reap_jb) siglongjmp(*ntk_reap_jb, 2); _exit(94); }
 K(KeAddSystemServiceTable)(u64 *base, u32 *cnt, u32 limit, u8 *num, u32 idx) { ntk_ssdt = base; ntk_ssdt_limit = limit; ntk_sspt = num; fprintf(stderr, "[ntk] KeAddSystemServiceTable base=%p limit=%u index=%u\n", base, limit, idx); return 1; }
 K(PsEstablishWin32Callouts)(void *c) { static u8 copy[0x100]; memcpy(copy, c, 0x88); ntk_callouts = copy; return 0; }
 K(MmPageEntireDriver)(u64 addr) { return (u64)w32k_img; }
@@ -646,7 +656,11 @@ K(PsGetCurrentProcessWin32Process)(void) { return ntk_w32_process; }
 K(PsGetCurrentThreadWin32Thread)(void) { return ntk_w32_thread; }
 K(PsGetProcessWin32Process)(void *p) { if (kp_fd >= 0 && p && (u8 *)p != ntk_eprocess) return *(u64 *)((u8 *)p + ET_W32); return ntk_w32_process; }
 K(PsGetThreadWin32Thread)(void *t) { struct nthread *n = NULL; if (t && t != ntk_ethread) { if (ut_ntid_by_ethread(t, &n) && n) return n->w32thread; } return ntk_w32_thread; }
-K(PsSetProcessWin32Process)(void *p, u64 w, u64 prev) { if (kp_fd >= 0 && p) *(u64 *)((u8 *)p + ET_W32) = w; if (!p || (u8 *)p == ntk_eprocess) ntk_w32_process = w; return 0; }
+/* NT_TEST_KILL_IN_EXIT (tests/xlife): the process is killed inside its own exit callout, after win32k has torn its PROCESSINFO down but before
+   the EPROCESS lets go of it, the way TerminateProcess catches a CEF process that is already exiting */
+static __thread int ntk_exiting;   /* this thread is in its win32k exit callout */
+K(PsSetProcessWin32Process)(void *p, u64 w, u64 prev) { if (!w && p && (u8 *)p == ntk_eprocess && ntk_exiting && !ntk_reaping && getenv("NT_TEST_KILL_IN_EXIT")) { sud_selector = ALLOW; raise(SIGKILL); }
+    if (kp_fd >= 0 && p) *(u64 *)((u8 *)p + ET_W32) = w; if (!p || (u8 *)p == ntk_eprocess) ntk_w32_process = w; return 0; }
 K(PsSetThreadWin32Thread)(void *t, u64 w, u64 prev) { ntk_w32_thread = w; if (t) *(u64 *)((u8 *)t + 0x1c8) = w; return 0; }
 K(IoGetCurrentProcess)(void) { return (u64)ntk_eprocess; }
 K(PsGetThreadProcess)(void *t) { return kp_fd >= 0 && t && *(u64 *)((u8 *)t + ET_EPROC) ? *(u64 *)((u8 *)t + ET_EPROC) : (u64)ntk_eprocess; }
@@ -1512,7 +1526,6 @@ static NTSTATUS ntk_cb_return(u64 res, u64 len, NTSTATUS st)
 static int ntk_main_depth;   /* main thread: how deep ntk_syscall is nested; zero while a user callback runs */
 static int ntk_is_main_thread(void);
 static void ut_cb_user_enter(void); static void ut_cb_kernel_enter(void);   /* threads.inc: SuspendThread around user callbacks */
-static __thread int ntk_exiting;   /* this thread is in its win32k exit callout */
 K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
 {
     /* a thread that is ending runs no more of the program's code (it may have been terminated) */
@@ -2193,42 +2206,79 @@ static int ntk_pi_hwinsta(u64 wp)
     for (int o = 8; o < 0x400; o += 8) if (*(u64 *)(wp + o) == ntk_hwinsta) return off = o;
     return 0;
 }
+/* Run a dead process's win32k exit callouts here, as that process. A failure in there (an unhandled exception in win32k, a bug check) comes
+   back to the sigsetjmp below through ntk_reap_jb: the locks taken since are released, the state the syscall layer keeps per thread is put
+   back, and the dead process's objects are left behind, but the presenter lives on. */
+static void ntk_reap_one(u64 ep, int upid)
+{
+    struct kreg *r = &kp_h->reg;
+    u8 *s_ep = ntk_eprocess, *s_et = ntk_ethread; u64 s_wp = ntk_w32_process, s_wt = ntk_w32_thread;
+    NTSTATUS MS (*pc)(void *, u8) = ((void **)ntk_callouts)[0]; NTSTATUS MS (*tc)(void *, u32) = ((void **)ntk_callouts)[1];
+    int ci = ntk_ti_clientinfo(s_wt); static u8 ci_scratch[0x1000];
+    if (!ci) { fprintf(stderr, "[session %d] THREADINFO.pClientInfo not found; not cleaning up after process %d\n", (int)getpid(), upid); return; }
+    u64 dead_wp = *(u64 *)((u8 *)ep + ET_W32);
+    /* W32PF_TERMINATED (PROCESSINFO.W32PF_flags, +0xC) is the first thing win32k's process exit callout sets, and the EPROCESS lets go of the
+       PROCESSINFO only at its end: a process killed in between (TerminateProcess on a CEF process that is already exiting) has been taken off
+       gppiList and had its GDI handles and pools destroyed. Running the callout a second time asserts in ExitProcessCallback and faults in
+       GdiPoolDestroy. Its threads' callouts still run; the PROCESSINFO itself is left. */
+    int died_in_exit = dead_wp && (*(u32 *)(dead_wp + 0xC) & 0x1000) && !getenv("NT_TEST_REAP_NOSKIP");
+    u64 s_sb = teb ? *(u64 *)(teb + 8) : 0, s_sl = teb ? *(u64 *)(teb + 0x10) : 0, s_usb = user_sb, s_usl = user_sl, s_ursp = sc_user_rsp, s_urip = sc_user_rip;
+    int s_sud = sud_selector;
+    volatile int nt = 0;
+    sigjmp_buf jb;
+    if (sigsetjmp(jb, 1)) {
+        ntk_reap_jb = NULL;
+        for (int i = ntk_reap_nheld - 1; i >= 0; i--) ntk_unlock(ntk_reap_held[i].a, ntk_reap_held[i].mode);
+        ntk_reap_nheld = 0;
+        if (teb) { *(u64 *)(teb + 8) = s_sb; *(u64 *)(teb + 0x10) = s_sl; }
+        user_sb = s_usb; user_sl = s_usl; sc_user_rsp = s_ursp; sc_user_rip = s_urip; ntk_cbdepth = 0;
+        fprintf(stderr, "[session %d] cleaning up after process %d failed; its win32k objects are left behind\n", (int)getpid(), upid);
+        goto done;
+    }
+    ntk_reap_nheld = 0; ntk_reap_jb = &jb;
+    ntk_exiting = 1; ntk_reaping = 1;
+    ntk_eprocess = (u8 *)ep; ntk_w32_process = dead_wp;
+    int wso = ntk_pi_hwinsta(s_wp); u64 dead_ws = 0;
+    if (!wso) fprintf(stderr, "[session %d] PROCESSINFO.hwinsta not found; process %d may stay in the clipboard lists\n", (int)getpid(), upid);
+    else if (ntk_w32_process && !died_in_exit) { dead_ws = *(u64 *)(ntk_w32_process + wso); *(u64 *)(ntk_w32_process + wso) = ntk_hwinsta; }
+    for (int k = 0; k < r->nthr; k++) {
+        u8 *et = (u8 *)r->thr[k].et; if (!et || *(u64 *)(et + ET_EPROC) != ep || !*(u64 *)(et + 0x1c8)) continue;
+        ntk_ethread = et; ntk_w32_thread = *(u64 *)(et + 0x1c8);
+        memset(ci_scratch, 0, sizeof ci_scratch); *(u64 *)(ntk_w32_thread + ci) = (u64)ci_scratch;
+        *(u64 *)(ntk_w32_thread + TI_REFLIST) = 0;   /* its entries are locals on the dead thread's private kernel stack: drop them (the objects keep a reference) */
+        *(u32 *)(ntk_w32_thread + TI_NLOCKS) = 0; memset((void *)(ntk_w32_thread + TI_LOCKCOUNTS), 0, TI_NTYPES);   /* GDI locks it was killed holding */
+        if (tc) { tc(et, 1 /* PsW32ThreadCalloutExit */); nt++; }
+    }
+    ntk_ethread = s_et; ntk_w32_thread = s_wt;
+    /* the dead process's handle values (PROCESSINFO.hwinsta, the EPROCESS's cached Win32WindowStation) belong to its own table: win32k closes
+       them in the process callout, which here would close whatever handle of the same number this process (e.g. libcef) owns */
+    if (dead_ws && ntk_w32_process) *(u64 *)(ntk_w32_process + wso) = 0;
+    *(u64 *)((u8 *)ep + 0x2C8) = 0;
+    if (died_in_exit) fprintf(stderr, "[session %d] process %d died while win32k was cleaning up after it; not running its process callout again\n", (int)getpid(), upid);
+    else if (ntk_w32_process && pc) pc((void *)ep, 0);
+    ntk_reap_jb = NULL; ntk_reap_nheld = 0;
+    fprintf(stderr, "[session %d] cleaned up after process %d (%d threads)\n", (int)getpid(), upid, nt);
+done:
+    ntk_eprocess = s_ep; ntk_ethread = s_et; ntk_w32_process = s_wp; ntk_w32_thread = s_wt; ntk_exiting = 0; ntk_reaping = 0; sud_selector = s_sud;
+    while (ntk_reap_npages) munmap(ntk_reap_pages[--ntk_reap_npages], 0x1000);
+    /* forgotten either way: a failure would only repeat */
+    for (int k = 0; k < r->nthr; k++) { u8 *et = (u8 *)r->thr[k].et; if (et && *(u64 *)(et + ET_EPROC) == ep) ntk_forget_ident(0, (u64)et); }
+    ntk_forget_ident(ep, 0);
+}
 static void ntk_reap_dead_processes(void)
 {
-    if (kp_fd < 0 || !kp_h || ntk_attach || !ntk_callouts || !ntk_session_done || ntk_exiting || ntk_cbdepth || !ntk_is_main_thread()) return;
+    if (kp_fd < 0 || !kp_h || ntk_attach || !ntk_callouts || !ntk_session_done || ntk_exiting || ntk_cbdepth || !ntk_is_main_thread()) {
+        static int told; if (ntk_rit_dead && !told && kp_fd >= 0 && kp_h) { told = 1;
+            fprintf(stderr, "[session %d] not cleaning up after dead processes here: attach=%d callouts=%d session_done=%d exiting=%d cbdepth=%d main=%d\n",
+                    (int)getpid(), ntk_attach, ntk_callouts != NULL, ntk_session_done, ntk_exiting, ntk_cbdepth, ntk_is_main_thread()); }
+        return;
+    }
     static i64 last; i64 n = ntk_now100(); if (n - last < 5000000) return; last = n;
     struct kreg *r = &kp_h->reg;
     for (int i = 0; i < r->nproc; i++) {
         u64 ep = r->proc[i].ep; int upid = r->proc[i].upid;
         if (!ep || upid <= 0 || upid == (int)getpid() || !ntk_pid_gone(upid)) continue;
-        u8 *s_ep = ntk_eprocess, *s_et = ntk_ethread; u64 s_wp = ntk_w32_process, s_wt = ntk_w32_thread;
-        NTSTATUS MS (*pc)(void *, u8) = ((void **)ntk_callouts)[0]; NTSTATUS MS (*tc)(void *, u32) = ((void **)ntk_callouts)[1];
-        int nt = 0, ci = ntk_ti_clientinfo(s_wt); static u8 ci_scratch[0x1000];
-        if (!ci) { fprintf(stderr, "[session %d] THREADINFO.pClientInfo not found; not cleaning up after process %d\n", (int)getpid(), upid); continue; }
-        ntk_exiting = 1; ntk_reaping = 1;
-        ntk_eprocess = (u8 *)ep; ntk_w32_process = *(u64 *)((u8 *)ep + ET_W32);
-        int wso = ntk_pi_hwinsta(s_wp); u64 dead_ws = 0;
-        if (!wso) fprintf(stderr, "[session %d] PROCESSINFO.hwinsta not found; process %d may stay in the clipboard lists\n", (int)getpid(), upid);
-        else if (ntk_w32_process) { dead_ws = *(u64 *)(ntk_w32_process + wso); *(u64 *)(ntk_w32_process + wso) = ntk_hwinsta; }
-        for (int k = 0; k < r->nthr; k++) {
-            u8 *et = (u8 *)r->thr[k].et; if (!et || *(u64 *)(et + ET_EPROC) != ep || !*(u64 *)(et + 0x1c8)) continue;
-            ntk_ethread = et; ntk_w32_thread = *(u64 *)(et + 0x1c8);
-            memset(ci_scratch, 0, sizeof ci_scratch); *(u64 *)(ntk_w32_thread + ci) = (u64)ci_scratch;
-            *(u64 *)(ntk_w32_thread + TI_REFLIST) = 0;   /* its entries are locals on the dead thread's private kernel stack: drop them (the objects keep a reference) */
-            *(u32 *)(ntk_w32_thread + TI_NLOCKS) = 0; memset((void *)(ntk_w32_thread + TI_LOCKCOUNTS), 0, TI_NTYPES);   /* GDI locks it was killed holding */
-            if (tc) { tc(et, 1 /* PsW32ThreadCalloutExit */); nt++; }
-        }
-        ntk_ethread = s_et; ntk_w32_thread = s_wt;
-        /* the dead process's handle values (PROCESSINFO.hwinsta, the EPROCESS's cached Win32WindowStation) belong to its own table: win32k closes
-           them in the process callout, which here would close whatever handle of the same number this process (e.g. libcef) owns */
-        if (dead_ws && ntk_w32_process) *(u64 *)(ntk_w32_process + wso) = 0;
-        *(u64 *)((u8 *)ep + 0x2C8) = 0;
-        if (ntk_w32_process && pc) pc((void *)ep, 0);
-        ntk_eprocess = s_ep; ntk_w32_process = s_wp; ntk_exiting = 0; ntk_reaping = 0;
-        while (ntk_reap_npages) munmap(ntk_reap_pages[--ntk_reap_npages], 0x1000);
-        for (int k = 0; k < r->nthr; k++) { u8 *et = (u8 *)r->thr[k].et; if (et && *(u64 *)(et + ET_EPROC) == ep) ntk_forget_ident(0, (u64)et); }
-        ntk_forget_ident(ep, 0);
-        fprintf(stderr, "[session %d] cleaned up after process %d (%d threads)\n", (int)getpid(), upid, nt);
+        ntk_reap_one(ep, upid);
     }
 }
 /* Session: the presenter died, and win32k's raw input thread with it; its globals still name that thread's THREADINFO and that process's
@@ -2245,8 +2295,12 @@ static void ntk_rit_restart(void)
     const char *why = !w ? "win32k.sys is not loaded" : NULL;
     if (!why && stage == 0) {
         int reaped = 1; for (int i = 0; i < r->nproc; i++) if (r->proc[i].ep && r->proc[i].upid == ntk_rit_dead) reaped = 0;
-        if (!reaped) { if (n - ntk_rit_since < 100000000) return; why = "the old presenter was not cleaned up after"; }
-        else {
+        if (!reaped) {
+            /* its THREADINFO stays in pti_raw and its TMRF_RIT timers stay queued: replace it anyway (the old one is leaked), rather than lose raw input */
+            if (n - ntk_rit_since < 100000000) return;
+            fprintf(stderr, "[session %d] the old presenter %d was not cleaned up after; starting a raw input thread anyway\n", (int)getpid(), ntk_rit_dead);
+        }
+        {
             void MS (*enter_excl)(void) = (void *)(w + ntk_syms.enter_excl), MS (*leave)(void) = (void *)(w + ntk_syms.leave);
             enter_excl();
             if (ntk_syms.pending_sys) pending = (u32 *)(w + ntk_syms.pending_sys);

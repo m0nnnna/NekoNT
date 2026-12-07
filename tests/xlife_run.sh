@@ -20,6 +20,13 @@ run 'C:\xlife.exe' K
 if grep -q 'K OK' "$ROOT/c/xlife_k.txt" 2>/dev/null; then echo "PASS xlife killed process's window is removed"; else echo "FAIL xlife killed process's window is removed: $(tr -d '\r' < "$ROOT/c/xlife_k.txt" 2>/dev/null | tr '\n' '|')"; fail=1; fi
 run 'C:\xlife.exe' S
 if grep -q 'S OK' "$ROOT/c/xlife_s.txt" 2>/dev/null; then echo "PASS xlife killing busy processes"; else echo "FAIL xlife killing busy processes: $(tr -d '\r' < "$ROOT/c/xlife_s.txt" 2>/dev/null | tail -2 | tr '\n' '|')"; fail=1; fi
+# a process killed inside its own win32k exit callout (TerminateProcess on an exiting CEF process): the presenter must not run that callout again
+NT_TEST_KILL_IN_EXIT=1 run 'C:\xlife.exe' X
+if grep -q 'X OK' "$ROOT/c/xlife_x.txt" 2>/dev/null && grep -q 'not running its process callout again' "$d/run.log" && ! grep -q '^\[fatal\]' "$d/run.log"; then echo "PASS xlife process killed in its exit callout"; else echo "FAIL xlife process killed in its exit callout: $(tr -d '\r' < "$ROOT/c/xlife_x.txt" 2>/dev/null | tr '\n' '|') $(grep -m1 '^\[fatal\]' "$d/run.log")"; fail=1; fi
+# ... and when cleaning up after it does fail (the callout run again anyway), the presenter lives on
+rm -f "$ROOT/c/xlife_x.txt"
+NT_TEST_KILL_IN_EXIT=1 NT_TEST_REAP_NOSKIP=1 run 'C:\xlife.exe' X
+if grep -q 'X OK' "$ROOT/c/xlife_x.txt" 2>/dev/null; then echo "PASS xlife presenter survives a failed cleanup ($(grep -c 'cleaning up after process .* failed' "$d/run.log") failed)"; else echo "FAIL xlife presenter survives a failed cleanup: $(tr -d '\r' < "$ROOT/c/xlife_x.txt" 2>/dev/null | tr '\n' '|') $(grep -m1 '^\[fatal\]' "$d/run.log")"; fail=1; fi
 # input injected into whichever process presents (times count from its own first poll): Q presents by then
 printf '5000 1 300 250 0\n5300 1 400 300 0\n5600 3 30 0 0\n5700 3 30 2 0\n6000 1 500 350 0\n6300 3 30 0 0\n6400 3 30 2 0\n' > "$d/inj.txt"
 NT_INJECT_SCRIPT="$d/inj.txt" run 'C:\xlife.exe' R

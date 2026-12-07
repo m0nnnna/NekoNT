@@ -1,6 +1,6 @@
 /* Session lifecycle (NT_SESSION=1). "xlife.exe": process A (first to use win32k) starts B and exits at once; B must go on creating windows and
    pumping messages with A gone. "xlife.exe C": A starts C, which makes a window and exits; A must still be able to create windows and
-   EnumWindows afterwards. "xlife.exe R": A starts Q and exits; Q must still get raw input (win32k's raw input thread lived in A). "R3": the
+   EnumWindows afterwards. "xlife.exe X": the same, with C killed inside its own win32k exit callout. "xlife.exe R": A starts Q and exits; Q must still get raw input (win32k's raw input thread lived in A). "R3": the
    same with a 32-bit (WoW64) Q, C:\xlife32.exe (i686-w64-mingw32-gcc), like the Battle.net launcher handing over to Battle.net.exe.
    Results go to C:\xlife_<x>.txt. */
 #include <windows.h>
@@ -54,6 +54,11 @@ int main(int argc, char **argv)
         mk("lifeA"); spawn("C:\\xlife.exe C", &pi); WaitForSingleObject(pi.hProcess, 10000); Sleep(500);
         int n = 0; EnumWindows(en, (LPARAM)&n); HWND h2 = mk("lifeA2");
         snprintf(b, sizeof b, "A after C exited: second window %p, EnumWindows %d\nA OK\n", h2, n); logline("C:\\xlife_a.txt", b); return 0; }
+    if (argc > 1 && argv[1][0] == 'X') {   /* start C, which is killed inside its own win32k exit (NT_TEST_KILL_IN_EXIT): cleaning up after it must not kill us */
+        mk("lifeX"); spawn("C:\\xlife.exe C", &pi); WaitForSingleObject(pi.hProcess, 10000); MSG m; DWORD e = GetTickCount() + 3000;
+        while (GetTickCount() < e) { while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); Sleep(20); }
+        int n = 0; EnumWindows(en, (LPARAM)&n); HWND h2 = mk("lifeX2"), c = FindWindowA("lifeC", NULL);
+        snprintf(b, sizeof b, "X after C was killed in its exit: second window %p, EnumWindows %d, C's window %p\n%s\n", h2, n, c, h2 && !c ? "X OK" : "X BAD"); logline("C:\\xlife_x.txt", b); return 0; }
     if (argc > 1 && argv[1][0] == 'R') {   /* start Q, exit once its window is up: Q must get raw input (WM_INPUT) from then on */
         mk("lifeR"); spawn(argv[1][1] == '3' ? "C:\\xlife32.exe Q" : "C:\\xlife.exe Q", &pi); DWORD e = GetTickCount() + 20000; MSG m;
         while (!FindWindowA("lifeQ", NULL) && GetTickCount() < e) { while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); Sleep(20); }

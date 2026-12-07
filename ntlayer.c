@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <setjmp.h>
 /* signal handlers re-enter from 32-bit code during WoW64 callbacks (rsp off the altstack): without autodisarm the kernel would put that frame at the altstack top, over the live outer handler */
 #ifndef SS_AUTODISARM
 #define SS_AUTODISARM (1U << 31)
@@ -963,6 +964,11 @@ static void sigalrm_handler(int sig, siginfo_t *si, void *ctx)
 }
 /* ---------------- process state ---------------- */
 static __thread u8 *teb;   /* the current thread's TEB64 */
+/* Session: set while this thread runs a dead process's win32k exit callouts (ntk_reap_dead_processes). A failure in there (an unhandled
+   exception, a bug check) goes back to the reaper instead of ending this process: cleaning up after another process must not kill the
+   presenter. ntk_reap_abort is entered by returning from the NtRaiseException handler with rip pointing at it, never from inside a handler. */
+static __thread sigjmp_buf *ntk_reap_jb;
+static __attribute__((noreturn, used)) void ntk_reap_abort(void) { sud_selector = ALLOW; siglongjmp(*ntk_reap_jb, 1); }
 /* NT_EXITTRACE in a WoW64 process: the 32-bit context saved by wow64cpu at the syscall (TEB64 TlsSlots[1] + 4) and every
    dword on the 32-bit stack that points into a PEB32 Ldr module, named module+offset. Diagnostic only. */
 static void exit_bt32(void)
@@ -3017,6 +3023,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             fprintf(stderr, " fiber=%#x\n", *(u32 *)(t32 + 0x10));
             for (u32 f = *(u32 *)t32, n = 0; f && f != 0xffffffffu && n < 12; n++) { fprintf(stderr, "    seh32 %#x handler %#x\n", f, mem_readable((void *)(u64)f, 8) ? *(u32 *)(u64)(f + 4) : 0); if (!mem_readable((void *)(u64)f, 8)) break; f = *(u32 *)(u64)f; } }
         u64 *sp = (u64 *)*(u64 *)(cx + 0x98); for (int k = 0; k < 400 && (u64)(sp + k) < sb; k++) { u64 v = sp[k]; u64 off = 0; const char *mn = mod_for(v, &off); if (strcmp(mn, "?")) fprintf(stderr, "    [%#llx] %s+%#llx\n", (unsigned long long)(u64)(sp + k), mn, (unsigned long long)off); } }
+        if (ntk_reap_jb) { u64 rs = (u64)r[REG_RSP]; r[REG_RIP] = (greg_t)ntk_reap_abort; r[REG_RSP] = (greg_t)(((rs - 0x100) & ~0xfull) - 8); return (NTSTATUS)0x7fffffff; }
         jobs_on_exit(); _exit(99); }
     if (IS("NtRaiseHardError")) { fprintf(stderr, "[fatal] NtRaiseHardError status=%#x\n", (u32)A(0));
         for (u32 i = 0, np = (u32)A(1), mask = (u32)A(2); A(3) && i < np && i < 8; i++) { u64 p = ((u64 *)A(3))[i];   /* the strings (missing DLL, entry point) */
