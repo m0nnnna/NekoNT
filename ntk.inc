@@ -1180,10 +1180,10 @@ static void ntk_presenter_check(void)
     /* ReactOS-style win32k: gdwPendingSystemThreads and the device handles; LiberNT: the session's PendingSystemThreads (its Start
        functions make fresh device tables) */
     int names = ntk_syms.pti_raw && ((ntk_syms.pending_sys && ntk_syms.mouse_dev && ntk_syms.kbd_dev) || ntk_syms.cur_session);
-    if (names && ntk_callouts && !wow64 /* its user32 is called from a host thread */) { ntk_rit_dead = old; ntk_rit_since = n; return; }
+    if (names && ntk_callouts) { ntk_rit_dead = old; ntk_rit_since = n; return; }
     idev_on = 0;
     fprintf(stderr, "[session %d] %s: raw input (WM_INPUT, mouse-look) is off from here%s\n", (int)getpid(),
-        !names ? "win32k.syms lacks ptiRawInput and UserGetCurrentSession (or gdwPendingSystemThreads/ghMouseDevice/ghKeyboardDevice)" : "no raw input thread for a WoW64 process",
+        !names ? "win32k.syms lacks ptiRawInput and UserGetCurrentSession (or gdwPendingSystemThreads/ghMouseDevice/ghKeyboardDevice)" : "win32k has no process callouts",
         !names ? ". Rewrite it with tools/win32k_syms.py" : "");
 }
 static void ntk_viewer_maybe(void)
@@ -1463,8 +1463,9 @@ static void ntk_csrss_user_thread(void)
 {
     void **co = (void **)ntk_callouts; NTSTATUS MS (*tc)(void *, u32) = co ? co[1] : NULL;
     /* "rit": a raw input thread started again in a process that is not CSRSS (ntk_rit_restart). Its thread callout makes a user callback
-       (ClientThreadSetup), which needs the user frame of a system call: it gets the callout at its first win32k call instead (ntk_syscall). */
-    if (tc && strcmp(ntk_tls_me->name, "rit")) { NTSTATUS st = tc(ntk_ethread, 0); if (trace) fprintf(stderr, "[ntk] csrss thread callout -> %#x (w32thread=%#lx)\n", (u32)st, ntk_w32_thread); }
+       (ClientThreadSetup), which needs the user frame of a system call: it gets the callout at its first win32k call instead (ntk_syscall).
+       In a WoW64 process that callback is answered without user32 (k_KeUserModeCallback), so the callout is made here. */
+    if (tc && (wow64 || strcmp(ntk_tls_me->name, "rit"))) { NTSTATUS st = tc(ntk_ethread, 0); if (trace) fprintf(stderr, "[ntk] csrss thread callout -> %#x (w32thread=%#lx)\n", (u32)st, ntk_w32_thread); }
     /* WoW64: the process user32 is 32-bit and cannot be called from host (64-bit) code; do what CreateSystemThreads does */
     if (wow64) { ntk_call("NtUserCallOneParam", 2, 1, 0x22 /* ONEPARAM_ROUTINE_CREATESYSTEMTHREADS */, 0, 0, 0, 0); return; }
     u8 *u32b = ntk_user32_base(); void *cst = u32b ? find_export(u32b, "CreateSystemThreads") : NULL;
@@ -1516,6 +1517,10 @@ K(KeUserModeCallback)(u32 api, void *in, u32 inlen, u64 *out, u32 *outlen)
 {
     /* a thread that is ending runs no more of the program's code (it may have been terminated) */
     if (ntk_exiting) { if (trace) fprintf(stderr, "[ntk] KeUserModeCallback(%u) while exiting: refused\n", api); if (out) *out = 0; if (outlen) *outlen = 0; return (NTSTATUS)0xC000004B /* STATUS_THREAD_IS_TERMINATING */; }
+    /* The raw input thread started again in a WoW64 process (ntk_rit_restart) is a win32k system thread: it runs no user32 code, and the
+       process user32 is 32-bit, out of reach of a host thread. Its ClientThreadSetup (USER32_CALLBACK_CLIENTTHREADSTARTUP, 7, the only
+       callback it makes, from its thread callout because the process is not the session's CSRSS) succeeds with nothing to do. */
+    if (api == 7 && wow64 && ntk_tls_me && !strcmp(ntk_tls_me->name, "rit")) { if (out) *out = 0; if (outlen) *outlen = 0; return 0; }
     u64 *tbl = *(u64 **)(peb + 0x58);
     if (!tbl) { if (trace) fprintf(stderr, "[ntk] KeUserModeCallback(%u): no callback table\n", api); return ST_NOTIMPL; }
     void *fn = (void *)tbl[api];

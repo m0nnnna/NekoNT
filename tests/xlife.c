@@ -1,6 +1,7 @@
 /* Session lifecycle (NT_SESSION=1). "xlife.exe": process A (first to use win32k) starts B and exits at once; B must go on creating windows and
    pumping messages with A gone. "xlife.exe C": A starts C, which makes a window and exits; A must still be able to create windows and
-   EnumWindows afterwards. "xlife.exe R": A starts Q and exits; Q must still get raw input (win32k's raw input thread lived in A).
+   EnumWindows afterwards. "xlife.exe R": A starts Q and exits; Q must still get raw input (win32k's raw input thread lived in A). "R3": the
+   same with a 32-bit (WoW64) Q, C:\xlife32.exe (i686-w64-mingw32-gcc), like the Battle.net launcher handing over to Battle.net.exe.
    Results go to C:\xlife_<x>.txt. */
 #include <windows.h>
 #include <stdio.h>
@@ -54,7 +55,7 @@ int main(int argc, char **argv)
         int n = 0; EnumWindows(en, (LPARAM)&n); HWND h2 = mk("lifeA2");
         snprintf(b, sizeof b, "A after C exited: second window %p, EnumWindows %d\nA OK\n", h2, n); logline("C:\\xlife_a.txt", b); return 0; }
     if (argc > 1 && argv[1][0] == 'R') {   /* start Q, exit once its window is up: Q must get raw input (WM_INPUT) from then on */
-        mk("lifeR"); spawn("C:\\xlife.exe Q", &pi); DWORD e = GetTickCount() + 20000; MSG m;
+        mk("lifeR"); spawn(argv[1][1] == '3' ? "C:\\xlife32.exe Q" : "C:\\xlife.exe Q", &pi); DWORD e = GetTickCount() + 20000; MSG m;
         while (!FindWindowA("lifeQ", NULL) && GetTickCount() < e) { while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); Sleep(20); }
         return 0; }
     /* default: leader exits */

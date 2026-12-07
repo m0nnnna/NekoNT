@@ -1,6 +1,6 @@
 #!/bin/sh
 # Session lifecycle: (1) the process that brought win32k up exits while a second one is running; (2) a second process exits while the first one goes
-# on; (3) the process holding win32k's raw input thread exits and the one taking over must start its own. Needs MinGW-w64.
+# on; (3) the process holding win32k's raw input thread exits and the one taking over must start its own, 64-bit and WoW64. Needs MinGW-w64.
 # usage: tests/xlife_run.sh <ntlayer> <sysroot>
 [ $# = 2 ] || { sed -n 2,4p "$0"; exit 2; }
 NT=$1; ROOT=$2; fail=0
@@ -26,6 +26,14 @@ NT_INJECT_SCRIPT="$d/inj.txt" run 'C:\xlife.exe' R
 i=0; while [ ! -f "$ROOT/c/xlife_q.txt" ] && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
 if grep -q 'Q OK' "$ROOT/c/xlife_q.txt" 2>/dev/null; then echo "PASS xlife raw input after the presenter exited"; else echo "FAIL xlife raw input after the presenter exited: $(tr -d '\r' < "$ROOT/c/xlife_q.txt" 2>/dev/null | tr '\n' '|')"; fail=1; fi
 if grep -q 'raw input thread running' "$d/run.log"; then echo "PASS xlife raw input thread restarted"; else echo "FAIL xlife raw input thread restarted: $(grep 'raw input' "$d/run.log" | tail -1)"; fail=1; fi
-rm -f "$ROOT"/c/xlife_*.txt "$ROOT/c/xlife.exe"
+# the same with a 32-bit (WoW64) process taking over, as Battle.net.exe does from its launcher: its raw input thread too is win32k's own
+if [ -d "$ROOT/c/Windows/SysWOW64" ] && i686-w64-mingw32-gcc -O1 -o "$d/xlife32.exe" "$src" -luser32 2>/dev/null && cp "$d/xlife32.exe" "$ROOT/c/xlife32.exe"; then
+    rm -f "$ROOT"/c/xlife_*.txt
+    NT_INJECT_SCRIPT="$d/inj.txt" run 'C:\xlife.exe' R3
+    i=0; while [ ! -f "$ROOT/c/xlife_q.txt" ] && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+    if grep -q 'Q OK' "$ROOT/c/xlife_q.txt" 2>/dev/null; then echo "PASS xlife raw input after the presenter exited, WoW64 survivor"; else echo "FAIL xlife raw input after the presenter exited, WoW64 survivor: $(tr -d '\r' < "$ROOT/c/xlife_q.txt" 2>/dev/null | tr '\n' '|')"; fail=1; fi
+    if grep -q 'raw input thread running' "$d/run.log"; then echo "PASS xlife raw input thread restarted, WoW64 survivor"; else echo "FAIL xlife raw input thread restarted, WoW64 survivor: $(grep 'raw input' "$d/run.log" | tail -1)"; fail=1; fi
+else echo "SKIP xlife WoW64 survivor (needs i686-w64-mingw32-gcc and C:\Windows\SysWOW64)"; fi
+rm -f "$ROOT"/c/xlife_*.txt "$ROOT/c/xlife.exe" "$ROOT/c/xlife32.exe"
 rm -r "$d"
 exit $fail
