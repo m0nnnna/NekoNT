@@ -3810,7 +3810,8 @@ static void segv_count(int sig, u64 rip, u64 addr, int code)
         if (e == rip) { c = __atomic_add_fetch(&segv_tab[i].n, 1, __ATOMIC_RELAXED); break; }
         if (!e) { u64 z = 0; if (__atomic_compare_exchange_n(&segv_tab[i].rip, &z, rip, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { segv_tab[i].sig = sig; c = __atomic_add_fetch(&segv_tab[i].n, 1, __ATOMIC_RELAXED); break; }
                   if (z == rip) { c = __atomic_add_fetch(&segv_tab[i].n, 1, __ATOMIC_RELAXED); break; } } }
-    if (c && c > 2 && (c & (c - 1))) return;
+    if (c > 2 && (c & (c - 1))) return;
+    if (!c && t > 2 && (t & (t - 1))) return;   /* table full: thin out by the total instead (x0 = untracked rip) */
     u64 o; const char *m = mod_for(rip, &o); char b[200];
     int n = snprintf(b, sizeof b, "[segv] #%llu sig=%d rip=%s+%#llx addr=%#llx code=%d (x%u at this rip)\n", (unsigned long long)t, sig, m, (unsigned long long)o, (unsigned long long)addr, code, c); write(2, b, n);
 }
