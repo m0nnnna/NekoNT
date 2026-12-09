@@ -3547,7 +3547,12 @@ static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si)
        So is 64-bit code in guest-allocated executable memory: Wow.exe's unpacked code read through a NULL pointer at 36 minutes, its own
        handler never saw it and the whole game died. */
     u64 off; const char *mn = mod_for(rip, &off);
-    if (!strcmp(mn, "?") && (r[REG_CSGSFS] & 0xffff) != 0x23 && !(teb && guest_anon_code(rip))) return 0;
+    /* a call through a NULL (or tiny) pointer: rip is unmapped, the faulting code is the caller whose return address is at [rsp]. A WoW
+       worker thread did this at 20 minutes in from its unpacked code and the host handler took the whole game down. */
+    int null_call = 0;
+    if (!strcmp(mn, "?") && teb && rip < 0x10000 && mem_readable((void *)r[REG_RSP], 8)) {
+        u64 ret = *(u64 *)r[REG_RSP], roff; null_call = strcmp(mod_for(ret, &roff), "?") || guest_anon_code(ret); }
+    if (!strcmp(mn, "?") && (r[REG_CSGSFS] & 0xffff) != 0x23 && !null_call && !(teb && guest_anon_code(rip))) return 0;
     static u64 disp; if (!disp) disp = (u64)find_export(ntdll_img, "KiUserExceptionDispatcher"); if (!disp) return 0;
     u32 code = sig == SIGSEGV || sig == SIGBUS ? 0xC0000005 : sig == SIGFPE ? (si->si_code == FPE_INTDIV ? 0xC0000094 : 0xC000008E) : sig == SIGILL ? 0xC000001D : sig == SIGTRAP ? (si->si_code == TRAP_TRACE ? 0x80000004 /* STATUS_SINGLE_STEP */ : 0x80000003) : 0xC0000005;
     if (exc_code_override) code = exc_code_override;
