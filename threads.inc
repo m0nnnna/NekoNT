@@ -479,8 +479,13 @@ static NTSTATUS ut_create(u64 *phandle, u64 *cid, const u8 *ctx, const u8 *itcb,
 /* ---- blocking waits ---- */
 /* waitable timers: H_OTHER "timer" whose base is a struct ktmr shared by duplicates. Due times are kept on the monotonic clock (ntk_now100);
    an absolute DueTime is converted from system time. Timer APC routines are not delivered. */
-struct ktmr { int sync, signaled, armed; i64 due, period; };
+struct ktmr { int sync, signaled, armed; i64 due, period; char name[128]; };   /* name: named timers within this process resolve to one ktmr */
 static struct ktmr *ktmr_of(struct handle *h) { return h && h->type == H_OTHER && !strcmp(h->path, "timer") ? (struct ktmr *)h->base : NULL; }
+static struct ktmr *ktmr_by_name(const char *nm)
+{
+    for (int i = 1; i < MAXH; i++) { struct ktmr *t = ktmr_of(&htab[i]); if (t && !strcmp(t->name, nm)) return t; }
+    return NULL;
+}
 static int ktmr_poll(struct ktmr *t)
 {
     /* periodic catch-up in one step: stepping period by period (a clock read each) from a due time far in the past (absolute DueTime 0 or
@@ -743,6 +748,7 @@ static void ut_dump_wh(u64 hv, char *b, int bs)
     if ((i64)hv < 0 || hi >= MAXH) { n = snprintf(b, bs, "   wh %#llx: pseudo/out of range\n", (unsigned long long)hv); write(2, b, n); return; }
     struct handle *h = &htab[hi]; struct uthread *t = ut_of_handle(h);
     n = snprintf(b, bs, "   wh %#llx: type=%d sig=%d ms=%p pid=%d exited=%d path=%.80s", (unsigned long long)hv, h->type, h->signaled, (void *)h->ms, h->pid, h->exited, h->path); write(2, b, n);
+    { struct ktmr *k = ktmr_of(h); if (k) { n = snprintf(b, bs, " ktmr sync=%d signaled=%d armed=%d due_in=%lldms period=%lldms name=%.60s", k->sync, k->signaled, k->armed, k->armed ? (long long)((k->due - ntk_now100()) / 10000) : 0LL, (long long)(k->period / 10000), k->name); write(2, b, n); } }
     if (t) { u64 off; const char *m = t->regs ? mod_for(t->regs[REG_RIP], &off) : "noregs"; u32 tid2 = t->regs ? (u32)t->regs[REG_RAX] : 0;
         n = snprintf(b, bs, " -> thread %u %s sys=%s kev=%#llx rip=%s+%#llx", t->tid, t->exited ? "EXITED" : "live", t->regs && tid2 < 8192 && sysnames[tid2] ? sysnames[tid2] : "?", (unsigned long long)t->kev_key, m, t->regs ? (unsigned long long)off : 0ull); write(2, b, n); }
     write(2, "\n", 1);
@@ -990,9 +996,20 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
         u32 cnt = multi ? (u32)UA(0) : 1; u64 *hs = multi ? (u64 *)UA(1) : &UA(0); int any = multi ? ((u32)UA(2) == 1) : 1; i64p tmo = (i64p)(multi ? UA(4) : UA(2));
         return ut_wait(cnt, hs, any, tmo); }
     if (SCIS(name, "NtCreateTimer")) {   /* NtCreateTimer(PHANDLE, Access, OA, TimerType 0=notification 1=synchronization); NtCreateTimer2 stays unimplemented (kernelbase falls back to this) */
+        /* a named timer created twice (or created by one component and opened by another) must be one object: two private ktmrs left WoW's
+           loader thread waiting forever on a timer that was set through the other handle, while it held the loader lock */
+        char nm[128] = ""; if (UA(2)) get_objname((struct objattr *)UA(2), nm, sizeof nm);
+        struct ktmr *t = nm[0] ? ktmr_by_name(nm) : NULL; NTSTATUS st = t ? (NTSTATUS)0x40000000 : ST_OK;   /* STATUS_OBJECT_NAME_EXISTS */
         int i = h_alloc(H_OTHER); if (!i) return ST_NO_MEMORY; snprintf(htab[i].path, sizeof htab[i].path, "timer");
-        struct ktmr *t = calloc(1, sizeof *t); t->sync = (u32)UA(3) == 1; htab[i].base = (u8 *)t; *(u64 *)UA(0) = I2H(i); return ST_OK; }
-    if (SCIS(name, "NtOpenTimer")) return (NTSTATUS)0xC0000034;
+        if (!t) { t = calloc(1, sizeof *t); t->sync = (u32)UA(3) == 1; snprintf(t->name, sizeof t->name, "%s", nm); }
+        htab[i].base = (u8 *)t; *(u64 *)UA(0) = I2H(i);
+        if (nm[0]) { static int nl; if (nl++ < 32) fprintf(stderr, "[timer] create %#llx name=%s sync=%d%s\n", (unsigned long long)I2H(i), nm, t->sync, st ? " (exists)" : ""); }
+        return st; }
+    if (SCIS(name, "NtOpenTimer")) {
+        char nm[128] = ""; if (UA(2)) get_objname((struct objattr *)UA(2), nm, sizeof nm); struct ktmr *t = nm[0] ? ktmr_by_name(nm) : NULL;
+        { static int nl; if (nl++ < 32) fprintf(stderr, "[timer] open name=%s -> %s\n", nm, t ? "found" : "not found"); }
+        if (!t) return (NTSTATUS)0xC0000034;
+        int i = h_alloc(H_OTHER); if (!i) return ST_NO_MEMORY; snprintf(htab[i].path, sizeof htab[i].path, "timer"); htab[i].base = (u8 *)t; *(u64 *)UA(0) = I2H(i); return ST_OK; }
     if (SCIS(name, "NtSetTimer") || SCIS(name, "NtSetTimerEx")) {
         /* NtSetTimer(H, PLARGE_INTEGER Due, Apc, ApcCtx, BOOLEAN Resume, LONG PeriodMs, PBOOLEAN Prev); NtSetTimerEx(H, Class, Info, Len): class 0 = TimerSetCoalescableTimer {LARGE_INTEGER Due; Apc; Ctx; WakeContext; ULONG Period, TolerableDelay; PBOOLEAN PreviousState} */
         struct ktmr *t = ktmr_of(h_get(UA(0))); if (!t) return ST_INVALID_HANDLE; i64 due; i64 per;
