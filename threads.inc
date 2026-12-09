@@ -112,7 +112,7 @@ static u32 ut_tid_of_handle(u64 hv) { struct uthread *u = ut_of_handle(h_get(hv)
 static void ut_note_regs(greg_t *r) { static __thread struct uthread *me; if (!me) me = ut_cur(); if (me) me->regs = r; }
 /* SIGUSR2: dump every NT thread's current syscall and the module addresses on its guest stack. Installed directly (not via nt_sig_entry, so fs/gs stay
    the interrupted thread's own); ntlayer's text is SUD-exempt, so sud_selector is left alone. Uses only snprintf+write (no stdio locks). */
-static void ut_dump_kev(struct uthread *u, char *b, int bs); static void ut_dump_kevq(char *b, int bs);
+static void ut_dump_kev(struct uthread *u, char *b, int bs); static void ut_dump_kevq(char *b, int bs); static void ut_dump_wh(u64 hv, char *b, int bs); static int ut_peek(u64 a, void *d, int n);
 static void ut_dump_body(int sig, siginfo_t *si, void *ctx)
 {
     char b[400]; int n; u64 off; const char *m;
@@ -145,6 +145,10 @@ static void ut_dump_body(int sig, siginfo_t *si, void *ctx)
           n = snprintf(b, sizeof b, "   ut: susp=%d in_user=%d kill=%d alert=%d fw=%d alertwait=%.1fs alerts=%u last from %u %.1fs ago\n", u->suspended, u->in_user, u->kill_req, u->alert, u->fw,
                        aw ? (now - aw) / 1e7 : -1.0, u->al_n, u->al_from, at ? (now - at) / 1e7 : -1.0); write(2, b, n); }
         if (u->kev_key) ut_dump_kev(u, b, sizeof b);
+        { const char *sn = id < 8192 && sysnames[id] ? sysnames[id] : ""; u64 hs[8]; int nh = 0;   /* what a blocked waiter waits on */
+          if (!strcmp(sn, "NtWaitForSingleObject")) hs[nh++] = (u64)r[REG_R10];
+          else if (!strcmp(sn, "NtWaitForMultipleObjects")) { u32 c = (u32)r[REG_R10]; if (c > 8) c = 8; for (u32 k = 0; k < c && ut_peek((u64)r[REG_RDX] + 8 * k, &hs[nh], 8); k++) nh++; }
+          for (int k = 0; k < nh; k++) ut_dump_wh(hs[k], b, sizeof b); }
         u64 *sp = (u64 *)r[REG_RSP]; int hits = 0;
         for (int k = 0; k < 4096 && hits < 48; k++) { u64 tmpv; struct iovec li = { &tmpv, 8 }, ri = { &sp[k], 8 }; if (syscall(SYS_process_vm_readv, getpid(), &li, 1, &ri, 1, 0) != 8) break; m = mod_for(sp[k], &off); if (strcmp(m, "?")) { n = snprintf(b, sizeof b, "   [+%#x] %s+%#llx\n", k * 8, m, (unsigned long long)off); write(2, b, n); hits++; } }
         /* WoW64 thread: the i386 CONTEXT lives at TEB64.TlsSlots[WOW64_TLS_CPURESERVED=1] + 4; print eip/esp/ebp and the module addresses on the 32-bit stack */
@@ -733,6 +737,16 @@ static void ut_dump_kev(struct uthread *u, char *b, int bs)
         else if (ow) write(2, " -> owner not an NT thread here", 31);
         write(2, "\n", 1); }
 }
+static void ut_dump_wh(u64 hv, char *b, int bs)
+{
+    int n; u32 hi = (u32)(hv >> 2);
+    if ((i64)hv < 0 || hi >= MAXH) { n = snprintf(b, bs, "   wh %#llx: pseudo/out of range\n", (unsigned long long)hv); write(2, b, n); return; }
+    struct handle *h = &htab[hi]; struct uthread *t = ut_of_handle(h);
+    n = snprintf(b, bs, "   wh %#llx: type=%d sig=%d ms=%p pid=%d exited=%d path=%.80s", (unsigned long long)hv, h->type, h->signaled, (void *)h->ms, h->pid, h->exited, h->path); write(2, b, n);
+    if (t) { u64 off; const char *m = t->regs ? mod_for(t->regs[REG_RIP], &off) : "noregs"; u32 tid2 = t->regs ? (u32)t->regs[REG_RAX] : 0;
+        n = snprintf(b, bs, " -> thread %u %s sys=%s kev=%#llx rip=%s+%#llx", t->tid, t->exited ? "EXITED" : "live", t->regs && tid2 < 8192 && sysnames[tid2] ? sysnames[tid2] : "?", (unsigned long long)t->kev_key, m, t->regs ? (unsigned long long)off : 0ull); write(2, b, n); }
+    write(2, "\n", 1);
+}
 static void ut_dump_kevq(char *b, int bs)
 {
     for (int i = 0; i < KEV_NB; i++) for (int r = 0; r < 2; r++) for (struct kwb *p = kev_b[i].l[r]; p; p = p->next) {   /* unlocked: a dump of a hung process */
@@ -835,6 +849,7 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
                 if (trace) fprintf(stderr, "[ut] 32-bit NtCreateThread eip=%#x eax=%#x ebx=%#x esp=%#x stack32 %#x..%#x\n", ut_wow_eip, ut_wow_eax, ut_wow_ebx, ut_wow_esp, ut_wow_lo, ut_wow_hi); } }
         else {   /* NtCreateThreadEx(Handle, Access, OA, Process, StartRoutine, Argument, CreateFlags, ZeroBits, StackSize, MaxStackSize, AttrList): build the context and stack here */
             u64 start = UA(4), arg = UA(5); u32 flags = (u32)UA(6); susp = flags & 1; u64 ssz = UA(9);
+            if (flags & ~1u) { static int nfl; if (nfl++ < 64) fprintf(stderr, "[ut] NtCreateThreadEx flags=%#x start=%#llx by tid %u\n", flags, (unsigned long long)UA(4), ut_cur_tid()); }
             if (!ssz) { ssz = 1 << 20;   /* as RtlpCreateUserStack: MaximumStackSize 0 means the image's SizeOfStackReserve, not a fixed 1 MB */
                 const u8 *ib = peb ? *(const u8 * const *)(peb + 0x10) : NULL;
                 if (ib && *(const u16 *)ib == 0x5a4d) { const u8 *nt = ib + *(const u32 *)(ib + 0x3c); u16 mg = *(const u16 *)(nt + 0x18);
