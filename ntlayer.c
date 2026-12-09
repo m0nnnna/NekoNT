@@ -3521,12 +3521,33 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
 }
 
 
+/* rip lies in an anonymous executable mapping that is not ntlayer's own text: code the guest allocated and wrote (Wow.exe runs its
+   unpacked code from a PAGE_EXECUTE_READWRITE region). Host libraries (libc, the Vulkan driver of ntlayer-direct) are file-backed. */
+static int guest_anon_code(u64 rip)
+{
+    if (rip >= (u64)&__executable_start && rip < (u64)&etext) return 0;
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
+    static char buf[1 << 16]; static int busy; if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) { close(fd); return 0; }
+    int found = 0, len = 0, n; char *ln, *nl;
+    while ((n = read(fd, buf + len, sizeof buf - 1 - len)) > 0 || len) {
+        if (n > 0) len += n; buf[len] = 0;
+        for (ln = buf; (nl = strchr(ln, '\n')); ln = nl + 1) { *nl = 0; unsigned long lo, hi; char pr[8]; unsigned long fo; unsigned dmaj, dmin; unsigned long ino; int pos = 0;
+            if (sscanf(ln, "%lx-%lx %7s %lx %x:%x %lu %n", &lo, &hi, pr, &fo, &dmaj, &dmin, &ino, &pos) >= 7 && rip >= lo && rip < hi) {
+                found = pr[2] == 'x' && ino == 0 && (!pos || !ln[pos]); goto done; } }
+        len = strlen(ln); memmove(buf, ln, len); if (n <= 0) break; }
+done:
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE); close(fd); return found;
+}
+
 static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si)
 {
     greg_t *r = uc->uc_mcontext.gregs; u64 rip = r[REG_RIP];
     /* a rip in no known module is normally a host (ntlayer) fault, but 32-bit code is always guest: a call through a dead pointer
-       (Wow's exit-time VEH calls 0x8950fce4) or into manually mapped code faults there, and Windows dispatches that AV like any other */
-    u64 off; const char *mn = mod_for(rip, &off); if (!strcmp(mn, "?") && (r[REG_CSGSFS] & 0xffff) != 0x23) return 0;
+       (Wow's exit-time VEH calls 0x8950fce4) or into manually mapped code faults there, and Windows dispatches that AV like any other.
+       So is 64-bit code in guest-allocated executable memory: Wow.exe's unpacked code read through a NULL pointer at 36 minutes, its own
+       handler never saw it and the whole game died. */
+    u64 off; const char *mn = mod_for(rip, &off);
+    if (!strcmp(mn, "?") && (r[REG_CSGSFS] & 0xffff) != 0x23 && !(teb && guest_anon_code(rip))) return 0;
     static u64 disp; if (!disp) disp = (u64)find_export(ntdll_img, "KiUserExceptionDispatcher"); if (!disp) return 0;
     u32 code = sig == SIGSEGV || sig == SIGBUS ? 0xC0000005 : sig == SIGFPE ? (si->si_code == FPE_INTDIV ? 0xC0000094 : 0xC000008E) : sig == SIGILL ? 0xC000001D : sig == SIGTRAP ? (si->si_code == TRAP_TRACE ? 0x80000004 /* STATUS_SINGLE_STEP */ : 0x80000003) : 0xC0000005;
     if (exc_code_override) code = exc_code_override;
