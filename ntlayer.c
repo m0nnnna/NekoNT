@@ -3800,6 +3800,26 @@ static int ntk_reap_fault(u64 a)
 #ifdef NT_VKD
 static int vkd_faulting(u64 rip); static __attribute__((noreturn)) void vkd_crash(int sig, siginfo_t *si, u64 rip);
 #endif
+/* guest faults reaching NT exception delivery, counted per rip (was one "<SEGV>" line each: millions in a WoW session). A line for the first faults
+   at each rip and when its count doubles; the SIGUSR2 dump lists the table. */
+static struct { u64 rip; u32 n; u32 sig; } segv_tab[256]; static u64 segv_total;
+static void segv_count(int sig, u64 rip, u64 addr, int code)
+{
+    u64 t = __atomic_add_fetch(&segv_total, 1, __ATOMIC_RELAXED); u32 c = 0; int i;
+    for (i = 0; i < 256; i++) { u64 e = __atomic_load_n(&segv_tab[i].rip, __ATOMIC_ACQUIRE);
+        if (e == rip) { c = __atomic_add_fetch(&segv_tab[i].n, 1, __ATOMIC_RELAXED); break; }
+        if (!e) { u64 z = 0; if (__atomic_compare_exchange_n(&segv_tab[i].rip, &z, rip, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { segv_tab[i].sig = sig; c = __atomic_add_fetch(&segv_tab[i].n, 1, __ATOMIC_RELAXED); break; }
+                  if (z == rip) { c = __atomic_add_fetch(&segv_tab[i].n, 1, __ATOMIC_RELAXED); break; } } }
+    if (c && c > 2 && (c & (c - 1))) return;
+    u64 o; const char *m = mod_for(rip, &o); char b[200];
+    int n = snprintf(b, sizeof b, "[segv] #%llu sig=%d rip=%s+%#llx addr=%#llx code=%d (x%u at this rip)\n", (unsigned long long)t, sig, m, (unsigned long long)o, (unsigned long long)addr, code, c); write(2, b, n);
+}
+static void segv_dump(void)
+{
+    char b[200]; int n = snprintf(b, sizeof b, "[DUMP] guest faults: %llu\n", (unsigned long long)segv_total); write(2, b, n);
+    for (int i = 0; i < 256 && segv_tab[i].rip; i++) if (segv_tab[i].n > 16) { u64 o; const char *m = mod_for(segv_tab[i].rip, &o);
+        n = snprintf(b, sizeof b, "[DUMP]   x%u sig=%u %s+%#llx\n", segv_tab[i].n, segv_tab[i].sig, m, (unsigned long long)o); write(2, b, n); }
+}
 static void sigsegv_handler(int sig, siginfo_t *si, void *ctx)
 {
 #ifdef NT_VKD
@@ -3839,9 +3859,9 @@ static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx)
             for (int k = 0; k < no; k++) { u64 o2; const char *m2 = mod_for(outer[k], &o2); fprintf(stderr, "[stkovf]   outer[%d] %s+%#llx\n", k, m2, (unsigned long long)o2); } }
         exc_code_override = 0xC00000FD; int ok = deliver_nt_exception(uz, sig, si); exc_code_override = 0;
         if (ok) return; sud_selector = BLOCK; return; }
-    write(2, "<SEGV>\n", 7);
     ucontext_t *uc = ctx; greg_t *r = uc->uc_mcontext.gregs;
     u64 rip = r[REG_RIP];
+    segv_count(sig, rip, (u64)si->si_addr, si->si_code);
     if (getenv("NT_EXC32ALL")) { u64 os; const char *ms = mod_for(rip, &os); fprintf(stderr, "[segvat] sig=%d code=%d addr=%p rip=%#llx %s+%#llx cs=%#llx rsp=%#llx\n", sig, si->si_code, si->si_addr, (unsigned long long)rip, ms, (unsigned long long)os, (unsigned long long)(r[REG_CSGSFS] & 0xffff), (unsigned long long)r[REG_RSP]);
       if ((r[REG_CSGSFS] & 0xffff) == 0x23 && mem_readable((void *)(r[REG_RSP] & 0xffffffffULL), 0x2000)) { u32 *s32 = (u32 *)(r[REG_RSP] & 0xffffffffULL);
         for (int i = 0; i < 2048; i++) { u64 o2; const char *m2 = s32[i] >= 0x10000 ? mod_for(s32[i], &o2) : "?"; if (strcmp(m2, "?")) fprintf(stderr, "[segvat]   [%#llx] %#x %s+%#llx\n", (unsigned long long)(u64)&s32[i], s32[i], m2, (unsigned long long)o2); } } }

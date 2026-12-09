@@ -8,7 +8,7 @@
 #include <sys/auxv.h>
 struct uthread { greg_t *volatile regs; u32 tid; u8 *teb; volatile int exited; u32 status; volatile int alert; volatile int suspended; volatile int kill_req; volatile int fw; volatile int in_user; greg_t dregs[NGREG]; int is_main; struct nthread *nth; u8 *et; int et_refs, et_gone; volatile int exiting;   /* the ETHREAD ntlayer made for it (NULL: never freed), see ut_ethread_ref */
     u8 ctx[0x4d0]; u8 itcb[0x28]; volatile u32 waker;
-    volatile u32 al_n, al_from; volatile i64 al_t, aw_t0;   /* alerts received (count, last alerter's tid, when) and the start of the current alert wait (0: none); for [alertwait] and the dump */
+    volatile u32 al_n, al_from; volatile i64 al_t, aw_t0; volatile u64 kev_key; volatile int kev_rel;   /* the keyed event this thread is waiting or releasing on (0: none), for the dump */   /* alerts received (count, last alerter's tid, when) and the start of the current alert wait (0: none); for [alertwait] and the dump */
 #ifdef NT_VKD
     volatile int drv;   /* direct driver calls: 1 inside; written only by the thread itself (vkd_gate.inc vkd_set_drv) */
     volatile int drv_counted;   /* process exit counted it as exited while it was inside (under vkd_exit_lk) */
@@ -112,6 +112,7 @@ static u32 ut_tid_of_handle(u64 hv) { struct uthread *u = ut_of_handle(h_get(hv)
 static void ut_note_regs(greg_t *r) { static __thread struct uthread *me; if (!me) me = ut_cur(); if (me) me->regs = r; }
 /* SIGUSR2: dump every NT thread's current syscall and the module addresses on its guest stack. Installed directly (not via nt_sig_entry, so fs/gs stay
    the interrupted thread's own); ntlayer's text is SUD-exempt, so sud_selector is left alone. Uses only snprintf+write (no stdio locks). */
+static void ut_dump_kev(struct uthread *u, char *b, int bs); static void ut_dump_kevq(char *b, int bs);
 static void ut_dump_body(int sig, siginfo_t *si, void *ctx)
 {
     char b[400]; int n; u64 off; const char *m;
@@ -143,6 +144,7 @@ static void ut_dump_body(int sig, siginfo_t *si, void *ctx)
         { i64 now = ntk_now100(), aw = u->aw_t0, at = u->al_t;
           n = snprintf(b, sizeof b, "   ut: susp=%d in_user=%d kill=%d alert=%d fw=%d alertwait=%.1fs alerts=%u last from %u %.1fs ago\n", u->suspended, u->in_user, u->kill_req, u->alert, u->fw,
                        aw ? (now - aw) / 1e7 : -1.0, u->al_n, u->al_from, at ? (now - at) / 1e7 : -1.0); write(2, b, n); }
+        if (u->kev_key) ut_dump_kev(u, b, sizeof b);
         u64 *sp = (u64 *)r[REG_RSP]; int hits = 0;
         for (int k = 0; k < 4096 && hits < 48; k++) { u64 tmpv; struct iovec li = { &tmpv, 8 }, ri = { &sp[k], 8 }; if (syscall(SYS_process_vm_readv, getpid(), &li, 1, &ri, 1, 0) != 8) break; m = mod_for(sp[k], &off); if (strcmp(m, "?")) { n = snprintf(b, sizeof b, "   [+%#x] %s+%#llx\n", k * 8, m, (unsigned long long)off); write(2, b, n); hits++; } }
         /* WoW64 thread: the i386 CONTEXT lives at TEB64.TlsSlots[WOW64_TLS_CPURESERVED=1] + 4; print eip/esp/ebp and the module addresses on the 32-bit stack */
@@ -153,6 +155,7 @@ static void ut_dump_body(int sig, siginfo_t *si, void *ctx)
                     hits = 0; for (int k = 0; k < 8192 && hits < 40; k++) { u32 v; struct iovec l3 = { &v, 4 }, r3 = { (void *)(u64)(esp + 4 * k), 4 }; if (syscall(SYS_process_vm_readv, getpid(), &l3, 1, &r3, 1, 0) != 4) break;
                         m = mod_for(v, &off); if (strcmp(m, "?")) { n = snprintf(b, sizeof b, "   s32[+%#x] %s+%#llx\n", k * 4, m, (unsigned long long)off); write(2, b, n); hits++; } } } } }
     }
+    ut_dump_kevq(b, sizeof b); segv_dump();
 }
 /* A thread interrupted in WoW64 code has fs = its TEB32, and the dump uses glibc: borrow this thread's own TLS base from nt_tmap for the dump.
    The selector goes in the sigcontext slot nt_restorer reloads it from, as nt_sig_entry does. */
@@ -700,18 +703,40 @@ static NTSTATUS ut_kev_meet(struct uthread *u, u64 key, int rel, i64p tmo)
             pthread_mutex_unlock(&kev_b[b].m); ut_poke(pu); return ST_OK; }
     if ((tmo && *tmo == 0) || (!ut_multi() && !timed)) { pthread_mutex_unlock(&kev_b[b].m); return (NTSTATUS)0x102; }   /* nobody could ever pair with us */
     struct kwb me = { NULL, key, u, 0 }, **tail = &kev_b[b].l[rel]; while (*tail) tail = &(*tail)->next; *tail = &me;
+    u->kev_rel = rel; u->kev_key = key;
     pthread_mutex_unlock(&kev_b[b].m);
     for (i64 bo = 0;;) {
         int seq = __atomic_load_n(&u->fw, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&me.done, __ATOMIC_SEQ_CST)) return ST_OK;
+        if (__atomic_load_n(&me.done, __ATOMIC_SEQ_CST)) { u->kev_key = 0; return ST_OK; }
         int killed = u->kill_req && !u->is_main;
         if (killed || (timed && ntk_now100() >= deadline)) {
             /* the wait ends on its own terms; the partner may have taken the block meanwhile (it marks it done under the lock) */
-            pthread_mutex_lock(&kev_b[b].m); int listed = kwb_unlink(&kev_b[b].l[rel], &me); pthread_mutex_unlock(&kev_b[b].m);
+            pthread_mutex_lock(&kev_b[b].m); int listed = kwb_unlink(&kev_b[b].l[rel], &me); pthread_mutex_unlock(&kev_b[b].m); u->kev_key = 0;
             if (!listed) return ST_OK;
             ut_kill_check(u); return (NTSTATUS)0x102; }
         ut_fw_wait(u, seq, timed, deadline, &bo);
     }
+}
+/* dump: what a keyed-event waiter waits on. ntdll's critical sections meet on &cs->LockSemaphore (cs+0x18), older ones on cs itself: show both readings
+   (LockCount, RecursionCount, OwningThread) and the owner's own state, so a deadlock shows as a cycle and a lost release as an owner that is gone or free */
+static int ut_peek(u64 a, void *d, int n) { struct iovec li = { d, n }, ri = { (void *)a, n }; return syscall(SYS_process_vm_readv, getpid(), &li, 1, &ri, 1, 0) == n; }
+static void ut_dump_kev(struct uthread *u, char *b, int bs)
+{
+    u64 key = u->kev_key; int n = snprintf(b, bs, "   kev: %s key=%#llx\n", u->kev_rel ? "RELEASING" : "waiting", (unsigned long long)key); write(2, b, n);
+    for (int v = 0; v < 2; v++) { u64 cs = v ? key : key - 0x18; u8 c[0x28];
+        if (!ut_peek(cs, c, sizeof c)) continue;
+        i32 lc = *(i32 *)(c + 8), rc = *(i32 *)(c + 0xc); u64 ow = *(u64 *)(c + 0x10), sem = *(u64 *)(c + 0x18);
+        n = snprintf(b, bs, "   kev: as cs@%#llx lock=%d rec=%d owner=%#llx sem=%#llx", (unsigned long long)cs, lc, rc, (unsigned long long)ow, (unsigned long long)sem); write(2, b, n);
+        struct uthread *o = NULL; for (int i = 0; i < nuthreads; i++) if (ow && uthreads[i]->tid == (u32)ow) o = uthreads[i];
+        if (o) { u64 off; const char *m = o->regs ? mod_for(o->regs[REG_RIP], &off) : "noregs";
+            n = snprintf(b, bs, " -> owner %s%s kevkey=%#llx rip=%s+%#llx", o->exited ? "EXITED " : "", o->kev_key ? (o->kev_rel ? "releasing" : "kev-waiting") : "", (unsigned long long)o->kev_key, m, o->regs ? (unsigned long long)off : 0ull); write(2, b, n); }
+        else if (ow) write(2, " -> owner not an NT thread here", 31);
+        write(2, "\n", 1); }
+}
+static void ut_dump_kevq(char *b, int bs)
+{
+    for (int i = 0; i < KEV_NB; i++) for (int r = 0; r < 2; r++) for (struct kwb *p = kev_b[i].l[r]; p; p = p->next) {   /* unlocked: a dump of a hung process */
+        int n = snprintf(b, bs, "[DUMP] kevq bucket %d %s key=%#llx tid %u\n", i, r ? "releaser" : "waiter", (unsigned long long)p->key, p->u ? p->u->tid : 0); write(2, b, n); }
 }
 /* NtQueryPerformanceCounter: CLOCK_MONOTONIC at 10 MHz (the same clock as ntk_now100 and KeQueryPerformanceCounter) */
 static NTSTATUS ut_qpc(u64 *cnt, u64 *freq) { *cnt = qpc_now(); if (freq) *freq = 10000000; return ST_OK; }
