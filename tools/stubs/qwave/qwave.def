@@ -1,0 +1,6 @@
+LIBRARY qwave
+EXPORTS
+QOSAddSocketToFlow @2
+QOSCloseHandle @4
+QOSCreateHandle @5
+QOSRemoveSocketFromFlow @9
