@@ -42,6 +42,28 @@ c = c.replace(" -c " + L + "/dll/ntdll/rtl/noperfctr.c", " -c " + O + "/src/dll/
 if old_obj in c:
     sys.exit("the compile command still writes the tree's object")
 run(c)
+# rtl/workitem.c is rebuilt from the tree's source (its thread pool fix) into a private copy of librtl.a
+wi_src = L + "/sdk/lib/rtl/workitem.c"
+wi_old = "sdk/lib/rtl/CMakeFiles/rtl.dir/workitem.c.obj"
+wi_new = O + "/obj/workitem.c.obj"
+rtl_new = O + "/obj/librtl.a"
+wc = [x for x in cmds if x.endswith(" -c " + wi_src)]
+if len(wc) != 1:
+    sys.exit(f"expected one workitem.c compile command, found {len(wc)}")
+wc = wc[0].replace("-MT " + wi_old, "-MT " + wi_new).replace("-MF " + wi_old + ".d", "-MF " + wi_new + ".d").replace("-o " + wi_old, "-o " + wi_new)
+if wi_old in wc:
+    sys.exit("the workitem compile command still writes the tree's object")
+run(wc)
+import os, shutil
+ar = shutil.which("llvm-ar") or "/home/mino/.local/opt/rosbe/llvm/bin/llvm-ar"
+rtl_dir = B + "/sdk/lib/rtl"
+members = subprocess.run([ar, "t", rtl_dir + "/librtl.a"], capture_output=True, text=True, check=True).stdout.split()
+members = [wi_new if m.endswith("/workitem.c.obj") else os.path.join(rtl_dir, m) for m in members]
+if wi_new not in members:
+    sys.exit("librtl.a has no workitem.c.obj")
+if os.path.exists(rtl_new):
+    os.remove(rtl_new)
+subprocess.run([ar, "rcsT", rtl_new] + members, check=True)   # thin archive pointing at the tree's objects plus ours
 steps = link[0].split(" && ")
 for step in steps:
     if step == ":" or step.startswith("cd "):
@@ -50,7 +72,9 @@ for step in steps:
     if program not in ("clang", "llvm-strip", "symz", "pefixup"):
         sys.exit(f"unknown link step {program}: has the tree's build changed?")
     step = step.replace(B + "/symbols/ntdll.dll", O + "/symbols/ntdll.dll").replace(B + "/dll/ntdll/ntdll.dll", O + "/ntdll.dll")
-    step = " ".join(O + "/ntdll.dll" if t == "dll/ntdll/ntdll.dll" else new_obj if t == old_obj else t for t in step.split(" "))
+    step = " ".join(O + "/ntdll.dll" if t == "dll/ntdll/ntdll.dll" else new_obj if t == old_obj else rtl_new if t == "sdk/lib/rtl/librtl.a" else t for t in step.split(" "))
+    if program == "clang" and rtl_new not in step:
+        sys.exit("the link command does not name librtl.a")
     if program == "clang" and new_obj not in step:
         sys.exit("the link command does not name the placeholder object: nothing to replace")
     run(step)
