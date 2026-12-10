@@ -147,8 +147,9 @@ void vkd_no_stack(void) { sud_selector = ALLOW; fprintf(stderr, "[gpu] direct: d
    selector reads 0 and loading it clears the fs base, so a guest thread can arrive here with fs = 0 and no signal since to heal it (Wow's
    protector does this on the main thread). If rdfsbase is not a registered ntlayer TLS, look this thread's up in nt_tmap (as nt_sig_entry
    does) and wrfsbase it; unknown threads keep fs as it is. Only r10/r11 (volatile, not arguments) are touched on the fast path. */
+_Static_assert(offsetof(struct uthread, kill_req) == 40 && offsetof(struct uthread, in_user) == 48, "vkd_gate's light path reads these two fields by offset");
 __asm__(".text\n.p2align 4\n.globl vkd_gate\n.type vkd_gate,@function\nvkd_gate:\n"
-        "  cmpb $0, nt_fsgs_ok(%rip)\n  je 8f\n  rdfsbase %r11\n  testq %r11, %r11\n  jz 7f\n  movq %r11, %r10\n  shrq $12, %r10\n"
+        "  cmpb $0, nt_fsgs_ok(%rip)\n  je 8f\n  rdfsbase %r11\n  testq %r11, %r11\n  jz 7f\n  cmpb $0, vkd_gate_light(%rax)\n  jne 8f\n  movq %r11, %r10\n  shrq $12, %r10\n"
         "  imull $-1640531535, %r10d, %r10d\n  shrl $20, %r10d\n  cmpq %r11, nt_fsk(,%r10,8)\n  je 8f\n  xorl $1, %r10d\n  cmpq %r11, nt_fsk(,%r10,8)\n  je 8f\n"
         "7:\n  pushq %rax\n  pushq %rcx\n  pushq %rdx\n  pushq %rsi\n  pushq %r8\n"
         "  movl $186, %eax\n  syscall\n  movl %eax, %edx\n  andl $4095, %edx\n  movl $4096, %r8d\n"
@@ -156,30 +157,43 @@ __asm__(".text\n.p2align 4\n.globl vkd_gate\n.type vkd_gate,@function\nvkd_gate:
         "5:\n  movq nt_tm_fs(,%rdx,8), %rsi\n  testq %rsi, %rsi\n  jz 4f\n  wrfsbase %rsi\n"
         "4:\n  popq %r8\n  popq %rsi\n  popq %rdx\n  popq %rcx\n  popq %rax\n"
         "8:\n  movq %fs:vkd_top@tpoff, %r11\n  testq %r11, %r11\n  jz 9f\n"
-        "  cmpb $0, vkd_gate_light(%rax)\n  je 10f\n"
-        "  movq %rsi, %fs:vkd_nv@tpoff+48\n  movq %rdi, %fs:vkd_nv@tpoff+56\n  jmp 11f\n"   /* light: only what the return restores */
+        "  cmpb $0, vkd_gate_light(%rax)\n  jne 20f\n"
         "10:\n  movq %rbx, %fs:vkd_nv@tpoff\n  movq %rbp, %fs:vkd_nv@tpoff+8\n  movq %r12, %fs:vkd_nv@tpoff+16\n  movq %r13, %fs:vkd_nv@tpoff+24\n"
         "  movq %r14, %fs:vkd_nv@tpoff+32\n  movq %r15, %fs:vkd_nv@tpoff+40\n  movq %rsi, %fs:vkd_nv@tpoff+48\n  movq %rdi, %fs:vkd_nv@tpoff+56\n"
-        "11:\n  movq %rsp, %r10\n  leaq -768(%r11), %rsp\n"
+        "  movq %rsp, %r10\n  leaq -768(%r11), %rsp\n"
         "  movq %rcx, 240(%rsp)\n  movq %rdx, 248(%rsp)\n  movq %r8, 256(%rsp)\n  movq %r9, 264(%rsp)\n"
         "  movaps %xmm0, 272(%rsp)\n  movaps %xmm1, 288(%rsp)\n  movaps %xmm2, 304(%rsp)\n  movaps %xmm3, 320(%rsp)\n"
         "  movq %r10, 336(%rsp)\n  movl %eax, %eax\n  movq %rax, 344(%rsp)\n"
         /* the stack arguments: vkd_gate_nstack[id] slots from the caller's rsp+40 */
         "  movzbl vkd_gate_nstack(%rax), %ecx\n  xorl %r11d, %r11d\n"
         "1:\n  cmpl %ecx, %r11d\n  jae 2f\n  movq 40(%r10,%r11,8), %rdx\n  movq %rdx, 32(%rsp,%r11,8)\n  incl %r11d\n  jmp 1b\n"
-        "2:\n  cld\n  cmpb $0, vkd_gate_light(%rax)\n  jne 12f\n  movq %r10, %rdi\n  call vkd_enter\n  jmp 13f\n"
-        "12:\n  movb $0, %fs:sud_selector@tpoff\n  movb $1, %fs:vkd_in@tpoff\n"   /* ALLOW, in a driver call */
-        "13:\n  movq 344(%rsp), %rax\n  movq vkd_gate_fn(,%rax,8), %rax\n"
+        "2:\n  cld\n  movq %r10, %rdi\n  call vkd_enter\n"
+        "  movq 344(%rsp), %rax\n  movq vkd_gate_fn(,%rax,8), %rax\n"
         "  movq 240(%rsp), %rcx\n  movq 248(%rsp), %rdx\n  movq 256(%rsp), %r8\n  movq 264(%rsp), %r9\n"
         "  movaps 272(%rsp), %xmm0\n  movaps 288(%rsp), %xmm1\n  movaps 304(%rsp), %xmm2\n  movaps 320(%rsp), %xmm3\n"
         "  call *%rax\n"
-        "  movq %rax, 240(%rsp)\n  movaps %xmm0, 272(%rsp)\n  movq 344(%rsp), %rax\n  cmpb $0, vkd_gate_light(%rax)\n  jne 14f\n  call vkd_leave\n  jmp 15f\n"
-        "14:\n  call vkd_leave_light\n"
-        "15:\n"
+        "  movq %rax, 240(%rsp)\n  movaps %xmm0, 272(%rsp)\n  call vkd_leave\n"
         "  movq 240(%rsp), %rax\n  movaps 272(%rsp), %xmm0\n"
         "  movq %fs:vkd_nv@tpoff+48, %rsi\n  movq %fs:vkd_nv@tpoff+56, %rdi\n"
         "  movq 336(%rsp), %rsp\n  ret\n"
         "9:\n  andq $-16, %rsp\n  call vkd_no_stack\n  ud2\n"
+        /* the light path: no C call before the driver's own, so rcx rdx r8 r9 xmm0-3 and rax (the id) stay where they are; only rsi/rdi (which the
+           driver clobbers) and the stack arguments are saved/copied. Up to four stack slots go over in two 16-byte moves (the caller has the
+           32 bytes of shadow space and its own frame above them, so reading four slots is safe whatever the real count); more take the loop. */
+        "20:\n  movq %rsi, %fs:vkd_nv@tpoff+48\n  movq %rdi, %fs:vkd_nv@tpoff+56\n  movq %rsp, %r10\n  leaq -768(%r11), %rsp\n  movq %r10, 336(%rsp)\n"
+        "  cmpb $4, vkd_gate_nstack(%rax)\n  ja 23f\n"
+        "  movups 40(%r10), %xmm4\n  movups 56(%r10), %xmm5\n  movups %xmm4, 32(%rsp)\n  movups %xmm5, 48(%rsp)\n"
+        "21:\n  movb $0, %fs:sud_selector@tpoff\n  movb $1, %fs:vkd_in@tpoff\n"   /* ALLOW, in a driver call */
+        "  movq vkd_gate_fn(,%rax,8), %r11\n  call *%r11\n"
+        /* vkd_leave_light inline: nothing to do when no kill is requested and the thread still counts as in its own code (the layout is asserted below);
+           otherwise the C version does it, with rax and xmm0 kept aside */
+        "  movb $0, %fs:vkd_in@tpoff\n  movq %fs:ut_me@tpoff, %r11\n  testq %r11, %r11\n  jz 25f\n"
+        "  cmpl $0, 40(%r11)\n  jne 24f\n  cmpl $0, 48(%r11)\n  je 24f\n"
+        "25:\n  movb $1, %fs:sud_selector@tpoff\n"   /* BLOCK */
+        "26:\n  movq %fs:vkd_nv@tpoff+48, %rsi\n  movq %fs:vkd_nv@tpoff+56, %rdi\n  movq 336(%rsp), %rsp\n  ret\n"
+        "24:\n  movq %rax, 240(%rsp)\n  movaps %xmm0, 272(%rsp)\n  call vkd_leave_light\n  movq 240(%rsp), %rax\n  movaps 272(%rsp), %xmm0\n  jmp 26b\n"
+        "23:\n  movzbl vkd_gate_nstack(%rax), %r11d\n  addl $1, %r11d\n  andl $-2, %r11d\n  shll $3, %r11d\n"   /* slots rounded up to pairs, in bytes */
+        "22:\n  movups 24(%r10,%r11), %xmm4\n  movups %xmm4, 16(%rsp,%r11)\n  subl $16, %r11d\n  jnz 22b\n  jmp 21b\n"
         ".size vkd_gate, .-vkd_gate\n"
         ".p2align 4\n.globl vkd_stubs\nvkd_stubs:\n.set vkd_i, 0\n.rept 704\n.p2align 4\n  movl $vkd_i, %eax\n  jmp vkd_gate\n.set vkd_i, vkd_i + 1\n.endr\n");
 static void vkd_gate_set(int id, void *fn, int nstack)
