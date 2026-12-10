@@ -1,0 +1,214 @@
+From: NekoNT
+Subject: [PATCH] [RTL] queueing a work item no longer waits for a new pool thread to start
+
+RtlpStartWorkerThread waited, holding ThreadPoolLock, for the new thread to
+signal it was running. A new thread first runs DLL_THREAD_ATTACH under the
+loader lock, so a caller deadlocked against any thread that held the loader
+lock while waiting on that caller (WoW: a non-blocking connect in msafd queues
+its worker this way). Pool threads are now created suspended, counted and (for
+IO workers) put in the worker list by the creator, then resumed. Windows does
+not wait for pool threads to start either.
+---
+diff --git a/sdk/lib/rtl/workitem.c b/sdk/lib/rtl/workitem.c
+--- a/sdk/lib/rtl/workitem.c
++++ b/sdk/lib/rtl/workitem.c
+@@ -160,31 +160,67 @@
+     return Status;
+ }
+ 
++static ULONG NTAPI RtlpWorkerThreadProc(IN PVOID Parameter);
++static ULONG NTAPI RtlpIoWorkerThreadProc(IN PVOID Parameter);
++
++/* Starts a pool thread without waiting for it to run. The old code blocked
++   (holding ThreadPoolLock) until the new thread signalled that it was up, but a
++   new thread first runs DLL_THREAD_ATTACH under the loader lock: a caller of
++   RtlQueueWorkItem deadlocked against any thread holding the loader lock while
++   it waited on the caller. Windows never waits for a pool thread to start.
++   The thread is created suspended; the caller does all registration before
++   it is resumed, so pool counters and the IO worker list are right at once. */
++static NTSTATUS
++RtlpStartWorkerThread(PTHREAD_START_ROUTINE StartRoutine,
++                      PVOID Parameter,
++                      PHANDLE ThreadHandle)
++{
++    return RtlpStartThreadFunc(StartRoutine, Parameter, ThreadHandle);
++}
++
++/* Called with ThreadPoolLock held */
+ static NTSTATUS
+-RtlpStartWorkerThread(PTHREAD_START_ROUTINE StartRoutine)
++RtlpStartPoolWorker(VOID)
+ {
+     NTSTATUS Status;
+     HANDLE ThreadHandle;
+-    volatile LONG WorkerInitialized = 0;
+-    LONG NotInitialized = 0;
+ 
+-    /* Start the thread */
+-    Status = RtlpStartThreadFunc(StartRoutine, (PVOID)&WorkerInitialized, &ThreadHandle);
+-    if (NT_SUCCESS(Status))
++    InterlockedIncrement(&ThreadPoolWorkerThreads);
++    Status = RtlpStartWorkerThread(RtlpWorkerThreadProc, NULL, &ThreadHandle);
++    if (!NT_SUCCESS(Status))
+     {
+-        NtResumeThread(ThreadHandle, NULL);
++        InterlockedDecrement(&ThreadPoolWorkerThreads);
++        return Status;
++    }
++    NtResumeThread(ThreadHandle, NULL);
++    NtClose(ThreadHandle);
++    return Status;
++}
+ 
+-        while (WorkerInitialized == 0)
+-        {
+-            RtlWaitOnAddress((PVOID)&WorkerInitialized,
+-                             &NotInitialized,
+-                             sizeof(WorkerInitialized),
+-                             NULL);
+-        }
++/* Called with ThreadPoolLock held */
++static NTSTATUS
++RtlpStartIoWorker(VOID)
++{
++    NTSTATUS Status;
++    PRTLP_IOWORKERTHREAD IoThread;
+ 
+-        NtClose(ThreadHandle);
++    IoThread = RtlAllocateHeap(RtlGetProcessHeap(), 0, sizeof(*IoThread));
++    if (IoThread == NULL)
++        return STATUS_NO_MEMORY;
++
++    IoThread->Flags = 0;
++    Status = RtlpStartWorkerThread(RtlpIoWorkerThreadProc, IoThread, &IoThread->ThreadHandle);
++    if (!NT_SUCCESS(Status))
++    {
++        RtlFreeHeap(RtlGetProcessHeap(), 0, IoThread);
++        return Status;
+     }
+ 
++    /* Work items may be queued to it as APCs right away; they run at its
++       first alertable wait */
++    InterlockedIncrement(&ThreadPoolIOWorkerThreads);
++    InsertHeadList(&ThreadPoolIOWorkerThreadsList, &IoThread->ListEntry);
++    NtResumeThread(IoThread->ThreadHandle, NULL);
+     return Status;
+ }
+ 
+@@ -559,52 +595,13 @@
+ NTAPI
+ RtlpIoWorkerThreadProc(IN PVOID Parameter)
+ {
+-    volatile RTLP_IOWORKERTHREAD ThreadInfo;
++    /* Registered in the pool by RtlpStartIoWorker before we were resumed */
++    PRTLP_IOWORKERTHREAD IoThread = (PRTLP_IOWORKERTHREAD)Parameter;
++#define ThreadInfo (*(volatile RTLP_IOWORKERTHREAD *)IoThread)
+     LARGE_INTEGER Timeout;
+     BOOLEAN Terminate;
+     NTSTATUS Status = STATUS_SUCCESS;
+ 
+-    if (InterlockedIncrement(&ThreadPoolIOWorkerThreads) > MAX_WORKERTHREADS)
+-    {
+-        /* Oops, too many worker threads... */
+-        goto InitFailed;
+-    }
+-
+-    /* Get a thread handle to ourselves */
+-    Status = NtDuplicateObject(NtCurrentProcess(),
+-                               NtCurrentThread(),
+-                               NtCurrentProcess(),
+-                               (PHANDLE)&ThreadInfo.ThreadHandle,
+-                               0,
+-                               0,
+-                               DUPLICATE_SAME_ACCESS);
+-    if (!NT_SUCCESS(Status))
+-    {
+-        DPRINT1("Failed to create handle to own thread! Status: 0x%x\n", Status);
+-
+-InitFailed:
+-        InterlockedDecrement(&ThreadPoolIOWorkerThreads);
+-
+-        /* Signal initialization completion */
+-        InterlockedExchange((PLONG)Parameter,
+-                            1);
+-        RtlWakeAddressAll(Parameter);
+-
+-        RtlpExitThreadFunc(Status);
+-        return 0;
+-    }
+-
+-    ThreadInfo.Flags = 0;
+-
+-    /* Insert the thread into the list */
+-    InsertHeadList((PLIST_ENTRY)&ThreadPoolIOWorkerThreadsList,
+-                   (PLIST_ENTRY)&ThreadInfo.ListEntry);
+-
+-    /* Signal initialization completion */
+-    InterlockedExchange((PLONG)Parameter,
+-                         1);
+-    RtlWakeAddressAll(Parameter);
+-
+     for (;;)
+     {
+         Timeout.QuadPart = -50000000LL; /* Wait for 5 seconds by default */
+@@ -670,6 +667,8 @@
+     }
+ 
+     NtClose(ThreadInfo.ThreadHandle);
++    RtlFreeHeap(RtlGetProcessHeap(), 0, IoThread);
++#undef ThreadInfo
+     RtlpExitThreadFunc(Status);
+     return 0;
+ }
+@@ -686,22 +685,8 @@
+     PKNORMAL_ROUTINE ApcRoutine;
+     NTSTATUS Status = STATUS_SUCCESS;
+ 
+-    if (InterlockedIncrement(&ThreadPoolWorkerThreads) > MAX_WORKERTHREADS)
+-    {
+-        /* Signal initialization completion */
+-        InterlockedExchange((PLONG)Parameter,
+-                             1);
+-        RtlWakeAddressAll(Parameter);
+-
+-        /* Oops, too many worker threads... */
+-        RtlpExitThreadFunc(Status);
+-        return 0;
+-    }
+-
+-    /* Signal initialization completion */
+-    InterlockedExchange((PLONG)Parameter,
+-                         1);
+-    RtlWakeAddressAll(Parameter);
++    /* Counted in ThreadPoolWorkerThreads by RtlpStartPoolWorker */
++    UNREFERENCED_PARAMETER(Parameter);
+ 
+     for (;;)
+     {
+@@ -843,7 +828,7 @@
+                 (FreeWorkers <= 0 || ThreadPoolIOWorkerThreads - ThreadPoolIOWorkerThreadsRequests < WORKERTHREAD_CREATION_THRESHOLD))
+             {
+                 /* Grow the thread pool */
+-                Status = RtlpStartWorkerThread(RtlpIoWorkerThreadProc);
++                Status = RtlpStartIoWorker();
+ 
+                 if (!NT_SUCCESS(Status) && *((volatile LONG*)&ThreadPoolIOWorkerThreads) != 0)
+                 {
+@@ -870,7 +855,7 @@
+                 (FreeWorkers <= 0 || ThreadPoolWorkerThreads - ThreadPoolWorkerThreadsRequests < WORKERTHREAD_CREATION_THRESHOLD))
+             {
+                 /* Grow the thread pool */
+-                Status = RtlpStartWorkerThread(RtlpWorkerThreadProc);
++                Status = RtlpStartPoolWorker();
+ 
+                 if (!NT_SUCCESS(Status) && *((volatile LONG*)&ThreadPoolWorkerThreads) != 0)
+                 {
+@@ -944,7 +929,7 @@
+     if (NT_SUCCESS(Status))
+     {
+         if (*((volatile LONG*)&ThreadPoolWorkerThreads) == 0)
+-            Status = RtlpStartWorkerThread(RtlpWorkerThreadProc);
++            Status = RtlpStartPoolWorker();
+ 
+         RtlLeaveCriticalSection(&ThreadPoolLock);
+     }

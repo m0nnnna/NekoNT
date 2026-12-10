@@ -1,0 +1,35 @@
+From: NekoNT
+Subject: [PATCH] [WIN32K] WM_NCCALCSIZE with wParam TRUE and a NULL lppos no longer faults
+
+Packing the message for another thread, and unpacking it, dereferenced the
+NULL lppos. Needed once processes share one win32k (NT_SESSION=1).
+---
+diff --git a/win32ss/user/ntuser/message.c b/win32ss/user/ntuser/message.c
+--- a/win32ss/user/ntuser/message.c
++++ b/win32ss/user/ntuser/message.c
+@@ -384,8 +384,13 @@
+             return STATUS_NO_MEMORY;
+         }
+         RtlCopyMemory(PackedNcCalcsize, UnpackedNcCalcsize, sizeof(NCCALCSIZE_PARAMS));
+-        PackedNcCalcsize->lppos = (PWINDOWPOS) (PackedNcCalcsize + 1);
+-        RtlCopyMemory(PackedNcCalcsize->lppos, UnpackedNcCalcsize->lppos, sizeof(WINDOWPOS));
++        /* lppos may be NULL: an application that computes its client area itself sends WM_NCCALCSIZE
++           with wParam TRUE and only the rectangles filled in. Windows passes that through. */
++        if (UnpackedNcCalcsize->lppos)
++        {
++            PackedNcCalcsize->lppos = (PWINDOWPOS) (PackedNcCalcsize + 1);
++            RtlCopyMemory(PackedNcCalcsize->lppos, UnpackedNcCalcsize->lppos, sizeof(WINDOWPOS));
++        }
+         *lParamPacked = (LPARAM) PackedNcCalcsize;
+     }
+     else if (WM_CREATE == Msg || WM_NCCREATE == Msg)
+@@ -517,7 +522,8 @@
+         UnpackedWindowPos = UnpackedParams->lppos;
+         RtlCopyMemory(UnpackedParams, PackedParams, sizeof(NCCALCSIZE_PARAMS));
+         UnpackedParams->lppos = UnpackedWindowPos;
+-        RtlCopyMemory(UnpackedWindowPos, PackedParams + 1, sizeof(WINDOWPOS));
++        if (UnpackedWindowPos)
++            RtlCopyMemory(UnpackedWindowPos, PackedParams + 1, sizeof(WINDOWPOS));
+         ExFreePool((PVOID) lParamPacked);
+ 
+         return STATUS_SUCCESS;

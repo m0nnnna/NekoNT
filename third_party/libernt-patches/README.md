@@ -43,3 +43,14 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
 - 0012-win32k-user32-hooks-across-processes: a global hook living in a DLL never ran in processes other than the one that set it.
   Needed once processes share one win32k (NT_SESSION=1). Changes win32k.sys and both user32s; not yet in the published patched DLL
   archive. Test: tests/xhook_run.sh.
+- 0013-rtl-workitem-no-wait-for-pool-thread: RtlpStartWorkerThread waited, holding ThreadPoolLock, for a new pool thread to signal it
+  was running; a new thread runs DLL_THREAD_ATTACH under the loader lock, so a caller deadlocked against any thread holding that lock
+  while waiting on it (WoW: msafd's non-blocking connect queues its worker). Pool threads are now created suspended, counted by the
+  creator, then resumed. Rebuild rtl/workitem.c in the tree before tools/wowbench/build-ntdll.sh (it links it through a private thin librtl.a).
+- 0014-win32k-nccalcsize-null-lppos: WM_NCCALCSIZE with wParam TRUE and a NULL lppos faulted when packed for another thread and when
+  unpacked. Needed once processes share one win32k (NT_SESSION=1). Changes win32k.sys.
+
+`newer-base/` is not applied by apply.sh. `nekont-newer-liberNT-work.patch` is NekoNT's other LiberNT work (d2d1, combase/roapi, esent, kernelbase,
+shcore, shlwapi, wininet cookies, widl metadata, appxdeploymentclient, virtiogpu, ...) written against a newer LiberNT (main-nt10, upstream commit
+ec233ba2a70, which lays win32k out as subsystems/win/win32k); it applies there with `git apply` and is NOT rebased onto the pinned 8e478a2.
+Move a piece into a numbered patch (rebased on the pin, exact line numbers) when the pin moves.
