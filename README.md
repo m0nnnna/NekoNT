@@ -60,7 +60,7 @@ For GPU work there are two paths:
 ## Building from source
 
 `build.sh` downloads one pinned, prebuilt [LiberNT](https://github.com/LiberNT/LiberNT) image and NekoNT's
-[patched LiberNT DLLs](https://github.com/m0nnnna/NekoNT/releases/tag/libernt-overlay-8e478a2-1), compiles NekoNT and makes the
+[patched LiberNT DLLs](https://github.com/m0nnnna/NekoNT/releases/tag/libernt-overlay-8e478a2-3), compiles NekoNT and makes the
 Windows system tree. You do not build LiberNT.
 
 > [!NOTE]
