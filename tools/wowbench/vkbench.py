@@ -81,7 +81,7 @@ def run_side(side, scene, seconds, tag):
     t0, t1 = int(m.group(3)) / 1000, int(m.group(4)) / 1000
     rows = [json.loads(l) for l in (OUT / f"{tag}.samples").read_text().splitlines()]
     window = [r for r in rows if t0 + 1 <= r["t"] <= t1]
-    mean = lambda k: statistics.fmean(r[k] for r in window if k in r) if window else float("nan")
+    mean = lambda k: statistics.fmean([r[k] for r in window if k in r] or [float("nan")])  # gpu is nan without an NVIDIA sampler
     return {"fps": float(m.group(1)), "low": float(m.group(2)), "cpu": mean("cpu_cores"), "gpu": mean("gpu")}
 
 

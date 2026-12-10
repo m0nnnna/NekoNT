@@ -1,7 +1,44 @@
 // cpubench.exe - how fast the same Windows code runs (ours; tools/wowbench/cpubench.py runs it under nekoNT and Proton-GE).
 // usage: cpubench.exe <result-file>      one "name ns_per_op" line per kernel, best of 5; "info ..." lines describe the CPU state
 // Build: x86_64-w64-mingw32-g++ -O2 -static -o cpubench.exe tests/cpubench.cpp
+#ifdef __linux__
+// Native Linux build (the reference side of tools/wowbench/cpubench.py): the same kernels over a thin shim of the few Windows calls used.
+// g++ -O2 -pthread -o cpubench-linux tests/cpubench.cpp
+#include <sys/mman.h>
+#include <sched.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <time.h>
+#include <stdlib.h>
+typedef unsigned long DWORD, DWORD_PTR; typedef long LONG; typedef void *HANDLE;
+#define MEM_COMMIT 0
+#define MEM_RESERVE 0
+#define MEM_RELEASE 0
+#define PAGE_READWRITE 0
+#define HEAP_ZERO_MEMORY 0
+#define WINAPI
+struct LARGE_INTEGER { long long QuadPart; };
+struct SYSTEM_INFO { DWORD dwNumberOfProcessors; };
+static void QueryPerformanceFrequency(LARGE_INTEGER *f) { f->QuadPart = 1000000000; }
+static void QueryPerformanceCounter(LARGE_INTEGER *c) { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); c->QuadPart = t.tv_sec * 1000000000ll + t.tv_nsec; }
+static void *VirtualAlloc(void *, size_t n, int, int) { void *p = mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? 0 : p; }
+static void VirtualFree(void *p, size_t, int) { (void)p; }   // freed with the process: sizes are not passed on
+static HANDLE GetProcessHeap() { return 0; }
+static void *HeapAlloc(HANDLE, int, size_t n) { return calloc(1, n); }
+static void Sleep(unsigned ms) { if (ms) usleep(ms * 1000); else sched_yield(); }
+static HANDLE GetCurrentProcess() { return 0; }
+static void GetProcessAffinityMask(HANDLE, DWORD_PTR *p, DWORD_PTR *s) { cpu_set_t c; sched_getaffinity(0, sizeof c, &c); *p = 0; for (int i = 0; i < 64; i++) if (CPU_ISSET(i, &c)) *p |= 1ul << i; *s = (1ul << sysconf(_SC_NPROCESSORS_ONLN)) - 1; }
+static void GetSystemInfo(SYSTEM_INFO *i) { i->dwNumberOfProcessors = sysconf(_SC_NPROCESSORS_ONLN); }
+static DWORD GetPriorityClass(HANDLE) { return 0; }
+struct thr { DWORD (*f)(void *); void *a; pthread_t t; };
+static void *thr_main(void *p) { thr *x = (thr *)p; x->f(x->a); return 0; }
+static HANDLE CreateThread(void *, size_t, DWORD (*f)(void *), void *a, int, void *) { thr *x = new thr{f, a}; pthread_create(&x->t, 0, thr_main, x); return x; }
+static void WaitForMultipleObjects(int n, HANDLE *h, int, int) { for (int i = 0; i < n; i++) pthread_join(((thr *)h[i])->t, 0); }
+static void CloseHandle(HANDLE h) { delete (thr *)h; }
+#define TRUE 1
+#else
 #include <windows.h>
+#endif
 #include <xmmintrin.h>
 #include <cstdint>
 #include <cstdio>

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The same CPU- and memory-bound Windows program (tests/cpubench.cpp) under Proton-GE and nekoNT, alternating, in test environments of their
-own (never the user's). usage: cpubench.py [--reps N] [--sides proton,direct,static]
-  proton  Proton-GE through umu-run      direct  ntlayer-direct with NT_DIRECT, as WoW runs      static  ntlayer"""
+own (never the user's). usage: cpubench.py [--reps N] [--sides native,proton,direct,static]
+  native  the same kernels as a Linux program (tests/cpubench.cpp, shimmed)   proton  Proton-GE through umu-run      direct  ntlayer-direct with NT_DIRECT, as WoW runs      static  ntlayer"""
 import argparse, os, shutil, statistics, subprocess, sys, time
 from pathlib import Path
 
@@ -33,7 +33,10 @@ def huge_pages_kb():
 
 def run(side, tag):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("NT_", "DXVK_", "VKD3D_", "MANGOHUD"))}
-    if side == "proton":
+    if side == "native":
+        res = OUT / f"{tag}.txt"
+        cmd, cwd = [str(OUT / "cpubench-linux"), str(res)], OUT
+    elif side == "proton":
         res = OUT / f"{tag}.txt"
         env.update(WINEPREFIX=str(offline.PROTONPFX), PROTONPATH=str(offline.GE), GAMEID="umu-nekobench")
         cmd, cwd = ["umu-run", str(EXE), "Z:" + str(res).replace("/", "\\")], OUT
@@ -75,6 +78,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     subprocess.run(["x86_64-w64-mingw32-g++", "-O2", "-static", "-o", str(EXE), str(ROOT / "tests/cpubench.cpp")], check=True)
     shutil.copyfile(EXE, PFX / "c/cpubench.exe")
+    subprocess.run(["g++", "-O2", "-pthread", "-o", str(OUT / "cpubench-linux"), str(ROOT / "tests/cpubench.cpp")], check=True)
     sides = a.sides.split(",")
     got = {s: [] for s in sides}
     for rep in range(a.reps):
