@@ -1,11 +1,11 @@
 #!/bin/bash
 # The direct graphics gate keeps no copy of xmm6-xmm15: every function behind it is a Windows-style one and keeps them itself. That holds only
-# while the gate's two C steps, vkd_enter and vkd_leave, cannot overwrite them: no vector instruction of their own, and no call except to the
+# while the gate's C steps, vkd_enter, vkd_leave and vkd_leave_light, cannot overwrite them: no vector instruction of their own, and no call except to the
 # vkd_slow_* functions (Windows-style too, so the compiler saves the registers in them).
 # usage: tests/vkd_gate_check.sh <ntlayer-direct>
 [ -x "$1" ] || { echo "usage: $0 <ntlayer-direct>" >&2; exit 2; }
 rc=0
-for f in vkd_enter vkd_leave; do
+for f in vkd_enter vkd_leave vkd_leave_light; do
   d=$(objdump -d --no-show-raw-insn "$1" --disassemble=$f | grep -E '^ +[0-9a-f]+:')
   [ -n "$d" ] || { echo "$f|FAIL not found"; rc=1; continue; }
   v=$(grep -cE '%[xyz]mm' <<<"$d")

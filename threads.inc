@@ -378,7 +378,7 @@ static void *ut_tramp(void *a)
     struct ut_start *st = a; struct uthread *ut = st->ut; struct nthread *me = st->nth; free(st); ntk_tls_me = me; me->tid = (u32)syscall(SYS_gettid);
     size_t asz = 8 << 20; void *as = mmap(0, asz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     mprotect(as, 0x1000, PROT_NONE); as = (char *)as + 0x1000; asz -= 0x1000;   /* guard page: an altstack overflow faults instead of corrupting the mapping below */
-    stack_t ss = { as, SS_AUTODISARM, asz }; sigaltstack(&ss, NULL); alt_lo = (unsigned long)as; alt_hi = alt_lo + asz; nt_dtop = (alt_lo + 0x10000) & ~0xfull;
+    stack_t ss = { as, SS_AUTODISARM, asz }; sigaltstack(&ss, NULL); alt_lo = (unsigned long)as; alt_hi = alt_lo + asz; nt_dtop = (alt_lo + 0x80000) & ~0xfull;
 #ifdef NT_VKD
     vkd_thread_init();
 #endif

@@ -3115,7 +3115,7 @@ extern u32 nt_tm_tid[4096]; extern u64 nt_tm_fs[4096], nt_tm_gs[4096];
 #include <pthread.h>
 static pthread_mutex_t nt_tm_lk = PTHREAD_MUTEX_INITIALIZER;
 /* NT_NODIRECT=0 direct calls (see nt_direct): the glibc TLS bases (fs) of ntlayer threads, two-way hashed, so the trampoline can tell from rdfsbase
-   alone whether %fs-relative TLS is safe to touch. nt_dtop: top of this thread's direct-call stack (the bottom 64 KB of its altstack; 0 = none). */
+   alone whether %fs-relative TLS is safe to touch. nt_dtop: top of this thread's direct-call stack (the bottom 512 KB of its altstack, below where signal frames go; 0 = none: the sync services run the whole dispatcher on it). */
 u64 nt_fsk[4096] __attribute__((aligned(64))); __thread u64 nt_mygs; __thread u64 nt_dnv[8]; static u64 nt_susp_vdso_lo; static int ut_k_enter(greg_t *r); static void ut_k_leave(int was); char nt_fsgs_ok; __thread u64 nt_dtop; __thread volatile char nt_dbusy; u64 nt_direct_fb, nt_direct_fb_rd; u32 nt_direct_rdid = ~0u; extern void nt_direct(void);
 static inline u32 nt_fsk_hash(u64 fs) { return ((u32)(fs >> 12) * 0x9E3779B1u) >> 20; }
 static void nt_tmap_set(u32 tid, u64 fs, u64 gs, int del)
@@ -4099,6 +4099,31 @@ static int rd_fast(u32 id, greg_t *r)
    same ut_fast code as a plain call: only when rdfsbase is a registered ntlayer TLS (not WoW64's TEB32, not a foreign thread), the thread has a
    direct stack and is not already inside one; it switches to that stack, keeps rdi/rsi/rdx/r8-r10/xmm0-15, and returns the status like the
    syscall would. Anything else (baton held, NT_SERIAL, no uthread, ...) restores rax/args and jumps to a patched stub's `syscall; ret`. */
+/* The sync services nt_direct also takes (NT_NODIRECTSYNC=1: off): the NT waits, NtReleaseSemaphore and the event calls, which sigsys_handler serves
+   with the baton and the ordinary dispatcher. Here the same dispatcher runs as a plain call (no SIGSYS round trip), baton and all, so a wait still
+   blocks exactly as it does there. Not for an alertable wait (a queued APC is delivered by rewriting the interrupted context, which only the trap has),
+   nor with the baton already held. */
+static u32 nt_dsync_id[6] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
+static const char *const nt_dsync_nm[6] = { "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtReleaseSemaphore", "NtSetEvent", "NtResetEvent", "NtClearEvent" };
+static int nt_dsync_k(u32 id) { for (int k = 0; k < 6; k++) if (nt_dsync_id[k] == id) return k; return -1; }
+static u64 nt_dsync(int k, u32 id, u64 a0, u64 a1, u64 a2, u64 a3, u64 usp)
+{
+    struct nthread *nme = ntk_tls_me; struct uthread *me = ut_me;
+    if (!nme || !me || ntk_held) return ~0ull;
+    const char *name = sysnames[id];   /* SCIS compares these interned pointers */
+    struct sc c; ucontext_t fk; c.r = fk.uc_mcontext.gregs; for (int i = 0; i < 16; i++) c.a[i] = 0;
+    c.a[0] = a0; c.a[1] = a1; c.a[2] = a2; c.a[3] = a3;
+    if (k == 1) c.a[4] = ((u64 *)usp)[5];   /* NtWaitForMultipleObjects: the timeout is the fifth argument, above the return address and the shadow space */
+    if (IS_ALERTABLE(name, c.a)) return ~0ull;
+    ut_kill_check(me);
+    int took = nt_baton_enter();
+    h_cursys = name; h_cursp = (const u64 *)usp; h_allocfail = 0; apc_alertable = 0;
+    ut_preempt();
+    NTSTATUS st = do_syscall(name, &c, &fk);
+    if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A;
+    nt_baton_leave(took);
+    (void)id; return (u32)st;
+}
 u64 nt_direct_c(u32 id, u64 a0, u64 a1, u64 a3, u64 a2, u64 usp)
 {
     char sel = sud_selector; sud_selector = ALLOW;
@@ -4110,7 +4135,9 @@ u64 nt_direct_c(u32 id, u64 a0, u64 a1, u64 a3, u64 a2, u64 usp)
     if (uk == 1) { greg_t *d = me->dregs; static const int nv[8] = { REG_RBX, REG_RBP, REG_R12, REG_R13, REG_R14, REG_R15, REG_RSI, REG_RDI };   /* as after the stub's ret */
         for (int i = 0; i < 8; i++) d[nv[i]] = (greg_t)nt_dnv[i]; d[REG_RIP] = (greg_t)*(u64 *)usp; d[REG_RSP] = (greg_t)(usp + 8); d[REG_CSGSFS] = 0x33; d[REG_EFL] = 0x202; me->regs = d; }
     u64 ws_t0 = 0; if (ws_on()) { ws_waker_clear(); ws_t0 = ws_clock(CLOCK_MONOTONIC); }
-    if (id == nt_direct_rdid) { r[REG_R8] = (greg_t)a2; r[REG_RSP] = (greg_t)usp; served = rd_fast(id, r); }   /* args 5..9 are on the guest stack */
+    int sk = nt_dsync_k(id);
+    if (sk >= 0) { u64 v = nt_dsync(sk, id, a0, a1, a2, a3, usp); served = v != ~0ull; if (served) r[REG_RAX] = (greg_t)v; }
+    else if (id == nt_direct_rdid) { r[REG_R8] = (greg_t)a2; r[REG_RSP] = (greg_t)usp; served = rd_fast(id, r); }   /* args 5..9 are on the guest stack */
     else served = ut_fast(id, r);
     if (served) { if (ws_t0) ws_add(id, ws_t0, usp, a1); nt_scstat(id, 1); res = (u32)r[REG_RAX]; if (uk == 1) me->dregs[REG_RAX] = (greg_t)res; }
     ut_k_leave(uk);
@@ -4156,11 +4183,15 @@ static void sst_timer_trap(struct sst *s, const greg_t *r)
 static void nt_direct_patch(u8 *nt)
 {
     if (getenv("NT_NODIRECT") || !ntk_par() || getenv("NT_NOFAST") || !(getauxval(AT_HWCAP2) & 2)) return;   /* HWCAP2_FSGSBASE: rdfsbase */
-    static const char *nm[6] = { "NtQueryPerformanceCounter", "NtAlertThreadByThreadId", "NtWaitForAlertByThreadId", "NtWaitForKeyedEvent", "NtReleaseKeyedEvent", "NtReadFile" };
+    static const char *nm[12] = { "NtQueryPerformanceCounter", "NtAlertThreadByThreadId", "NtWaitForAlertByThreadId", "NtWaitForKeyedEvent", "NtReleaseKeyedEvent", "NtReadFile",
+                                  "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtReleaseSemaphore", "NtSetEvent", "NtResetEvent", "NtClearEvent" };
     ut_fast_init(); int n = 0;
     int rd = !getenv("NT_NODIRECTREAD") && rd_fast_on();   /* NtReadFile: only the cached-read case rd_fast serves; the rest takes its own syscall */
-    for (int k = 0; k < 6; k++) {
-        u32 id = k < 5 ? ut_fid[k] : rd ? rd_fid : ~0u;
+    int sy = !getenv("NT_NODIRECTSYNC");
+    { const char *mk = getenv("NT_DIRECTSYNC"); unsigned mask = mk ? (unsigned)strtoul(mk, NULL, 16) : 0x3f;   /* NT_DIRECTSYNC=<hex>: which of the six (diagnostic) */
+      if (sy) for (int k = 0; k < 6; k++) if (mask >> k & 1) for (u32 i = 0; i < 0x1000; i++) if (sysnames[i] && !strcmp(sysnames[i], nt_dsync_nm[k])) nt_dsync_id[k] = i; }
+    for (int k = 0; k < 12; k++) {
+        u32 id = k < 5 ? ut_fid[k] : k == 5 ? (rd ? rd_fid : ~0u) : (sy ? nt_dsync_id[k - 6] : ~0u);
         u8 *s = find_export(nt, nm[k]); if (!s || ((u64)s & 31) || id == ~0u) continue;
         if (s[0] != 0x4c || s[1] != 0x8b || s[2] != 0xd1 || s[3] != 0xb8 || *(u32 *)(s + 4) != id || s[8] != 0x0f || s[9] != 0x05 || s[10] != 0xc3) continue;
         int pad = 1; for (int i = 11; i < 32; i++) if (!strchr("\x66\x2e\x0f\x1f\x84\x90\xcc", s[i]) && s[i]) pad = 0; if (!pad) continue;
@@ -4551,7 +4582,7 @@ int main(int argc, char **argv)
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, teb)) { perror("ARCH_SET_GS"); return 1; }
 
     static char sysstk[16 << 20] __attribute__((aligned(4096)));   /* the lowest page is a guard: below it lies the rest of .bss */
-    mprotect(sysstk, 0x1000, PROT_NONE); stack_t sst = { sysstk + 0x1000, SS_AUTODISARM, sizeof sysstk - 0x1000 }; sigaltstack(&sst, NULL); alt_lo = (unsigned long)sysstk + 0x1000; alt_hi = (unsigned long)sysstk + sizeof sysstk; nt_dtop = (alt_lo + 0x10000) & ~0xfull;
+    mprotect(sysstk, 0x1000, PROT_NONE); stack_t sst = { sysstk + 0x1000, SS_AUTODISARM, sizeof sysstk - 0x1000 }; sigaltstack(&sst, NULL); alt_lo = (unsigned long)sysstk + 0x1000; alt_hi = (unsigned long)sysstk + sizeof sysstk; nt_dtop = (alt_lo + 0x80000) & ~0xfull;
 #ifdef NT_VKD
     vkd_thread_init();
 #endif

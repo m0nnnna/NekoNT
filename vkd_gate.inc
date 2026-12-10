@@ -7,6 +7,7 @@
 #define VKD_NSTUB 704
 _Static_assert(VKD_NID <= VKD_NSTUB, "more driver functions than gate stubs");
 void *vkd_gate_fn[VKD_NSTUB]; u8 vkd_gate_nstack[VKD_NSTUB];
+u8 vkd_gate_light[VKD_NSTUB];   /* 1: a call that only records into host memory and never waits (vkCmd*, vkUpdateDescriptorSets): the gate's light path */
 #define VKD_MAXSTACK 24                          /* stack argument slots the gate's frame has room for */
 __thread u64 vkd_top;                            /* top of this thread's host stack */
 __thread u64 vkd_nv[8];                          /* the caller's rbx rbp r12 r13 r14 r15 rsi rdi */
@@ -108,6 +109,21 @@ VKD_FAST void vkd_leave(void)
     }
     sud_selector = BLOCK;
 }
+/* The light path (vkd_gate_light): a call that records commands and never waits, so it is over in well under a microsecond. The thread stays
+   "in its own code" (in_user = 1) and writes no context: a suspender signals it until the call is over (the handler ignores a signal that lands
+   with the selector at ALLOW, as it does inside ntlayer's text), then it parks in the program's own code with a real context. A terminate request
+   is looked at on the way out, as in vkd_leave. The driver cannot run the program's code from inside such a call (it gets no program callbacks);
+   were in_user ever found dropped, it is published again and the suspend count looked at. */
+VKD_FAST void vkd_leave_light(void)
+{
+    vkd_in = 0;
+    struct uthread *me = ut_me;
+    if (me) {
+        if (__builtin_expect(__atomic_load_n(&me->kill_req, __ATOMIC_SEQ_CST), 0)) vkd_slow_killed(me);
+        if (__builtin_expect(!me->in_user, 0)) vkd_slow_park(me);
+    }
+    sud_selector = BLOCK;
+}
 /* A fault in a driver call, or on one of the driver's own threads: the driver (or what it was handed) broke. Not the program's exception to
    handle: say where, and end the process. Called first thing from the fault handler. */
 static int vkd_faulting(u64 rip) { return vkd_in || (!ut_me && !ntk_tls_me && hostsys_has(rip)); }
@@ -140,21 +156,26 @@ __asm__(".text\n.p2align 4\n.globl vkd_gate\n.type vkd_gate,@function\nvkd_gate:
         "5:\n  movq nt_tm_fs(,%rdx,8), %rsi\n  testq %rsi, %rsi\n  jz 4f\n  wrfsbase %rsi\n"
         "4:\n  popq %r8\n  popq %rsi\n  popq %rdx\n  popq %rcx\n  popq %rax\n"
         "8:\n  movq %fs:vkd_top@tpoff, %r11\n  testq %r11, %r11\n  jz 9f\n"
-        "  movq %rbx, %fs:vkd_nv@tpoff\n  movq %rbp, %fs:vkd_nv@tpoff+8\n  movq %r12, %fs:vkd_nv@tpoff+16\n  movq %r13, %fs:vkd_nv@tpoff+24\n"
+        "  cmpb $0, vkd_gate_light(%rax)\n  je 10f\n"
+        "  movq %rsi, %fs:vkd_nv@tpoff+48\n  movq %rdi, %fs:vkd_nv@tpoff+56\n  jmp 11f\n"   /* light: only what the return restores */
+        "10:\n  movq %rbx, %fs:vkd_nv@tpoff\n  movq %rbp, %fs:vkd_nv@tpoff+8\n  movq %r12, %fs:vkd_nv@tpoff+16\n  movq %r13, %fs:vkd_nv@tpoff+24\n"
         "  movq %r14, %fs:vkd_nv@tpoff+32\n  movq %r15, %fs:vkd_nv@tpoff+40\n  movq %rsi, %fs:vkd_nv@tpoff+48\n  movq %rdi, %fs:vkd_nv@tpoff+56\n"
-        "  movq %rsp, %r10\n  leaq -768(%r11), %rsp\n"
+        "11:\n  movq %rsp, %r10\n  leaq -768(%r11), %rsp\n"
         "  movq %rcx, 240(%rsp)\n  movq %rdx, 248(%rsp)\n  movq %r8, 256(%rsp)\n  movq %r9, 264(%rsp)\n"
         "  movaps %xmm0, 272(%rsp)\n  movaps %xmm1, 288(%rsp)\n  movaps %xmm2, 304(%rsp)\n  movaps %xmm3, 320(%rsp)\n"
         "  movq %r10, 336(%rsp)\n  movl %eax, %eax\n  movq %rax, 344(%rsp)\n"
         /* the stack arguments: vkd_gate_nstack[id] slots from the caller's rsp+40 */
         "  movzbl vkd_gate_nstack(%rax), %ecx\n  xorl %r11d, %r11d\n"
         "1:\n  cmpl %ecx, %r11d\n  jae 2f\n  movq 40(%r10,%r11,8), %rdx\n  movq %rdx, 32(%rsp,%r11,8)\n  incl %r11d\n  jmp 1b\n"
-        "2:\n  cld\n  movq %r10, %rdi\n  call vkd_enter\n"
-        "  movq 344(%rsp), %rax\n  movq vkd_gate_fn(,%rax,8), %rax\n"
+        "2:\n  cld\n  cmpb $0, vkd_gate_light(%rax)\n  jne 12f\n  movq %r10, %rdi\n  call vkd_enter\n  jmp 13f\n"
+        "12:\n  movb $0, %fs:sud_selector@tpoff\n  movb $1, %fs:vkd_in@tpoff\n"   /* ALLOW, in a driver call */
+        "13:\n  movq 344(%rsp), %rax\n  movq vkd_gate_fn(,%rax,8), %rax\n"
         "  movq 240(%rsp), %rcx\n  movq 248(%rsp), %rdx\n  movq 256(%rsp), %r8\n  movq 264(%rsp), %r9\n"
         "  movaps 272(%rsp), %xmm0\n  movaps 288(%rsp), %xmm1\n  movaps 304(%rsp), %xmm2\n  movaps 320(%rsp), %xmm3\n"
         "  call *%rax\n"
-        "  movq %rax, 240(%rsp)\n  movaps %xmm0, 272(%rsp)\n  call vkd_leave\n"
+        "  movq %rax, 240(%rsp)\n  movaps %xmm0, 272(%rsp)\n  movq 344(%rsp), %rax\n  cmpb $0, vkd_gate_light(%rax)\n  jne 14f\n  call vkd_leave\n  jmp 15f\n"
+        "14:\n  call vkd_leave_light\n"
+        "15:\n"
         "  movq 240(%rsp), %rax\n  movaps 272(%rsp), %xmm0\n"
         "  movq %fs:vkd_nv@tpoff+48, %rsi\n  movq %fs:vkd_nv@tpoff+56, %rdi\n"
         "  movq 336(%rsp), %rsp\n  ret\n"

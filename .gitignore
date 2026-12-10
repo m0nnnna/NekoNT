@@ -39,6 +39,8 @@ tools/wowbench/build/
 !tests/*.cpp
 !tests/*.comp
 !tests/w11/*.cpp
+!tests/vkdraw_shaders/
+!tests/vkdraw_shaders/*
 !tools/**/*.def
 !third_party/libernt-patches/*.patch
 !manager/tools/nekont
