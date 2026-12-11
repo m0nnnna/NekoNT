@@ -2330,10 +2330,13 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (aud_open(n, ph, iosb)) return ST_OK;
         if (!strncasecmp(n, "\\Device\\HarddiskVolume", 22) && isdigit((unsigned char)n[22])) { char *e; int L = drv_of_volno((int)strtol(n + 22, &e, 10)); if (L >= 0 && (!*e || *e == '\\')) { char t[600]; snprintf(t, sizeof t, "\\??\\%c:%s", 'A' + L, *e ? e : "\\"); snprintf(n, sizeof n, "%s", t); } }
         if (!strcasecmp(n, "\\Device\\MountPointManager")) { int i = h_alloc(H_OTHER); snprintf(htab[i].path, sizeof htab[i].path, "\\Device\\MountPointManager"); *ph = I2H(i); put_iosb(iosb, ST_OK, 1); return ST_OK; }
-        if (!strncmp(n, "\\Device\\", 8) || !strncmp(n, "\\KnownDlls", 10)) return ST_NOT_FOUND;
+        /* the NUL device (\??\nul from CreateFile("NUL"), \Device\Null): Electron opens it at start-up and aborts without it */
+        int is_nul = !strcasecmp(n, "\\??\\nul") || !strcasecmp(n, "\\DosDevices\\nul") || !strcasecmp(n, "\\Device\\Null"); if (is_nul) disp = 1;
+        if (!is_nul && (!strncmp(n, "\\Device\\", 8) || !strncmp(n, "\\KnownDlls", 10))) return ST_NOT_FOUND;
         { /* "C:\dir\" names the same object as "C:\dir" (CreateDirectory("C:\windows\Installer\") from msi, then files inside it); keep "\??\C:\" */
           size_t L = strlen(n), keep = !strncmp(n, "\\??\\", 4) && nt_drive_of(n) >= 0 ? 7 : 1; while (L > keep && n[L - 1] == '\\') n[--L] = 0; }
         int rc = nt_to_host(n, hp, sizeof hp);
+        if (is_nul) { snprintf(hp, sizeof hp, "/dev/null"); rc = 0; }
         { const char *fs = getenv("NT_FILESUB"), *eq = fs ? strchr(fs, '=') : 0;   /* debug: NT_FILESUB=<substr>=<hostpath>, read-only opens with access 0x80100080 only */
           if (eq && (access == 0x80100080 || getenv("NT_FILESUB_ANY"))) {   /* NT_FILESUB_ANY: every open of the path, the loader's image map included */ char sub[256]; snprintf(sub, sizeof sub, "%.*s", (int)(eq - fs), fs); if (strcasestr(n, sub)) { snprintf(hp, sizeof hp, "%s", eq + 1); rc = 0; fprintf(stderr, "[filesub] %s -> %s\n", n, hp); } } }
         struct stat st; int exists = !rc && stat(hp, &st) == 0;
