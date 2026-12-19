@@ -10,6 +10,8 @@
                           nekoNT with today's GPU bridge DLL instead of the test build; its own column
   bench.py run nekont --direct [--nvapi]
   bench.py run proton --profile      and      bench.py run nekont --direct --profile --light      (then compare.py)
+                          profile runs record where the CPU time goes by themselves: play as usual and /bench 30 at the spot; each
+                          capture gets a sampleN folder with that window's profile
                           WoW makes its Vulkan calls itself (ntlayer-direct, NT_DIRECT=Wow.exe); its own column. A run in which WoW did
                           not go direct is kept aside and left out of the report
   bench.py report         compare every recorded capture
@@ -325,13 +327,17 @@ def perf_problem(returncode, data):
     return None
 
 
+def next_sample_number(out):
+    """1 + the highest sampleN folder (not samples.jsonl, which a glob for sample* also matched)."""
+    return 1 + max((int(m.group(1)) for p in out.iterdir() if p.is_dir() and (m := re.fullmatch(r"sample(\d+)", p.name))), default=0)
+
+
 def sample(cgroup, out, seconds=30):
     """Where the CPU time goes for `seconds`: per thread from /proc, and per function with perf where the kernel allows it."""
     if not cgroup or not game_running(cgroup):
         print("WoW is not running yet.", flush=True)
         return
-    n = len(list(out.glob("sample*"))) + 1
-    d = out / f"sample{n}"
+    d = out / f"sample{next_sample_number(out)}"
     d.mkdir()
     pids = cgroup_pids(cgroup)
     procs = {pid: cmdline(pid) for pid in pids}
@@ -366,6 +372,109 @@ def sample(cgroup, out, seconds=30):
         return
     got = "perf and " if perf else ""
     print(f"done: {got}thread times saved in {d}. Type sample again for another, or quit WoW and press Enter.", flush=True)
+
+
+class AutoProfile(threading.Thread):
+    """--profile without typing anything during play: perf on the game for its whole life (249 Hz, the same on both sides, so the pair stays
+    fair) and every thread's CPU time every 2 s. After the run, cut() turns the window of each /bench capture into a sampleN folder as
+    sample() makes it (sample.json, maps.<pid>, perf.txt), which compare.py reads."""
+
+    def __init__(self, sampler, out):
+        super().__init__(daemon=True)
+        self.sampler, self.out, self.done = sampler, out, threading.Event()
+        self.pid, self.sessions, self.snaps, self.procs = None, [], [], {}   # sessions: (pid, data file, perf process, started at, monotonic)
+        self.offset = time.time() - time.monotonic()                         # wall clock (WoW's capture times) minus perf's -k mono clock
+        self.perf_ok = int(Path("/proc/sys/kernel/perf_event_paranoid").read_text()) <= 1
+
+    def find_game(self):
+        for pid in cgroup_pids(self.sampler.cgroup):
+            try:
+                if GAME_CMDLINE.search(Path(f"/proc/{pid}/cmdline").read_bytes()):
+                    return pid
+            except OSError:
+                pass
+        return None
+
+    def start_perf(self, pid):
+        self.pid = pid
+        if not self.perf_ok:
+            return
+        data = self.out / f"session{len(self.sessions) + 1}.data"
+        with (self.out / "perf.log").open("a") as log:
+            p = subprocess.Popen(["perf", "record", "-F", "249", "-g", "-k", "mono", "-o", str(data), "-p", str(pid)],
+                                 stdout=subprocess.DEVNULL, stderr=log)
+        self.sessions.append((pid, data, p, time.monotonic()))
+        print(f"profiling WoW (pid {pid}) for the whole session.", flush=True)
+
+    def run(self):
+        maps_at = 0
+        while not self.done.wait(2.0):
+            if not self.sampler.cgroup:
+                continue
+            if self.pid is None or not Path(f"/proc/{self.pid}").exists():
+                pid = self.find_game()
+                if pid and pid != self.pid:
+                    self.start_perf(pid)
+            if self.pid is None:
+                continue
+            pids = cgroup_pids(self.sampler.cgroup)
+            for p in pids:
+                if p not in self.procs:
+                    self.procs[p] = cmdline(p)
+            self.snaps.append((time.monotonic(), thread_times(pids)))
+            if time.monotonic() - maps_at > 20:
+                try:
+                    (self.out / f"maps.{self.pid}").write_text(Path(f"/proc/{self.pid}/maps").read_text())
+                    maps_at = time.monotonic()
+                except OSError:
+                    pass
+
+    def stop(self):
+        self.done.set()
+        self.join(timeout=10)
+        for _, _, p, _ in self.sessions:
+            if p.poll() is None:
+                p.send_signal(signal.SIGINT)   # perf writes its header on SIGINT; it also stops by itself when WoW exits
+            try:
+                p.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    def cut(self, captures):
+        if not self.perf_ok:
+            print("perf was blocked (kernel.perf_event_paranoid > 1): no profile, frame rates only.")
+            return
+        for c in captures:
+            w1 = c["stop"] - self.offset                     # WoW's stop time is whole seconds, rounded down: the window stays inside the capture
+            w0 = w1 - c["elapsed"] + 1
+            sess = [s for s in self.sessions if s[3] <= w0]
+            before = [s for s in self.snaps if s[0] <= w0]
+            after = [s for s in self.snaps if s[0] >= w1]
+            if not sess or not before or not after:
+                print(f"no profile for capture {c['label']}: WoW was not being recorded for all of it")
+                continue
+            pid, data, p, _ = sess[-1]
+            problem = perf_problem(0 if p.returncode in (None, 0, -signal.SIGINT) else p.returncode, data)   # perf re-raises the SIGINT that ends it
+            if problem:
+                print(f"no profile for capture {c['label']}: {problem} (details: {self.out / 'perf.log'})")
+                continue
+            (t0, a), (t1, b) = before[-1], after[0]
+            threads = [{"pid": k[0], "tid": k[1], "name": b[k][1], "cores": (b[k][0] - a.get(k, (0,))[0]) / (t1 - t0)} for k in b]
+            threads.sort(key=lambda x: -x["cores"])
+            d = self.out / f"sample{next_sample_number(self.out)}"
+            d.mkdir()
+            if (self.out / f"maps.{pid}").exists():
+                shutil.copyfile(self.out / f"maps.{pid}", d / f"maps.{pid}")
+            with open(d / "perf.txt", "w") as f:
+                r = subprocess.run(["perf", "script", "-i", str(data), "--time", f"{w0:.6f},{w1:.6f}", "-F", "pid,tid,ip,sym,dso"],
+                                   stdout=f, stderr=subprocess.PIPE, text=True)
+            (d / "sample.json").write_text(json.dumps({"start": w0 + self.offset, "stop": w1 + self.offset, "label": c["label"],
+                                                       "procs": {str(k): v for k, v in self.procs.items()}, "threads": threads}))
+            lines = sum(1 for line in open(d / "perf.txt", errors="replace") if line and not line.startswith(("\t", "\n")))
+            print(f"profile of capture {c['label']}: {lines} samples over {w1 - w0:.0f} s -> {d}" + (f" (perf script: {r.stderr.strip()[:200]})" if r.returncode else ""))
+        for _, data, _, _ in self.sessions:   # the whole-session recordings are large; the cut windows are what is kept
+            if any(self.out.glob("sample[0-9]*/perf.txt")):
+                data.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- waits
@@ -591,7 +700,7 @@ def run(side, profile=False, settings=(), bridge=None, direct=False, nvapi=False
             info += f"\n{p} {hashlib.sha256(p.read_bytes()).hexdigest()}"
         (out / "nekont-build.txt").write_text(info + "\n")
         print(f"testing nekoNT build: {binary}")
-    since, saved, sampler = int(time.time()), [], None
+    since, saved, sampler, autoprof = int(time.time()), [], None, None
     env = {k: v for k, v in os.environ.items() if not k.startswith(("NT_", "DXVK_", "VKD3D_", "MANGOHUD"))}
     if side == "nekont":
         env["NT_VKPACE"] = "0"   # otherwise a visible window is paced to about the refresh rate
@@ -602,7 +711,7 @@ def run(side, profile=False, settings=(), bridge=None, direct=False, nvapi=False
     if trace:
         env.update(trace_env())
         print("recording the Windows requests (a large local log in this run's folder): only start WoW to character selection, then quit")
-    column = " ".join([side, *(["direct"] if direct else []), *(["nvapi"] if nvapi else []), *sorted(settings), *([f"bridge={bridge}"] if bridge else []), *([ntdll_label(ntdll)] if ntdll else []), *(f"{p.name}={hashlib.sha256(p.read_bytes()).hexdigest()[:8]}" for p in system32), *(["trace"] if trace else [])])   # a changed setting is never averaged with the plain runs
+    column = " ".join([side, *(["direct"] if direct else []), *(["nvapi"] if nvapi else []), *sorted(settings), *([f"bridge={bridge}"] if bridge else []), *([ntdll_label(ntdll)] if ntdll else []), *(f"{p.name}={hashlib.sha256(p.read_bytes()).hexdigest()[:8]}" for p in system32), *(["trace"] if trace else []), *(["profile-run"] if profile else [])])   # a changed setting is never averaged with the plain runs
     if settings:
         print("with " + " ".join(sorted(settings)))
     if profile:
@@ -620,25 +729,26 @@ def run(side, profile=False, settings=(), bridge=None, direct=False, nvapi=False
             print(f"testing {p.name}: {p}")
         sampler = Sampler(unit, out / "samples.jsonl")
         sampler.start()
+        if profile:
+            autoprof = AutoProfile(sampler, out)
+            autoprof.start()
+            if not autoprof.perf_ok:
+                print("perf is blocked (kernel.perf_event_paranoid > 1): this profile run will record frame rates and thread times only.")
         with open(out / "launch.log", "w") as log:
             subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--"]
                              + LAUNCH[side], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL,
                              start_new_session=True)
         print(f"\nBattle.net is starting under {side}. Press Play and load your character.")
-        if not profile:   # a profile run has its own steps: showing both sets got a /bench recorded instead of a sample
-            print("Then in game chat:\n"
-                  "  /bench 120 <scene name>      then /reload when it says done\n"
-                  "When you have finished every scene, quit WoW, then press Enter here.\n")
-        commands = None
-        if profile:
-            commands = {"sample": lambda: sample(sampler.cgroup, out)}
-            print("PROFILE RUN: no /bench needed. When your character is where you want to measure and the scene is running,\n"
-                  "type  sample  here (not in WoW's chat) and press Enter, then go back to WoW and keep playing for 30 s.\n"
-                  "When this terminal says  done  and names the saved sample, quit WoW and press Enter here.\n", flush=True)
-        wait_for_finish(lambda: game_running(sampler.cgroup), sys.stdin, commands)
+        print("Then in game chat:\n"
+              f"  /bench {30 if profile else 120} <scene name>      then /reload when it says done\n"
+              "When you have finished every scene, quit WoW, then press Enter here.\n"
+              + ("(Profile run: where the CPU time goes is recorded by itself for each /bench; nothing to type here.)\n" if profile else ""), flush=True)
+        wait_for_finish(lambda: game_running(sampler.cgroup), sys.stdin)
     finally:
         # a second Ctrl+C must not cut off the cleanup and leave your files changed
         old_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if autoprof:
+            autoprof.stop()
         if sampler:
             sampler.done.set()
             sampler.join(timeout=10)
@@ -654,29 +764,29 @@ def run(side, profile=False, settings=(), bridge=None, direct=False, nvapi=False
                     for line in re.findall(r"(GpuInfo: .*|Using shader family \w+|NVIDIA driver_version.*)", text):
                         print(f"  WoW reported: {line}")
         captures = collect(since, int(time.time()))
-        if profile:   # profiling slows the game: never a benchmark result, so no captures.json
+        if profile:   # perf ran for the whole session on both sides: the captures go in a "profile-run" column of their own
+            autoprof.cut(captures)
             if TERMINAL_LOG.exists():
                 shutil.copyfile(TERMINAL_LOG, out / "terminal.log")
             if ntdll:   # before restore(): the file in the prefix is what is judged
                 judge_profile(ntdll, NTDLL_PLACE, [p.read_text(errors="replace") for p in (out / "launch.log", TERMINAL_LOG)
                                                    if p.exists() and p.stat().st_mtime >= since], out)
-        else:
-            name = "captures.json"
-            if direct or ntdll:   # the launcher sends nekoNT's messages to its terminal log, so look there as well as in what we captured
-                logs = [p.read_text(errors="replace") for p in (out / "launch.log", TERMINAL_LOG)
-                        if p.exists() and p.stat().st_mtime >= since]
-                if TERMINAL_LOG.exists():
-                    shutil.copyfile(TERMINAL_LOG, out / "terminal.log")
-                why_ntdll = ntdll_took(ntdll, NTDLL_PLACE, logs) if ntdll else None
-                why_ntdll = why_ntdll or system32_took(system32)
-                if why_ntdll:
-                    name = "captures-invalid.json"
-                    print(f"INVALID RUN: {why_ntdll}, so these captures are left out of the report.")
-                if direct and not went_direct(logs):
-                    name = "captures-invalid.json"   # report() does not read it
-                    print("INVALID RUN: WoW did not report the direct driver, so these captures are left out of the report. "
-                          f"See the route lines in {out / 'terminal.log'}")
-            (out / name).write_text(json.dumps({"side": column, "captures": captures}))
+        name = "captures.json"
+        if direct or ntdll:   # the launcher sends nekoNT's messages to its terminal log, so look there as well as in what we captured
+            logs = [p.read_text(errors="replace") for p in (out / "launch.log", TERMINAL_LOG)
+                    if p.exists() and p.stat().st_mtime >= since]
+            if TERMINAL_LOG.exists():
+                shutil.copyfile(TERMINAL_LOG, out / "terminal.log")
+            why_ntdll = ntdll_took(ntdll, NTDLL_PLACE, logs) if ntdll else None
+            why_ntdll = why_ntdll or system32_took(system32)
+            if why_ntdll:
+                name = "captures-invalid.json"
+                print(f"INVALID RUN: {why_ntdll}, so these captures are left out of the report.")
+            if direct and not went_direct(logs):
+                name = "captures-invalid.json"   # report() does not read it
+                print("INVALID RUN: WoW did not report the direct driver, so these captures are left out of the report. "
+                      f"See the route lines in {out / 'terminal.log'}")
+        (out / name).write_text(json.dumps({"side": column, "captures": captures}))
         restore()
         signal.signal(signal.SIGINT, old_sigint)
     if profile:
@@ -792,7 +902,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["install", "run", "report", "restore", "waits"])
     ap.add_argument("side", nargs="?", choices=["proton", "nekont"])
-    ap.add_argument("--profile", action="store_true", help="record where CPU time goes (type sample during the run)")
+    ap.add_argument("--profile", action="store_true", help="also record where CPU time goes, for each /bench capture (nothing to type during the run)")
     ap.add_argument("--light", action="store_true", help="with --profile on nekont: leave nekoNT's own tracing off, to compare with a Proton sample")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="a variable for this run: NT_... for nekont, VKD3D_... for proton")
     ap.add_argument("--bridge", choices=["installed"], help="nekont only: keep the environment's own nekovk.dll instead of the test build")
