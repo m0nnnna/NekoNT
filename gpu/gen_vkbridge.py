@@ -68,7 +68,7 @@ COND = {('VkWriteDescriptorSet', 'pImageInfo'): dtin(IMG_DT), ('VkWriteDescripto
         ('VkPhysicalDeviceImageDrmFormatModifierInfoEXT', 'pQueueFamilyIndices'): 's->sharingMode == VK_SHARING_MODE_CONCURRENT',
         ('VkFramebufferCreateInfo', 'pAttachments'): '!(s->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT)'}
 # extensions only the direct driver carries (see the end of emit): their commands take pointers to pointers or unions of addresses
-DIRECT_EXTS = {'VK_KHR_acceleration_structure'}
+DIRECT_EXTS = {'VK_KHR_acceleration_structure', 'VK_EXT_descriptor_buffer'}
 RET32 = {'VkResult', 'VkBool32', 'uint32_t', 'int32_t'}
 RET64 = {'uint64_t', 'VkDeviceAddress', 'VkDeviceSize'}
 
