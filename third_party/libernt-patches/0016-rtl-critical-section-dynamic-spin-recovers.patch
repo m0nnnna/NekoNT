@@ -1,0 +1,40 @@
+--- a/sdk/lib/rtl/critical.c
++++ b/sdk/lib/rtl/critical.c
+@@ -31,6 +31,10 @@
+ /* FUNCTIONS *****************************************************************/
+ 
+ #define RTLP_DEFAULT_CRITICAL_SECTION_SPIN_COUNT 2000
++/* dynamic spin (critical sections initialized with spin count 0): one off each time an acquirer had to sleep, one back each time the spin got the
++   lock, never below the floor. It used to only go down, so a busy lock reached 0 within a second and then always slept (a 7-thread test fell from
++   4-5 to 2.1 M acquisitions/s, Proton 3.4) and could never recover, since at 0 no spin succeeds to raise it again. */
++#define RTLP_MIN_DYNAMIC_SPIN_COUNT 256
+ 
+ #define CS_LOCK_BIT          0x1
+ #define CS_WAKE_BIT          0x2
+@@ -507,7 +511,17 @@
+         if (OldValue & CS_LOCK_BIT)
+         {
+             if (InterlockedCompareExchange(&CriticalSection->LockCount, OldValue - CS_LOCK_BIT, OldValue) == OldValue)
++            {
++                ULONG_PTR Spin = CriticalSection->SpinCount;
++                /* got it while spinning (not on the first look): the spin paid off, so let a decayed dynamic count grow back */
++                if ((Spin & RTL_CRITICAL_SECTION_FLAG_DYNAMIC_SPIN) &&
++                    SpinCount != (ULONG)(Spin & ~RTL_CRITICAL_SECTION_ALL_FLAG_BITS) &&
++                    (Spin & ~RTL_CRITICAL_SECTION_ALL_FLAG_BITS) < RTLP_DEFAULT_CRITICAL_SECTION_SPIN_COUNT)
++                {
++                    CriticalSection->SpinCount = Spin + 1;
++                }
+                 goto Acquired;
++            }
+             continue;
+         }
+ 
+@@ -557,7 +571,7 @@
+ 
+     if (Woken &&
+         (CriticalSection->SpinCount & RTL_CRITICAL_SECTION_FLAG_DYNAMIC_SPIN) &&
+-        (CriticalSection->SpinCount & ~RTL_CRITICAL_SECTION_ALL_FLAG_BITS))
++        (CriticalSection->SpinCount & ~RTL_CRITICAL_SECTION_ALL_FLAG_BITS) > RTLP_MIN_DYNAMIC_SPIN_COUNT)
+     {
+         CriticalSection->SpinCount--;
+     }

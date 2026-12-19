@@ -49,6 +49,19 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
   creator, then resumed. Rebuild rtl/workitem.c in the tree before tools/wowbench/build-ntdll.sh (it links it through a private thin librtl.a).
 - 0014-win32k-nccalcsize-null-lppos: WM_NCCALCSIZE with wParam TRUE and a NULL lppos faulted when packed for another thread and when
   unpacked. Needed once processes share one win32k (NT_SESSION=1). Changes win32k.sys.
+- 0015-rtl-lfh-per-thread-active-blocks: three gaps in the heap front end (sdk/lib/rtl/heaplfh.c) made small allocations from several threads queue
+  on the heap lock. (1) A bucket only turned on with more than 16 blocks of its size in use at once, so a size allocated and freed in step never
+  reached the front end; it now also turns on once its usage count passes 0xFF00 (about 2000 allocations), as on Windows. (2) User blocks were a
+  fixed 4 KB (16 slots of a few hundred bytes), so the active block ran out every few allocations and each refill took the heap lock; each new
+  block of a bucket is now twice the last, up to 64 KB. (3) One active block per bucket meant every thread compare-exchanged the same free-list
+  word; there are now 8, picked by thread id. A 7-thread HeapAlloc/HeapFree test went from 64 to 340 Mops/s (Proton: 200), one size from 12 to
+  377; one thread is unchanged; peak memory fell (57 -> 27 MB, threads no longer pile up). WoW's main thread waited about 2.6 ms a frame on the
+  heap lock. Build for tests with tools/wowbench/build-ntdll.sh, which does not touch the LiberNT tree. Drop if upstream does the same.
+- 0016-rtl-critical-section-dynamic-spin-recovers: a critical section initialized with spin count 0 gets a dynamic spin count (2000) that dropped by one
+  each time an acquirer had to sleep and never rose, so a busy lock reached 0 within a second and then slept on every contention for good. It now
+  also grows back by one each time the spin gets the lock, and never drops below 256. 7 threads on one lock: 2.1 M acquisitions/s once decayed (half
+  the runs), 4.2-4.75 in every run now (Proton 3.4). Only matters with more than one processor in the PEB (NekoNT reported 1 until 2026-12-19).
+  Build for tests with tools/wowbench/build-ntdll.sh. Drop if upstream does the same.
 
 `newer-base/` is not applied by apply.sh. `nekont-newer-liberNT-work.patch` is NekoNT's other LiberNT work (d2d1, combase/roapi, esent, kernelbase,
 shcore, shlwapi, wininet cookies, widl metadata, appxdeploymentclient, virtiogpu, ...) written against a newer LiberNT (main-nt10, upstream commit

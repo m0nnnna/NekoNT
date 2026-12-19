@@ -1,0 +1,128 @@
+--- a/sdk/lib/rtl/heaplfh.c
++++ b/sdk/lib/rtl/heaplfh.c
+@@ -20,6 +20,8 @@
+ #define RTLP_LFH_USAGE_MASK 0x1F
+ #define RTLP_LFH_USAGE_LIMIT 0x10
+ #define RTLP_LFH_USAGE_MAX 0xFFDE
++#define RTLP_LFH_USAGE_ACTIVATE 0xFF00
++#define RTLP_LFH_AFFINITY 8
+ #define RTLP_LFH_NO_SLOT 0xFFFFFFFF
+ 
+ typedef struct _RTLP_LFH_USER_BLOCK
+@@ -51,7 +53,9 @@
+ {
+     LIST_ENTRY UserBlocks;
+     ULONG BlockCount;
+-    PRTLP_LFH_USER_BLOCK volatile Active;
++    /* one active user block per affinity slot (thread id), as Windows keeps one per processor group slot: with a single active block every
++       thread allocating the size compare-exchanged the same free-list word, and 7 threads on one size ran at a fifth of one thread's rate */
++    PRTLP_LFH_USER_BLOCK volatile Active[RTLP_LFH_AFFINITY];
+     PRTLP_LFH_USER_BLOCK volatile PartialList;
+     PRTLP_LFH_USER_BLOCK Spare;
+ } RTLP_LFH_BUCKET, *PRTLP_LFH_BUCKET;
+@@ -131,6 +135,13 @@
+ }
+ 
+ static
++ULONG
++RtlpLfhAffinitySlot(VOID)
++{
++    return ((ULONG)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread >> 2) & (RTLP_LFH_AFFINITY - 1);
++}
++
++static
+ LONGLONG
+ RtlpLfhReadFreeState(PRTLP_LFH_USER_BLOCK Block)
+ {
+@@ -370,7 +381,7 @@
+ 
+ static
+ PRTLP_LFH_USER_BLOCK
+-RtlpLfhCreateUserBlock(PHEAP Heap, ULONG Bucket, SIZE_T SlotSize)
++RtlpLfhCreateUserBlock(PHEAP Heap, ULONG Bucket, SIZE_T SlotSize, ULONG BlockCount)
+ {
+     PRTLP_LFH_USER_BLOCK Block;
+     SIZE_T Header, Bytes, Count;
+@@ -378,7 +389,10 @@
+     PHEAP_ENTRY Entry;
+ 
+     Header = ROUND_UP(sizeof(RTLP_LFH_USER_BLOCK), HEAP_ENTRY_SIZE);
+-    Count = (RTLP_LFH_USER_BLOCK_BYTES - Header) / SlotSize;
++    /* Each new user block of a bucket is twice the last, 4 KB up to 64 KB, as Windows grows a bucket's subsegments with use: at a fixed 4 KB a
++       busy bucket of a few hundred bytes held 16 slots, so with several threads allocating it the active block ran out every few allocations
++       and every refill took the heap lock (a 7-thread small-allocation test ran at a third of Proton's rate, waiting on that lock). */
++    Count = ((RTLP_LFH_USER_BLOCK_BYTES << (BlockCount < 4 ? BlockCount : 4)) - Header) / SlotSize;
+     if (Count < RTLP_LFH_MIN_SLOTS)
+         Count = RTLP_LFH_MIN_SLOTS;
+     Bytes = Header + Count * SlotSize + HEAP_ENTRY_SIZE;
+@@ -473,19 +487,19 @@
+ 
+ static
+ BOOLEAN
+-RtlpLfhRefill(PHEAP Heap, PRTLP_LFH_BUCKET BucketData, ULONG Bucket, SIZE_T SlotSize, PRTLP_LFH_USER_BLOCK Empty)
++RtlpLfhRefill(PHEAP Heap, PRTLP_LFH_BUCKET BucketData, ULONG Bucket, SIZE_T SlotSize, ULONG Affinity, PRTLP_LFH_USER_BLOCK Empty)
+ {
+     PRTLP_LFH_USER_BLOCK Block;
+ 
+     RtlEnterHeapLock(Heap->LockVariable, TRUE);
+-    Block = BucketData->Active;
++    Block = BucketData->Active[Affinity];
+     if (Block == Empty)
+     {
+         Block = RtlpLfhTakePartial(BucketData);
+ 
+         if (!Block)
+         {
+-            Block = RtlpLfhCreateUserBlock(Heap, Bucket, SlotSize);
++            Block = RtlpLfhCreateUserBlock(Heap, Bucket, SlotSize, BucketData->BlockCount);
+             if (Block)
+             {
+                 InsertHeadList(&BucketData->UserBlocks, &Block->Link);
+@@ -494,7 +508,7 @@
+         }
+ 
+         if (Block)
+-            InterlockedExchangePointer((PVOID *)&BucketData->Active, Block);
++            InterlockedExchangePointer((PVOID *)&BucketData->Active[Affinity], Block);
+     }
+     RtlLeaveHeapLock(Heap->LockVariable);
+     return Block != NULL;
+@@ -506,7 +520,7 @@
+     PRTLP_LFH_HEAP Lfh;
+     PRTLP_LFH_BUCKET BucketData;
+     PRTLP_LFH_USER_BLOCK Block;
+-    ULONG Bucket;
++    ULONG Bucket, Affinity;
+     SIZE_T SlotSize;
+     PVOID Ptr;
+ 
+@@ -519,7 +533,11 @@
+ 
+     if (!RtlpLfhBucketEnabled(Heap, Bucket))
+     {
+-        if ((Heap->FrontEndHeapUsageData[Bucket] & RTLP_LFH_USAGE_MASK) <= RTLP_LFH_USAGE_LIMIT)
++        /* As Windows: a bucket turns on with more than 16 blocks of its size in use, OR once its count passes 0xFF00 (each backend allocation
++           adds 0x21 and each free takes 1 off, so about 2000 allocations of that size). Without the second rule a size allocated and freed in
++           step (a game's per-frame objects) never reached the front end: every such allocation and free took the heap lock. */
++        USHORT Usage = Heap->FrontEndHeapUsageData[Bucket];
++        if ((Usage & RTLP_LFH_USAGE_MASK) <= RTLP_LFH_USAGE_LIMIT && Usage <= RTLP_LFH_USAGE_ACTIVATE)
+             return NULL;
+ 
+         RtlEnterHeapLock(Heap->LockVariable, TRUE);
+@@ -537,13 +555,14 @@
+ 
+     SlotSize = RtlpLfhSlotSize(Size);
+     BucketData = &Lfh->Buckets[Bucket];
++    Affinity = RtlpLfhAffinitySlot();
+ 
+     for (;;)
+     {
+-        Block = ReadPointerAcquire((PVOID const volatile *)&BucketData->Active);
++        Block = ReadPointerAcquire((PVOID const volatile *)&BucketData->Active[Affinity]);
+         if (Block && (Ptr = RtlpLfhPopSlot(Block, Size, Flags)))
+             break;
+-        if (!RtlpLfhRefill(Heap, BucketData, Bucket, SlotSize, Block))
++        if (!RtlpLfhRefill(Heap, BucketData, Bucket, SlotSize, Affinity, Block))
+             return NULL;
+     }
+ 
