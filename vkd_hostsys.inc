@@ -90,14 +90,14 @@ static void hostsys_forward(ucontext_t *uc)
 #include <sys/wait.h>
 static volatile int hostsys_st_got;
 static void hostsys_st_sig(int s) { (void)s; hostsys_st_got = 1; }
-static void *hostsys_st_thread(void *a) { *(int *)a = getpid() > 0; return NULL; }
+static void *hostsys_st_thread(void *a) { *(int *)a = (getpid)() > 0;   /* the real libc call: this checks forwarding */ return NULL; }
 static void hostsys_selftest(void)
 {
     const char *fail = NULL; static char altmem[64 << 10]; stack_t old, mine = { altmem, 0, sizeof altmem }, back;
     sigset_t usr1, now, was; sigemptyset(&usr1); sigaddset(&usr1, SIGUSR1);
     sud_selector = BLOCK;
 #define HCHECK(x) do { if (!fail && !(x)) fail = #x; } while (0)
-    HCHECK(getpid() > 0);
+    HCHECK((getpid)() > 0);
     { pthread_t t; int ran = 0; HCHECK(pthread_create(&t, 0, hostsys_st_thread, &ran) == 0 && pthread_join(t, 0) == 0 && ran); }
     HCHECK(sud_selector == BLOCK);                       /* creator not left unblocked */
     pthread_sigmask(SIG_SETMASK, 0, &was);

@@ -19,6 +19,11 @@ static DWORD WINAPI evwaiter(void *a) { (void)a; if (WaitForSingleObject(ev_auto
 static volatile LONG apc_ran;
 static VOID CALLBACK apcfn(ULONG_PTR p) { (void)p; apc_ran = 1; }
 static DWORD WINAPI alertwait(void *a) { (void)a; DWORD r = WaitForSingleObjectEx(ev_man, 3000, TRUE); return r; }
+static HANDLE mx; static volatile LONG mx_inside, mx_overlap; static LONG mx_count;   /* NtReleaseMutant is served without a trap too */
+static DWORD WINAPI mxworker(void *a) { int n = (int)(intptr_t)a; for (int i = 0; i < n; i++) { if (WaitForSingleObject(mx, 3000) != WAIT_OBJECT_0) { fails++; fprintf(out, "FAIL mutex wait\n"); break; }
+    if (InterlockedIncrement(&mx_inside) != 1) InterlockedIncrement(&mx_overlap); mx_count++; InterlockedDecrement(&mx_inside); if (!ReleaseMutex(mx)) { fails++; fprintf(out, "FAIL ReleaseMutex\n"); break; } } return 0; }
+static DWORD WINAPI mxholder(void *a) { (void)a; WaitForSingleObject(mx, INFINITE); return 0; }   /* exits owning it: abandoned */
+static DWORD WINAPI mxnotowner(void *a) { (void)a; SetLastError(0); return !ReleaseMutex(mx) && GetLastError() == ERROR_NOT_OWNER; }
 static volatile LONG spin_progress;
 static DWORD WINAPI waiter_forever(void *a) { HANDLE h = (HANDLE)a; for (;;) { WaitForSingleObject(h, INFINITE); InterlockedIncrement(&spin_progress); } return 0; }
 
@@ -47,6 +52,17 @@ int main(int argc, char **argv)
       ReleaseSemaphore(sem, 1, 0); SetEvent(ev_auto);
       CHECK(WaitForMultipleObjects(3, hs, TRUE, 100) == WAIT_OBJECT_0, "wait-all with all signaled"); CHECK(WaitForSingleObject(sem, 0) == WAIT_TIMEOUT && WaitForSingleObject(ev_auto, 0) == WAIT_TIMEOUT, "wait-all consumed them"); ResetEvent(ev_man); }
     { HANDLE mu = CreateMutexA(0, FALSE, 0); CHECK(WaitForSingleObject(mu, 0) == WAIT_OBJECT_0 && WaitForSingleObject(mu, 0) == WAIT_OBJECT_0, "mutex is recursive"); ReleaseMutex(mu); ReleaseMutex(mu); CloseHandle(mu); }
+    { mx = CreateMutexA(0, FALSE, 0); LONG prev = 0;
+      CHECK(WaitForSingleObject(mx, 0) == WAIT_OBJECT_0 && WaitForSingleObject(mx, 0) == WAIT_OBJECT_0, "recursive take");
+      CHECK(((LONG (NTAPI *)(HANDLE, LONG *))GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtReleaseMutant"))(mx, &prev) >= 0 && prev == -1, "NtReleaseMutant previous count %ld (want -1)", (long)prev);
+      CHECK(ReleaseMutex(mx), "second release"); SetLastError(0); CHECK(!ReleaseMutex(mx) && GetLastError() == ERROR_NOT_OWNER, "release when free err=%lu", GetLastError());
+      WaitForSingleObject(mx, 0); HANDLE t = CreateThread(0, 0, mxnotowner, 0, 0, 0); DWORD code = 0; WaitForSingleObject(t, 3000); GetExitCodeThread(t, &code); CloseHandle(t);
+      CHECK(code == 1, "another thread cannot release it"); ReleaseMutex(mx);
+      HANDLE th[6]; for (int i = 0; i < 6; i++) th[i] = CreateThread(0, 0, mxworker, (void *)(intptr_t)20000, 0, 0);
+      CHECK(WaitForMultipleObjects(6, th, TRUE, 60000) == WAIT_OBJECT_0, "mutex workers finish"); for (int i = 0; i < 6; i++) CloseHandle(th[i]);
+      CHECK(mx_count == 120000 && mx_overlap == 0, "mutual exclusion: count=%ld overlap=%ld", (long)mx_count, (long)mx_overlap);
+      t = CreateThread(0, 0, mxholder, 0, 0, 0); WaitForSingleObject(t, 3000); CloseHandle(t);
+      CHECK(WaitForSingleObject(mx, 1000) == WAIT_ABANDONED, "owner exited: abandoned"); CHECK(ReleaseMutex(mx), "release after abandoned"); CloseHandle(mx); }
 
     /* many producers and consumers: nothing lost, nothing made up */
     { HANDLE th[16]; int n = 0; for (int i = 0; i < 6; i++) th[n++] = CreateThread(0, 0, consumer, 0, 0, 0);

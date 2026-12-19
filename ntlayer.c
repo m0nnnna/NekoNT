@@ -49,6 +49,15 @@ static __thread unsigned long alt_lo, alt_hi;   /* this thread's sigaltstack (SS
 #include <vulkan/vulkan.h>
 #endif
 
+/* getpid() is a real syscall (glibc no longer caches it), and in ntlayer-direct libc's syscalls are outside SUD's exempt range, so each one is a
+   SIGSYS round trip (~1 us). win32k asks PsGetCurrentProcessId and the shared-lock owner checks ask for the pid ~25 times per empty PeekMessage.
+   The pid is cached; every fork here goes through glibc fork(), whose atfork child handler clears it (a vfork child only _exits or execs). */
+static int nt_pid_cache;
+static void nt_pid_atfork_child(void) { nt_pid_cache = 0; }
+__attribute__((constructor)) static void nt_pid_init(void) { pthread_atfork(NULL, NULL, nt_pid_atfork_child); }
+static inline pid_t nt_getpid(void) { int p = __atomic_load_n(&nt_pid_cache, __ATOMIC_RELAXED); if (!p) { p = (int)syscall(SYS_getpid); __atomic_store_n(&nt_pid_cache, p, __ATOMIC_RELAXED); } return p; }
+#define getpid() nt_getpid()
+
 #define PR_SET_SYSCALL_USER_DISPATCH 59
 #define PR_SYS_DISPATCH_ON 1
 #define MS __attribute__((ms_abi))
@@ -4102,13 +4111,15 @@ static int rd_fast(u32 id, greg_t *r)
    same ut_fast code as a plain call: only when rdfsbase is a registered ntlayer TLS (not WoW64's TEB32, not a foreign thread), the thread has a
    direct stack and is not already inside one; it switches to that stack, keeps rdi/rsi/rdx/r8-r10/xmm0-15, and returns the status like the
    syscall would. Anything else (baton held, NT_SERIAL, no uthread, ...) restores rax/args and jumps to a patched stub's `syscall; ret`. */
-/* The sync services nt_direct also takes (NT_NODIRECTSYNC=1: off): the NT waits, NtReleaseSemaphore and the event calls, which sigsys_handler serves
+/* The sync services nt_direct also takes (NT_NODIRECTSYNC=1: off): the NT waits, NtReleaseSemaphore, NtReleaseMutant, NtYieldExecution and the event calls, which sigsys_handler serves
    with the baton and the ordinary dispatcher. Here the same dispatcher runs as a plain call (no SIGSYS round trip), baton and all, so a wait still
    blocks exactly as it does there. Not for an alertable wait (a queued APC is delivered by rewriting the interrupted context, which only the trap has),
    nor with the baton already held. */
-static u32 nt_dsync_id[6] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
-static const char *const nt_dsync_nm[6] = { "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtReleaseSemaphore", "NtSetEvent", "NtResetEvent", "NtClearEvent" };
-static int nt_dsync_k(u32 id) { for (int k = 0; k < 6; k++) if (nt_dsync_id[k] == id) return k; return -1; }
+#define NT_DSYNC_N 8
+static u32 nt_dsync_id[NT_DSYNC_N] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
+static const char *const nt_dsync_nm[NT_DSYNC_N] = { "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtReleaseSemaphore", "NtSetEvent", "NtResetEvent", "NtClearEvent",
+                                                     "NtReleaseMutant", "NtYieldExecution" };   /* Wow's main thread releases a mutex and (in an empty PeekMessage) yields about once a frame */
+static int nt_dsync_k(u32 id) { for (int k = 0; k < NT_DSYNC_N; k++) if (nt_dsync_id[k] == id) return k; return -1; }
 static u64 nt_dsync(int k, u32 id, u64 a0, u64 a1, u64 a2, u64 a3, u64 usp)
 {
     struct nthread *nme = ntk_tls_me; struct uthread *me = ut_me;
@@ -4119,6 +4130,8 @@ static u64 nt_dsync(int k, u32 id, u64 a0, u64 a1, u64 a2, u64 a3, u64 usp)
     if (k == 1) c.a[4] = ((u64 *)usp)[5];   /* NtWaitForMultipleObjects: the timeout is the fifth argument, above the return address and the shadow space */
     if (IS_ALERTABLE(name, c.a)) return ~0ull;
     ut_kill_check(me);
+    if (k == 7) { sched_yield(); return ST_OK; }   /* NtYieldExecution: really give up the CPU, as Windows does (the dispatcher only returns ST_OK; the trap's
+                                                      own cost used to stand in for a yield), and without the baton so nobody waits on it meanwhile */
     int took = nt_baton_enter();
     h_cursys = name; h_cursp = (const u64 *)usp; h_allocfail = 0; apc_alertable = 0;
     ut_preempt();
@@ -4186,14 +4199,14 @@ static void sst_timer_trap(struct sst *s, const greg_t *r)
 static void nt_direct_patch(u8 *nt)
 {
     if (getenv("NT_NODIRECT") || !ntk_par() || getenv("NT_NOFAST") || !(getauxval(AT_HWCAP2) & 2)) return;   /* HWCAP2_FSGSBASE: rdfsbase */
-    static const char *nm[12] = { "NtQueryPerformanceCounter", "NtAlertThreadByThreadId", "NtWaitForAlertByThreadId", "NtWaitForKeyedEvent", "NtReleaseKeyedEvent", "NtReadFile",
-                                  "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtReleaseSemaphore", "NtSetEvent", "NtResetEvent", "NtClearEvent" };
+    static const char *nm[6 + NT_DSYNC_N] = { "NtQueryPerformanceCounter", "NtAlertThreadByThreadId", "NtWaitForAlertByThreadId", "NtWaitForKeyedEvent", "NtReleaseKeyedEvent", "NtReadFile",
+                                  "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtReleaseSemaphore", "NtSetEvent", "NtResetEvent", "NtClearEvent", "NtReleaseMutant", "NtYieldExecution" };
     ut_fast_init(); int n = 0;
     int rd = !getenv("NT_NODIRECTREAD") && rd_fast_on();   /* NtReadFile: only the cached-read case rd_fast serves; the rest takes its own syscall */
     int sy = !getenv("NT_NODIRECTSYNC");
-    { const char *mk = getenv("NT_DIRECTSYNC"); unsigned mask = mk ? (unsigned)strtoul(mk, NULL, 16) : 0x3f;   /* NT_DIRECTSYNC=<hex>: which of the six (diagnostic) */
-      if (sy) for (int k = 0; k < 6; k++) if (mask >> k & 1) for (u32 i = 0; i < 0x1000; i++) if (sysnames[i] && !strcmp(sysnames[i], nt_dsync_nm[k])) nt_dsync_id[k] = i; }
-    for (int k = 0; k < 12; k++) {
+    { const char *mk = getenv("NT_DIRECTSYNC"); unsigned mask = mk ? (unsigned)strtoul(mk, NULL, 16) : 0xff;   /* NT_DIRECTSYNC=<hex>: which of the eight (diagnostic) */
+      if (sy) for (int k = 0; k < NT_DSYNC_N; k++) if (mask >> k & 1) for (u32 i = 0; i < 0x1000; i++) if (sysnames[i] && !strcmp(sysnames[i], nt_dsync_nm[k])) nt_dsync_id[k] = i; }
+    for (int k = 0; k < 6 + NT_DSYNC_N; k++) {
         u32 id = k < 5 ? ut_fid[k] : k == 5 ? (rd ? rd_fid : ~0u) : (sy ? nt_dsync_id[k - 6] : ~0u);
         u8 *s = find_export(nt, nm[k]); if (!s || ((u64)s & 31) || id == ~0u) continue;
         if (s[0] != 0x4c || s[1] != 0x8b || s[2] != 0xd1 || s[3] != 0xb8 || *(u32 *)(s + 4) != id || s[8] != 0x0f || s[9] != 0x05 || s[10] != 0xc3) continue;
