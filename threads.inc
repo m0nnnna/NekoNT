@@ -14,6 +14,7 @@ struct uthread { greg_t *volatile regs; u32 tid; u8 *teb; volatile int exited; u
     volatile int drv;   /* direct driver calls: 1 inside; written only by the thread itself (vkd_gate.inc vkd_set_drv) */
     volatile int drv_counted;   /* process exit counted it as exited while it was inside (under vkd_exit_lk) */
 #endif
+    volatile int fw_sl;   /* threads in (or entering) FUTEX_WAIT on fw: ut_poke skips the wake syscall while it is 0 */
 };
 #define UT_MAX 1024
 static struct uthread *uthreads[UT_MAX]; static int nuthreads;
@@ -54,7 +55,7 @@ static void ut_park(struct uthread *u)
         int seq = __atomic_load_n(&u->fw, __ATOMIC_SEQ_CST);
         ut_kill_check(u);
         if (!__atomic_load_n(&u->suspended, __ATOMIC_SEQ_CST)) break;
-        syscall(SYS_futex, &u->fw, FUTEX_WAIT_PRIVATE, seq, NULL, NULL, 0);
+        __atomic_add_fetch(&u->fw_sl, 1, __ATOMIC_SEQ_CST); syscall(SYS_futex, &u->fw, FUTEX_WAIT_PRIVATE, seq, NULL, NULL, 0); __atomic_sub_fetch(&u->fw_sl, 1, __ATOMIC_RELAXED);
     }
     if (held && !ntk_held) ntk_baton_acquire(ntk_tls_me);
 }
@@ -611,7 +612,11 @@ static NTSTATUS ut_wait(u32 cnt, u64 *hs, int any, i64p tmo)
 static void ut_poke(struct uthread *u)
 {
     if (ws_on()) u->waker = ws_tid();
-    __atomic_add_fetch(&u->fw, 1, __ATOMIC_SEQ_CST); syscall(SYS_futex, &u->fw, FUTEX_WAKE_PRIVATE, 0x7fffffff, NULL, NULL, 0);
+    /* FUTEX_WAKE only when the thread is in (or entering) the futex wait: a spinning or running target sees the bumped fw by itself, and the wake was
+       a host syscall for nothing (Wine wakes only a sleeper too). Dekker on fw / fw_sl, both seq_cst: a waiter that counts itself in after our bump
+       hands FUTEX_WAIT a stale seq and returns at once; one counted in before it is seen here. */
+    __atomic_add_fetch(&u->fw, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&u->fw_sl, __ATOMIC_SEQ_CST)) syscall(SYS_futex, &u->fw, FUTEX_WAKE_PRIVATE, 0x7fffffff, NULL, NULL, 0);
     if (ntk_held) ntk_kick((const void *)&u->fw);
 }
 /* a pending NtTerminateThread of this (non-main) thread: exit now (takes the baton for ut_exit) */
@@ -667,6 +672,9 @@ static void ut_fw_wait(struct uthread *u, int seq, int timed, i64 deadline, i64 
         for (;;) { for (int i = 0; i < 32; i++) { if (__atomic_load_n(&u->fw, __ATOMIC_ACQUIRE) != seq) { hit = 1; goto spun; } __builtin_ia32_pause(); }
             i64 t = ntk_now100(); if (t - t0 >= spin || (timed && t >= deadline)) break; }
     spun:
+        if (stat && hit) { static u64 hist[12]; i64 dt = ntk_now100() - t0; __atomic_fetch_add(&hist[dt / 5 < 11 ? dt / 5 : 11], 1, __ATOMIC_RELAXED);   /* 0.5 us bins */
+            if (!(n_spin & ((1 << 18) - 1)) && n_spin) { char ln[256]; int o = snprintf(ln, sizeof ln, "[fwspin] hits by time to the wake (0.5 us bins):");
+                for (int k = 0; k < 12; k++) o += snprintf(ln + o, sizeof ln - o, " %llu", (unsigned long long)hist[k]); fprintf(stderr, "%s\n", ln); } }
         u->sp_bad = hit ? (u->sp_bad > 4 ? u->sp_bad - 4 : 0) : (u->sp_bad < UT_SP_MAX ? u->sp_bad + 1 : UT_SP_MAX);
         if (stat) { __atomic_fetch_add(&n_hit, hit, __ATOMIC_RELAXED);
             if (!(__atomic_add_fetch(&n_spin, 1, __ATOMIC_RELAXED) & ((1 << 18) - 1)))
@@ -676,7 +684,7 @@ static void ut_fw_wait(struct uthread *u, int seq, int timed, i64 deadline, i64 
 sleep:;
     struct timespec ts, *tp = NULL;
     if (timed) { i64 left = deadline - ntk_now100(); if (left <= 0) return; ts.tv_sec = left / 10000000; ts.tv_nsec = (left % 10000000) * 100; tp = &ts; }
-    syscall(SYS_futex, &u->fw, FUTEX_WAIT_PRIVATE, seq, tp, NULL, 0);
+    __atomic_add_fetch(&u->fw_sl, 1, __ATOMIC_SEQ_CST); syscall(SYS_futex, &u->fw, FUTEX_WAIT_PRIVATE, seq, tp, NULL, 0); __atomic_sub_fetch(&u->fw_sl, 1, __ATOMIC_RELAXED);
 }
 /* NtWaitForAlertByThreadId: the alert is a sticky per-thread bit, consumed by the wait that sees it (KeWaitForAlertByThreadId, LiberNT ntos/ke/waitobj.c) */
 /* [alertwait]: an alert wait (RtlWaitOnAddress, so also WaitOnAddress, the threadpool's worker start, ...) still unanswered after UT_AW_REPORT

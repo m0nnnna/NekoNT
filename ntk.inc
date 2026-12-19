@@ -825,6 +825,18 @@ static u64 ntk_map_sec(struct ksec *k, u64 *pbase, u64 *psize, u64 off, int kern
 K(ZwAllocateVirtualMemory)(void *proc, u64 *base, u64 zb, u64 *size, u32 type, u32 prot) { u32 old = 0; return (u32)vm_op('A', base, size, type, prot, &old); }
 /* While reaping, user addresses belong to the dead process: the same address here is our own memory, so nothing there is freed or unmapped. */
 K(ZwFreeVirtualMemory)(void *proc, u64 *base, u64 *size, u32 type) { u32 old = 0; if (ntk_reaping && base && *base < 0x7ff000000000ull) return 0; return (u32)vm_op('F', base, size, type, 0, &old); }
+/* win32k's ZwYieldExecution (co_IntGetPeekMessage, when an empty PeekMessage finds nothing and PM_NOYIELD is not set; the user lock is already left):
+   resolved to the ntdll stub it was a second SIGSYS trap inside every empty PeekMessage (~2 us). Here it yields as Windows and Wine do, with the
+   baton released so a thread that waits on it can run meanwhile. */
+K(ZwYieldExecution)(void)
+{
+    char sel = sud_selector; sud_selector = ALLOW;   /* win32k runs with the selector at BLOCK: a host call from libc (outside ntlayer-direct's range) would trap */
+    struct nthread *me = ntk_tls_me; int rel = me && ntk_held && ntk_par();
+    if (rel) ntk_baton_release(me);
+    sched_yield();
+    if (rel) ntk_baton_acquire(me);
+    sud_selector = sel; return 0;
+}
 K(MmMapViewInSessionSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0, 1); }
 K(MmMapViewInSystemSpace)(struct ksec *k, u64 *base, u64 *size) { return ntk_map_sec(k, base, size, 0, 1); }
 K(MmMapViewOfSection)(struct ksec *k, void *proc, u64 *base, u64 zb, u64 commit, i64p off, u64 *size, u32 inh, u32 alloc, u32 prot) { u64 r = ntk_map_sec(k, base, size, off ? (u64)*off : 0, 0); if (getenv("NT_MMLOG")) fprintf(stderr, "[ntk] MmMapViewOfSection k=%p size=%#lx -> %#lx\n", k, size ? *size : 0, r); return r; }
@@ -1685,7 +1697,7 @@ static const struct kfn kfns[] = {
     { "ExAcquireResourceExclusiveLite", (void *)k_LockXTry }, { "ExEnterCriticalRegionAndAcquireResourceExclusive", (void *)k_LockX },
     { "ExEnterCriticalRegionAndAcquireResourceShared", (void *)k_LockS }, { "ExIsResourceAcquiredExclusiveLite", (void *)k_IsOwnedX },
     { "ExAcquireRundownProtection", (void *)k_One }, { "KeIsAttachedProcess", (void *)k_Nop },
-    KF(ZwAllocateVirtualMemory), KF(ZwFreeVirtualMemory), KF(SeQueryAuthenticationIdToken), KF(RtlCreateAtomTable), KF(RtlDestroyAtomTable), KF(RtlAddAtomToAtomTable), KF(RtlLookupAtomInAtomTable), KF(RtlDeleteAtomFromAtomTable), KF(RtlPinAtomInAtomTable), KF(RtlQueryAtomInAtomTable), KF(MmCreateSection), KF(MmMapViewInSessionSpace), KF(MmMapViewInSystemSpace), KF(MmMapViewOfSection), KF(MmUnmapViewOfSection), KF(MmUnmapViewInSessionSpace), KF(MmUnmapViewInSystemSpace),
+    KF(ZwAllocateVirtualMemory), KF(ZwFreeVirtualMemory), KF(ZwYieldExecution), KF(SeQueryAuthenticationIdToken), KF(RtlCreateAtomTable), KF(RtlDestroyAtomTable), KF(RtlAddAtomToAtomTable), KF(RtlLookupAtomInAtomTable), KF(RtlDeleteAtomFromAtomTable), KF(RtlPinAtomInAtomTable), KF(RtlQueryAtomInAtomTable), KF(MmCreateSection), KF(MmMapViewInSessionSpace), KF(MmMapViewInSystemSpace), KF(MmMapViewOfSection), KF(MmUnmapViewOfSection), KF(MmUnmapViewInSessionSpace), KF(MmUnmapViewInSystemSpace),
     KF(MmSecureVirtualMemory), KF(MmUnsecureVirtualMemory), KF(ObCreateObject), KF(ObInsertObject), KF(ObReferenceObjectByHandle),
     KF(ObReferenceObjectByPointer), KF(ObOpenObjectByPointer), KF(ObOpenObjectByName), KF(ObCloseHandle), KF(ObGetObjectType),
     KF(ObSetHandleAttributes), KF(ObFindHandleForObject), KF(PsLookupProcessByProcessId), KF(PsLookupThreadByThreadId),

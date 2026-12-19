@@ -4124,13 +4124,15 @@ static int rd_fast(u32 id, greg_t *r)
    with the baton and the ordinary dispatcher. Here the same dispatcher runs as a plain call (no SIGSYS round trip), baton and all, so a wait still
    blocks exactly as it does there. Not for an alertable wait (a queued APC is delivered by rewriting the interrupted context, which only the trap has),
    nor with the baton already held. */
-#define NT_DSYNC_N 8
-static u32 nt_dsync_id[NT_DSYNC_N] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
+#define NT_DSYNC_N 9
+static u32 nt_dsync_id[NT_DSYNC_N] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
 static const char *const nt_dsync_nm[NT_DSYNC_N] = { "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtReleaseSemaphore", "NtSetEvent", "NtResetEvent", "NtClearEvent",
-                                                     "NtReleaseMutant", "NtYieldExecution" };   /* Wow's main thread releases a mutex and (in an empty PeekMessage) yields about once a frame */
+                                                     "NtReleaseMutant", "NtYieldExecution", "NtQueryDebugFilterState" };   /* Wow's main thread releases a mutex and (in an empty PeekMessage) yields about once a frame;
+                                                        every DbgPrint asks for its filter (WoW's main thread: >1000 a second while loading) */
 static int nt_dsync_k(u32 id) { for (int k = 0; k < NT_DSYNC_N; k++) if (nt_dsync_id[k] == id) return k; return -1; }
 static u64 nt_dsync(int k, u32 id, u64 a0, u64 a1, u64 a2, u64 a3, u64 usp)
 {
+    if (k == 8) return ST_OK;   /* NtQueryDebugFilterState: the filter is off, as do_syscall answers; no state, so no thread or baton needed */
     struct nthread *nme = ntk_tls_me; struct uthread *me = ut_me;
     if (!nme || !me || ntk_held) return ~0ull;
     const char *name = sysnames[id];   /* SCIS compares these interned pointers */
@@ -4215,11 +4217,12 @@ static void nt_direct_patch(u8 *nt)
 {
     if (getenv("NT_NODIRECT") || !ntk_par() || getenv("NT_NOFAST") || !(getauxval(AT_HWCAP2) & 2)) return;   /* HWCAP2_FSGSBASE: rdfsbase */
     static const char *nm[6 + NT_DSYNC_N] = { "NtQueryPerformanceCounter", "NtAlertThreadByThreadId", "NtWaitForAlertByThreadId", "NtWaitForKeyedEvent", "NtReleaseKeyedEvent", "NtReadFile",
-                                  "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtReleaseSemaphore", "NtSetEvent", "NtResetEvent", "NtClearEvent", "NtReleaseMutant", "NtYieldExecution" };
+                                  "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtReleaseSemaphore", "NtSetEvent", "NtResetEvent", "NtClearEvent", "NtReleaseMutant", "NtYieldExecution",
+                                  "NtQueryDebugFilterState" };
     ut_fast_init(); int n = 0;
     int rd = !getenv("NT_NODIRECTREAD") && rd_fast_on();   /* NtReadFile: only the cached-read case rd_fast serves; the rest takes its own syscall */
     int sy = !getenv("NT_NODIRECTSYNC");
-    { const char *mk = getenv("NT_DIRECTSYNC"); unsigned mask = mk ? (unsigned)strtoul(mk, NULL, 16) : 0xff;   /* NT_DIRECTSYNC=<hex>: which of the eight (diagnostic) */
+    { const char *mk = getenv("NT_DIRECTSYNC"); unsigned mask = mk ? (unsigned)strtoul(mk, NULL, 16) : 0x1ff;   /* NT_DIRECTSYNC=<hex>: which of the nine (diagnostic) */
       if (sy) for (int k = 0; k < NT_DSYNC_N; k++) if (mask >> k & 1) for (u32 i = 0; i < 0x1000; i++) if (sysnames[i] && !strcmp(sysnames[i], nt_dsync_nm[k])) nt_dsync_id[k] = i; }
     for (int k = 0; k < 6 + NT_DSYNC_N; k++) {
         u32 id = k < 5 ? ut_fid[k] : k == 5 ? (rd ? rd_fid : ~0u) : (sy ? nt_dsync_id[k - 6] : ~0u);
@@ -4587,7 +4590,11 @@ int main(int argc, char **argv)
                     if (trace || getenv("NT_CEFLOG")) fprintf(stderr, "[dxvk %d] child %s\\%s.exe: NT_DXVK=1 (parent had none)\n", (int)getpid(), ip, stem); } } } }
 
     *(u64 *)(peb + 0x10) = (u64)exe_pe.base; *(u64 *)(peb + 0x20) = (u64)params;
-    *(u32 *)(peb + 0xb8) = 1; *(u32 *)(peb + 0x118) = 10; *(u32 *)(peb + 0x11c) = 0; *(u16 *)(peb + 0x120) = (u16)os_build(); *(u32 *)(peb + 0x124) = 2;
+    /* NumberOfProcessors: the count GetSystemInfo and NUMBER_OF_PROCESSORS report (64 at most, as the affinity map). It was 1, and ntdll reads it to
+       decide whether to spin at all: every critical section (and the heap lock) skipped spinning and slept on each contention, where Windows
+       and Wine spin first - a contended lock ran at 60% of Proton's rate with 7 threads. */
+    { long np = sysconf(_SC_NPROCESSORS_ONLN); *(u32 *)(peb + 0xb8) = (u32)(np < 1 ? 1 : np > 64 ? 64 : np); }
+    *(u32 *)(peb + 0x118) = 10; *(u32 *)(peb + 0x11c) = 0; *(u16 *)(peb + 0x120) = (u16)os_build(); *(u32 *)(peb + 0x124) = 2;
     if (getenv("NT_SNAPS")) *(u32 *)(peb + 0xbc) = 0x2;
     /* PEB64 heap tunables (Windows' MmHeap* defaults, as the PEB32 gets below): HeapSegmentReserve, HeapSegmentCommit, HeapDeCommitTotalFreeThreshold,
        HeapDeCommitFreeBlockThreshold. They were 0: ntdll's RtlCreateHeap takes them from here, so every heap extension reserved just the request
