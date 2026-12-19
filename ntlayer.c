@@ -3406,6 +3406,53 @@ static void nt_uret_try(ucontext_t *uc)
 #endif
 static int ws_is_main_fwd(void);
 static void sst_timer_trap(struct sst *s, const greg_t *r);
+/* EnumDisplaySettings(NULL, ENUM_CURRENT_SETTINGS) without a trap (NT_NOEDCACHE=1: off). Wine answers it in-process from a cached mode
+   (0.18 us); here every call trapped into win32k (2.7 us) - WoW asks about once a frame, launchers in loops. The first trapped call fills a
+   copy of the DEVMODEW win32k returned and rewrites the win32u stub it came from, keeping its `syscall; ret` in place (a thread inside the
+   call returns there): the padding after it gets `mov r10,rcx; mov eax,ID; mov r11,nt_direct; jmp r11`, then the stub's first two bytes
+   become a jmp to it (one aligned 2-byte store). nt_direct serves a matching request from the copy; anything else, and any call while the
+   mode may be changing, falls back to the trap. NtUserChangeDisplaySettings makes the generation odd for its duration and even after, so a
+   copy filled across a change is never served. Per process: off in the shared session, where another process can change the mode. */
+static u32 ed_id = ~0u, ed_cds_id = ~0u; static int ed_on = -1;
+static volatile u32 ed_gen, ed_lock, ed_cgen = 1, ed_flags; static u8 ed_dm[220];   /* sizeof(DEVMODEW) */
+static void ed_init(void)
+{
+    if (ed_on >= 0) return;
+    ed_on = nt_direct_fb && kp_fd < 0 && !getenv("NT_NOEDCACHE");
+    for (u32 i = 0x1000; i < 8192; i++) if (sysnames[i]) { if (!strcmp(sysnames[i], "NtUserEnumDisplaySettings")) ed_id = i; else if (!strcmp(sysnames[i], "NtUserChangeDisplaySettings")) ed_cds_id = i; }
+    if (ed_id == ~0u || ed_cds_id == ~0u) ed_on = 0;
+}
+static void ed_lk(void) { while (__atomic_exchange_n(&ed_lock, 1, __ATOMIC_ACQUIRE)) __builtin_ia32_pause(); }
+static void ed_ul(void) { __atomic_store_n(&ed_lock, 0, __ATOMIC_RELEASE); }
+static int ed_want(u64 dev, u64 mode, u64 dm) { return !dev && (u32)mode == 0xFFFFFFFFu && dm >= 0x10000 && dm < 0x7fff00000000ull && *(u16 *)(dm + 68) == 220 && *(u16 *)(dm + 70) == 0; }   /* dmSize, dmDriverExtra */
+/* nt_direct: 1 if served from the copy */
+static int ed_fast(u64 dev, u64 mode, u64 dm, u64 flags)
+{
+    if (ed_on <= 0 || !ed_want(dev, mode, dm)) return 0;
+    u8 tmp[220]; int ok = 0; ed_lk();
+    if (ed_cgen == __atomic_load_n(&ed_gen, __ATOMIC_ACQUIRE) && !(ed_cgen & 1) && ed_flags == (u32)flags) { memcpy(tmp, ed_dm, sizeof tmp); ok = 1; }
+    ed_ul(); if (ok) memcpy((void *)dm, tmp, sizeof tmp); return ok;
+}
+/* trap path, around a win32k call: before (g0 = generation) and after it */
+static u32 ed_before(u32 id) { ed_init(); if (ed_on > 0 && id == ed_cds_id) return __atomic_add_fetch(&ed_gen, 1, __ATOMIC_SEQ_CST) | 0x80000000u; return __atomic_load_n(&ed_gen, __ATOMIC_ACQUIRE); }
+static void ed_after(u32 id, u32 g0, u64 *a, int ok, greg_t *r)
+{
+    if (ed_on <= 0) return;
+    if (id == ed_cds_id) { if (g0 & 0x80000000u) __atomic_add_fetch(&ed_gen, 1, __ATOMIC_SEQ_CST); return; }
+    if (id != ed_id || !ok || (g0 & 1) || !ed_want(a[0], a[1], a[2])) return;
+    ed_lk(); if (__atomic_load_n(&ed_gen, __ATOMIC_ACQUIRE) == g0) { memcpy(ed_dm, (void *)a[2], sizeof ed_dm); ed_flags = (u32)a[3]; ed_cgen = g0; } ed_ul();
+    static volatile int patched; if (patched) return;
+    u8 *st = (u8 *)r[REG_RIP] - 10;   /* the stub's `syscall` is at +8; rip is after it */
+    if (((u64)st & 31) || st[0] != 0x4c || st[1] != 0x8b || st[2] != 0xd1 || st[3] != 0xb8 || *(u32 *)(st + 4) != id || st[8] != 0x0f || st[9] != 0x05 || st[10] != 0xc3) return;
+    for (int i = 11; i < 32; i++) if (st[i] && !strchr("\x66\x2e\x0f\x1f\x84\x90\xcc", st[i])) return;
+    if (__atomic_exchange_n(&patched, 1, __ATOMIC_SEQ_CST)) return;
+    u8 *pg = (u8 *)((u64)st & ~0xfffull); if (mprotect(pg, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC)) return;
+    u8 t[21] = { 0x4c, 0x8b, 0xd1, 0xb8 }; memcpy(t + 4, &id, 4); t[8] = 0x49; t[9] = 0xbb; u64 tgt = (u64)nt_direct; memcpy(t + 10, &tgt, 8); t[18] = 0x41; t[19] = 0xff; t[20] = 0xe3;
+    memcpy(st + 11, t, sizeof t); __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n((u16 *)st, (u16)(0xeb | (9 << 8)), __ATOMIC_SEQ_CST);   /* jmp st+11 */
+    mprotect(pg, 0x1000, PROT_READ | PROT_EXEC);
+    if (trace || getenv("NT_DIRECTLOG")) fprintf(stderr, "[direct] NtUserEnumDisplaySettings stub at %p calls ntlayer directly\n", (void *)st);
+}
 static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
 {
     ucontext_t *uc = ctx; greg_t *r = uc->uc_mcontext.gregs;
@@ -3481,7 +3528,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
     const char *name = id < 8192 && sysnames[id] ? sysnames[id] : "NtUnknown";
     static __thread char unkname[32]; if (name[2] == 'U' && !strcmp(name, "NtUnknown")) { snprintf(unkname, sizeof unkname, "NtUnknown#%x", (unsigned)id); name = unkname; }
     NTSTATUS st; u64 kret = 0; int kdone = 0;
-    if (id >= 0x1000) { if (!ENVC("NT_WIN32K")) st = (NTSTATUS)0xC000001C; else { sud_selector = BLOCK; st = ntk_syscall(id, c.a, &kret); sud_selector = ALLOW; if (st == 0) { kdone = 1; } } }
+    if (id >= 0x1000) { if (!ENVC("NT_WIN32K")) st = (NTSTATUS)0xC000001C; else { u32 edg = ed_before(id); sud_selector = BLOCK; st = ntk_syscall(id, c.a, &kret); sud_selector = ALLOW; if (st == 0) { kdone = 1; } ed_after(id, edg, c.a, st == 0 && (u32)kret == 0, r); } }
     else if (id == 0xFEE) st = ntgpu_syscall(&c);
     else { if (slow) { struct handle *sh = c.a[0] ? h_get(c.a[0]) : NULL; if (sh && sh != &htab[MAXH-1] && sh->path[0]) snprintf(sl_path, sizeof sl_path, "%s", sh->path); }
            h_cursys = name; h_cursp = sp; h_allocfail = 0;
@@ -4170,7 +4217,8 @@ u64 nt_direct_c(u32 id, u64 a0, u64 a1, u64 a3, u64 a2, u64 usp)
     u64 ws_t0 = 0; if (ws_on()) { ws_waker_clear(); ws_t0 = ws_clock(CLOCK_MONOTONIC); }
     int sk = nt_dsync_k(id);
     if (sk >= 0) { u64 v = nt_dsync(sk, id, a0, a1, a2, a3, usp); served = v != ~0ull; if (served) r[REG_RAX] = (greg_t)v; }
-    else if (id == nt_direct_rdid) { r[REG_R8] = (greg_t)a2; r[REG_RSP] = (greg_t)usp; served = rd_fast(id, r); }   /* args 5..9 are on the guest stack */
+    else if (id == nt_direct_rdid) { r[REG_R8] = (greg_t)a2; r[REG_RSP] = (greg_t)usp; served = rd_fast(id, r); }
+    else if (id == ed_id) { served = ed_fast(a0, a1, a2, a3); if (served) r[REG_RAX] = 0; }   /* args 5..9 are on the guest stack */
     else served = ut_fast(id, r);
     if (served) { if (ws_t0) ws_add(id, ws_t0, usp, a1); nt_scstat(id, 1); res = (u32)r[REG_RAX]; if (uk == 1) me->dregs[REG_RAX] = (greg_t)res; }
     ut_k_leave(uk);
