@@ -37,6 +37,7 @@ struct aud_str { int used; u64 hdev; u32 rate, ch, bits, flt; int state; i64 pla
 struct aud_pkt { int active, sched, str; u32 isz; u64 iosb, evt; u8 *info, *data; u32 bytes; u64 seq; i64 start, end; };
 static struct aud_str aud_s[AUD_MAXS];
 static struct aud_pkt aud_p[AUD_MAXP];
+static int aud_nactive;   /* active packets: aud_poll runs on every wait and wake */
 static u64 aud_seq, aud_nhdev = 0x5000;
 static i64 aud_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (i64)t.tv_sec * 10000000 + t.tv_nsec / 100; }
 static u32 aud_bps(struct aud_str *s) { return s->rate * s->ch * (s->bits / 8); }
@@ -81,7 +82,7 @@ static void aud_complete(struct aud_pkt *p, NTSTATUS st)
     *(u32 *)(p->info + 36) = st == 0 ? p->bytes : 0;
     put_iosb(p->iosb, st, st == 0 ? p->isz : 0);
     struct handle *e = h_get(p->evt); if (e && e->type == H_EVENT) { *ev_sig(e) = 1; ntk_kick(ev_sig(e)); }
-    p->active = 0;
+    if (p->active) aud_nactive--; p->active = 0;
 }
 static void aud_cancel_str(struct aud_str *s) { for (int i = 0; i < AUD_MAXP; i++) if (aud_p[i].active && &aud_s[aud_p[i].str] == s) aud_complete(&aud_p[i], (NTSTATUS)0xC0000120); }
 static void aud_sched(struct aud_str *s)
@@ -97,6 +98,7 @@ static void aud_sched(struct aud_str *s)
 }
 static void aud_poll(void)
 {
+    if (!aud_nactive) return;
     i64 now = 0;
     for (int i = 0; i < AUD_MAXP; i++) { struct aud_pkt *p = &aud_p[i]; if (!p->active) continue;
         if (!p->sched) aud_sched(&aud_s[p->str]);
@@ -108,7 +110,7 @@ static NTSTATUS aud_write(struct handle *h, u64 evt, u64 iosb, u8 *buf, u32 len)
     struct aud_str *s = aud_find(aud_rdp(L, buf, L->hdev)); if (!s) return (NTSTATUS)0xC0000008;
     u32 bytes = *(u32 *)(buf + L->dused); u8 *data = (u8 *)(uintptr_t)aud_rdp(L, buf, L->data);
     for (int i = 0; i < AUD_MAXP; i++) if (!aud_p[i].active) {
-        struct aud_pkt *p = &aud_p[i]; memset(p, 0, sizeof *p); p->active = 1; p->str = (int)(s - aud_s); p->iosb = iosb_async(iosb); p->evt = evt; p->info = buf; p->isz = L->sz; p->data = data; p->bytes = bytes; p->seq = ++aud_seq;
+        struct aud_pkt *p = &aud_p[i]; memset(p, 0, sizeof *p); p->active = 1; aud_nactive++; p->str = (int)(s - aud_s); p->iosb = iosb_async(iosb); p->evt = evt; p->info = buf; p->isz = L->sz; p->data = data; p->bytes = bytes; p->seq = ++aud_seq;
         if (s->state == 3 && getenv("NT_AUDIO_TRACE")) fprintf(stderr, "[aud] write %u bytes\n", bytes);
         put_iosb(p->iosb, 0x103, 0); aud_sched(s); return 0x103; }
     return (NTSTATUS)0xC000009A;

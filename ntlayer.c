@@ -1916,6 +1916,23 @@ static ssize_t file_rw(struct handle **hp, struct handle *snap, int wr, int fd, 
 
 static int ntk_global_atom(const u16 *nm, u32 chars, int add, u16 *atom, u32 *st);   /* ntk.inc */
 static int ntk_query_atom(u16 atom, void *out, u32 len, u32 *retlen, u32 *st);
+/* NtReleaseSemaphore and the event calls: do_syscall's, and nt_dsync's without walking its list of services (they sit hundreds of names down) */
+static NTSTATUS nt_sem_release(struct sc *c)
+{
+    struct handle *h = h_get(A(0)); if (!h || h->type != H_SEMA || !h->ss) return ST_INVALID_HANDLE; struct sstate *s = h->ss; int add = (int)A(1); if (add <= 0) return ST_INVALID_PARAM;
+    int cur = __atomic_load_n(&s->count, __ATOMIC_ACQUIRE);
+    do { if (s->max && (u32)cur + (u32)add > (u32)s->max) return (NTSTATUS)0xC0000047; /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */ } while (!__atomic_compare_exchange_n(&s->count, &cur, cur + add, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    if (A(2)) *(u32 *)A(2) = (u32)cur; ntk_kick(&s->count); return ST_OK;
+}
+static NTSTATUS nt_event_op(const char *name, struct sc *c)   /* NtSetEvent, NtResetEvent, NtClearEvent, NtPulseEvent */
+{
+    struct handle *h = h_get(A(0)); if (!h || h->type != H_EVENT) return ST_INVALID_HANDLE;
+    int set = SCIS(name, "NtSetEvent");
+    if (!SCIS(name, "NtClearEvent") && A(1)) *(u32 *)A(1) = (*ev_sig(h));
+    static int tr = -1; if (tr < 0) tr = getenv("NT_EVTRACE") != NULL;
+    if (tr) { u64 tt; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(tt)); fprintf(stderr, "[ev] tid=%u %s %#llx was=%d\n", (u32)tt, name, (unsigned long long)A(0), *ev_sig(h)); }
+    (*ev_sig(h)) = set ? 1 : 0; if (set) ntk_kick(ev_sig(h)); return ST_OK;
+}
 static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
 {
     greg_t *r = uc->uc_mcontext.gregs;
@@ -2660,10 +2677,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (sema) { htab[i].ss = calloc(1, sizeof *htab[i].ss); if (!htab[i].ss) { htab[i].type = H_NONE; return ST_NO_MEMORY; } htab[i].ss->count = (int)A(3); htab[i].ss->max = (int)A(4); } else { htab[i].signaled = 1; htab[i].attrs = 0; htab[i].ms = calloc(1, sizeof(struct mstate)); if (A(3) & 0xff) { htab[i].ms->owner = mut_me(); htab[i].ms->count = 1; } }
         htab[i].inherit = oa && (oa->attrs & 2); *(u64 *)A(0) = I2H(i); return ST_OK;
     }
-    if (IS("NtReleaseSemaphore")) { struct handle *h = h_get(A(0)); if (!h || h->type != H_SEMA || !h->ss) return ST_INVALID_HANDLE; struct sstate *s = h->ss; int add = (int)A(1); if (add <= 0) return ST_INVALID_PARAM;
-        int cur = __atomic_load_n(&s->count, __ATOMIC_ACQUIRE);
-        do { if (s->max && (u32)cur + (u32)add > (u32)s->max) return (NTSTATUS)0xC0000047; /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */ } while (!__atomic_compare_exchange_n(&s->count, &cur, cur + add, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-        if (A(2)) *(u32 *)A(2) = (u32)cur; ntk_kick(&s->count); return ST_OK; }
+    if (IS("NtReleaseSemaphore")) return nt_sem_release(c);
     if (IS("NtQuerySemaphore")) { struct handle *h = h_get(A(0)); u8 *buf = (u8 *)A(2); if (!h || h->type != H_SEMA || !h->ss) return ST_INVALID_HANDLE; if (A(3) < 8) return ST_INFO_LEN; *(u32 *)buf = (u32)h->ss->count; *(u32 *)(buf + 4) = (u32)h->ss->max; if (A(4)) *(u32 *)A(4) = 8; return ST_OK; }
     if (IS("NtReleaseMutant")) { struct handle *h = h_get(A(0)); if (!h || h->type != H_MUTANT) return ST_INVALID_HANDLE; return mut_release(h, (u32 *)A(1)); }
     if (IS("NtQueryMutant")) { /* class 0 MUTANT_BASIC_INFORMATION { LONG CurrentCount; BOOLEAN OwnedByCaller, AbandonedState; } */
@@ -2695,12 +2709,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
            There is no SCM here: report it as already started so OpenSCManager fails fast on the RPC instead (Wow.exe stalled 180 s on it). */
         if (strcasestr(n, "SvcctrlStartEvent_A3752DX")) htab[i].signaled = 1;
         htab[i].inherit = oa && (oa->attrs & 2); *(u64 *)A(0) = I2H(i); return ST_OK; }
-    if (IS("NtSetEvent") || IS("NtResetEvent") || IS("NtClearEvent") || IS("NtPulseEvent")) {
-        struct handle *h = h_get(A(0)); if (!h || h->type != H_EVENT) return ST_INVALID_HANDLE;
-        if (!IS("NtClearEvent") && A(1)) *(u32 *)A(1) = (*ev_sig(h));
-        if (getenv("NT_EVTRACE")) { u64 tt; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(tt)); fprintf(stderr, "[ev] tid=%u %s %#llx was=%d\n", (u32)tt, name, (unsigned long long)A(0), *ev_sig(h)); }
-        (*ev_sig(h)) = IS("NtSetEvent") ? 1 : 0; if (IS("NtSetEvent")) ntk_kick(ev_sig(h)); return ST_OK;
-    }
+    if (IS("NtSetEvent") || IS("NtResetEvent") || IS("NtClearEvent") || IS("NtPulseEvent")) return nt_event_op(name, c);
     if (IS("NtQueryEvent")) { struct handle *h = h_get(A(0)); u8 *buf = (u8 *)A(2); if (!h || h->type != H_EVENT) return ST_INVALID_HANDLE; if (A(3) < 8) return ST_INFO_LEN; *(u32 *)buf = h->attrs; *(u32 *)(buf + 4) = (*ev_sig(h)); if (A(4)) *(u32 *)A(4) = 8; return ST_OK; }
     if (IS("NtWaitForSingleObject") || IS("NtWaitForMultipleObjects")) {
         int multi = IS("NtWaitForMultipleObjects"); u32 cnt = multi ? (u32)A(0) : 1; u64 *hs = multi ? (u64 *)A(1) : &A(0); int any = multi ? ((u32)A(2) == 1) : 1; i64p tmo = (i64p)(multi ? A(4) : A(2));
@@ -4055,7 +4064,7 @@ static int share_request(int pid, int idx, int op, struct handle *rep, int *repf
     close(c); return ok;
 }
 /* a process with a single thread blocks while holding the baton: let the share server run meanwhile */
-static int ntk_share_window_open(void) { if (!ntk_held || ntk_nthreads > 1) return 0; pthread_mutex_unlock(&ntk_baton); return 1; }
+static int ntk_share_window_open(void) { if (!ntk_held || ntk_nthreads > 1) return 0; pthread_mutex_unlock(&ntk_baton); if (ntk_npw) ntk_wake_flush(); return 1; }
 static void ntk_share_window_close(int opened) { if (opened) pthread_mutex_lock(&ntk_baton); }
 #ifdef NT_VKD
 #include "gpu/vkd_wire.h"
@@ -4135,7 +4144,13 @@ static u64 nt_dsync(int k, u32 id, u64 a0, u64 a1, u64 a2, u64 a3, u64 usp)
     int took = nt_baton_enter();
     h_cursys = name; h_cursp = (const u64 *)usp; h_allocfail = 0; apc_alertable = 0;
     ut_preempt();
-    NTSTATUS st = do_syscall(name, &c, &fk);
+    NTSTATUS st;
+    switch (k) {   /* straight to the service, as do_syscall would reach it (ut_syscall serves the waits once there are threads) */
+    case 0: case 1: st = ut_multi() ? ut_wait(k ? (u32)c.a[0] : 1, k ? (u64 *)c.a[1] : &c.a[0], k ? (u32)c.a[2] == 1 : 1, (i64p)(k ? c.a[4] : c.a[2])) : do_syscall(name, &c, &fk); break;
+    case 2: st = nt_sem_release(&c); break;
+    case 3: case 4: case 5: st = nt_event_op(name, &c); break;
+    default: st = do_syscall(name, &c, &fk); break;
+    }
     if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A;
     nt_baton_leave(took);
     (void)id; return (u32)st;

@@ -8,6 +8,7 @@
 #include <sys/auxv.h>
 struct uthread { greg_t *volatile regs; u32 tid; u8 *teb; volatile int exited; u32 status; volatile int alert; volatile int suspended; volatile int kill_req; volatile int fw; volatile int in_user; greg_t dregs[NGREG]; int is_main; struct nthread *nth; u8 *et; int et_refs, et_gone; volatile int exiting;   /* the ETHREAD ntlayer made for it (NULL: never freed), see ut_ethread_ref */
     u8 ctx[0x4d0]; u8 itcb[0x28]; volatile u32 waker;
+    u8 sp_bad, sp_probe;   /* adaptive spin in ut_fw_wait: recent misses, waits since the last probe (this thread's own; no atomics) */
     volatile u32 al_n, al_from; volatile i64 al_t, aw_t0; volatile u64 kev_key; volatile int kev_rel;   /* the keyed event this thread is waiting or releasing on (0: none), for the dump */   /* alerts received (count, last alerter's tid, when) and the start of the current alert wait (0: none); for [alertwait] and the dump */
 #ifdef NT_VKD
     volatile int drv;   /* direct driver calls: 1 inside; written only by the thread itself (vkd_gate.inc vkd_set_drv) */
@@ -19,7 +20,16 @@ static struct uthread *uthreads[UT_MAX]; static int nuthreads;
 static u32 ut_next_tid;
 static i64 ut_slice_start;
 static u32 ut_cur_tid(void) { u64 t; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(t)); return (u32)t; }
-static struct uthread *ut_by_tid(u32 tid) { for (int i = 0, n = __atomic_load_n(&nuthreads, __ATOMIC_ACQUIRE); i < n; i++) if (uthreads[i]->tid == tid) return uthreads[i]; return NULL; }
+/* tid -> uthread: every wake (NtAlertThreadByThreadId) and some waits look a thread up, and WoW has well over a hundred threads in the list (exited
+   ones stay). Open addressing, filled where uthreads[] grows, never emptied (entries are never removed either, and tids are not reused). */
+#define UT_IXN 4096
+static struct uthread *volatile ut_ix[UT_IXN];
+static void ut_ix_add(struct uthread *u) { for (u32 i = (u->tid >> 2) & (UT_IXN - 1);; i = (i + 1) & (UT_IXN - 1)) if (!ut_ix[i]) { __atomic_store_n(&ut_ix[i], u, __ATOMIC_RELEASE); return; } }
+static struct uthread *ut_by_tid(u32 tid)
+{
+    for (u32 i = (tid >> 2) & (UT_IXN - 1), n = 0; n < UT_IXN; i = (i + 1) & (UT_IXN - 1), n++) { struct uthread *u = __atomic_load_n(&ut_ix[i], __ATOMIC_ACQUIRE); if (!u) break; if (u->tid == tid) return u; }
+    return NULL;
+}
 static struct nthread *ut_nth_by_ntid(u32 tid) { struct uthread *u = ut_by_tid(tid); return u && !u->exited ? u->nth : NULL; }
 static u32 ut_ntid_by_ethread(void *et, struct nthread **nth) { for (int i = 0, n = __atomic_load_n(&nuthreads, __ATOMIC_ACQUIRE); i < n; i++) { struct uthread *u = uthreads[i]; if (u->nth && u->nth->ethread == et) { if (nth) *nth = u->nth; return u->tid; } } return 0; }
 static struct uthread *ut_cur(void) { return ut_by_tid(ut_cur_tid()); }
@@ -194,7 +204,7 @@ static void stackon_dump(const u8 *buf, u32 len)
 static void ut_register_main(void)
 {
     if (nuthreads) return; ntk_threads_register_main(); ut_susp_init();
-    struct uthread *m = calloc(1, sizeof *m); m->tid = ut_cur_tid(); m->teb = teb; m->is_main = 1; m->nth = ntk_tls_me; ut_me = m; uthreads[nuthreads] = m; __atomic_store_n(&nuthreads, nuthreads + 1, __ATOMIC_RELEASE); ut_alive = 1; ut_next_tid = (u32)NTID(getpid()) + 4;
+    struct uthread *m = calloc(1, sizeof *m); m->tid = ut_cur_tid(); m->teb = teb; m->is_main = 1; m->nth = ntk_tls_me; ut_me = m; ut_ix_add(m); uthreads[nuthreads] = m; __atomic_store_n(&nuthreads, nuthreads + 1, __ATOMIC_RELEASE); ut_alive = 1; ut_next_tid = (u32)NTID(getpid()) + 4;
     ut_slice_start = ntk_now100();
 }
 void ut_exit(u32 status);
@@ -238,7 +248,7 @@ static void ut_sleep_bo_nx(i64 *bo, int timed, i64 deadline, i64 cap)   /* witho
 static void ut_sleep_bo(i64 *bo, int timed, i64 deadline, i64 cap)
 {
     ut_sleep_bo_nx(bo, timed, deadline, cap);
-    struct uthread *u = ut_cur(); if (u && u->kill_req && !u->is_main && !u->exiting) ut_exit(0xC000013A);
+    struct uthread *u = ut_me ? ut_me : ut_cur(); if (u && u->kill_req && !u->is_main && !u->exiting) ut_exit(0xC000013A);
 }
 /* user-mode preemption. ut_preempt only runs on syscalls, so guest code that spins without any (Firefox's Socket Thread at shutdown: IsNetTearingDown()
    makes DoPollIteration skip Poll(), and the loop only takes uncontended SRW locks/critical sections) keeps the baton forever and starves the thread
@@ -464,7 +474,7 @@ static NTSTATUS ut_create(u64 *phandle, u64 *cid, const u8 *ctx, const u8 *itcb,
         wow_init_teb32(tb, s32, s32 + ssz, (u32)NTID(getpid()), ut->tid); }
         if (ut_wow_stk) { u64 top64 = *(u64 *)(tb + 0x08); wow_init_cpu(tb, &top64, (u32)(u64)find_export(ntdll32_img, "RtlUserThreadStart"), ut_wow_start, ut_wow_arg, (u32)(u64)(s32 + ssz - 12)); *(u64 *)(tb + 0x08) = top64; }
         ut_wow_stk = NULL; }
-    ut->nth->sel = BLOCK; snprintf(ut->nth->name, sizeof ut->nth->name, "user"); uthreads[nuthreads] = ut; __atomic_store_n(&nuthreads, nuthreads + 1, __ATOMIC_RELEASE);   /* read without the baton (ut_fast) */ ut_alive++; ntk_nthreads++;
+    ut->nth->sel = BLOCK; snprintf(ut->nth->name, sizeof ut->nth->name, "user"); ut_ix_add(ut); uthreads[nuthreads] = ut; __atomic_store_n(&nuthreads, nuthreads + 1, __ATOMIC_RELEASE);   /* read without the baton (ut_fast) */ ut_alive++; ntk_nthreads++;
     ut_spin_monitor_start();
     struct ut_start *s = malloc(sizeof *s); s->ut = ut; s->nth = ut->nth;
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20);
@@ -564,7 +574,8 @@ static NTSTATUS ut_wait(u32 cnt, u64 *hs, int any, i64p tmo)
     i64 deadline; int timed = tmo_deadline(tmo, &deadline);
     unsigned spin = 0; i64 bo = 0; i64 lw0 = ntk_now100(), lwn = lw0 + 50000000;   /* lw*: log a wait that has lasted >5 s (then every 30 s) */
     for (;;) {
-        if (ntk_now100() >= lwn) { lwn = ntk_now100() + 300000000; fprintf(stderr, "[longwait] pid=%d tid=%u waited=%llds cnt=%u any=%d tmo=%lld hs:", (int)getpid(), ut_cur_tid(), (long long)((ntk_now100() - lw0) / 10000000), cnt, any, tmo ? (long long)*tmo : 0LL);
+        i64 now = ntk_now100();
+        if (now >= lwn) { lwn = now + 300000000; fprintf(stderr, "[longwait] pid=%d tid=%u waited=%llds cnt=%u any=%d tmo=%lld hs:", (int)getpid(), ut_cur_tid(), (long long)((ntk_now100() - lw0) / 10000000), cnt, any, tmo ? (long long)*tmo : 0LL);
             for (u32 k = 0; k < cnt && k < 8; k++) { struct handle *h = h_get(hs[k]); fprintf(stderr, " %#llx:%s", (unsigned long long)hs[k], h ? "" : "INVALID"); if (h) fprintf(stderr, "type=%d sig=%d path=%.60s", (int)h->type, (int)h->signaled, h->path); } fputc('\n', stderr); }
         aud_poll(); pio_poll();
         int nsig = 0, first = -1;
@@ -638,10 +649,31 @@ static void ut_fw_wait(struct uthread *u, int seq, int timed, i64 deadline, i64 
 {
     if (ntk_held) { if (!ut_multi()) { usleep(1000); return; } ntk_watch_reset(); ntk_watch((const void *)&u->fw); ut_sleep_bo_nx(bo, timed, deadline, 0); return; }
     /* spin briefly first (NT_FWSPIN=us, default 5; NT_FWSPIN=0 = off): a pairing release / alert that lands within the window skips the futex sleep and
-       its wake-up latency. Only with more than one CPU. */
-    static int spin = -1; if (spin < 0) { const char *e = getenv("NT_FWSPIN"); spin = sysconf(_SC_NPROCESSORS_ONLN) > 1 ? (e ? atoi(e) : 5) * 10 : 0; }
-    if (spin) { i64 t0 = ntk_now100(); for (;;) { for (int i = 0; i < 32; i++) { if (__atomic_load_n(&u->fw, __ATOMIC_ACQUIRE) != seq) return; __builtin_ia32_pause(); }
-        i64 t = ntk_now100(); if (t - t0 >= spin || (timed && t >= deadline)) break; } }
+       its wake-up latency. Only with more than one CPU. NT_FWADAPT=1, adaptive (off by default): a thread whose spins keep missing (a job system's idle
+       workers, which wait far longer than the window) stops spinning after UT_SP_OFF misses in a row, and tries one spin every 16th wait; a hit takes
+       4 misses off, so a thread keeps spinning while more than about one spin in five pays off. Wine does not spin here at all.
+       Off by default because WoW lost frames with it (2026-12-18 Trade District, same session: 57.6 fps adaptive, 61.9 always-spin; Proton 69.9):
+       the threads its main thread waits on slept more often, and the main thread waited about 1 ms longer per frame.
+       NT_FWSTAT=1: every 2^18 spins, print how many hit and how many waits skipped the spin. */
+    static int spin = -1, adapt = 1, stat = 0;
+    if (spin < 0) { const char *e = getenv("NT_FWSPIN"), *a = getenv("NT_FWADAPT"), *st = getenv("NT_FWSTAT");
+        adapt = a && atoi(a); stat = st && atoi(st); spin = sysconf(_SC_NPROCESSORS_ONLN) > 1 ? (e ? atoi(e) : 5) * 10 : 0; }
+    enum { UT_SP_OFF = 8, UT_SP_MAX = UT_SP_OFF + 3 };
+    if (spin) {
+        static u64 n_spin, n_hit, n_skip;
+        if (adapt && u->sp_bad >= UT_SP_OFF && ++u->sp_probe < 16) { if (stat) __atomic_fetch_add(&n_skip, 1, __ATOMIC_RELAXED); goto sleep; }
+        u->sp_probe = 0;
+        int hit = 0; i64 t0 = ntk_now100();
+        for (;;) { for (int i = 0; i < 32; i++) { if (__atomic_load_n(&u->fw, __ATOMIC_ACQUIRE) != seq) { hit = 1; goto spun; } __builtin_ia32_pause(); }
+            i64 t = ntk_now100(); if (t - t0 >= spin || (timed && t >= deadline)) break; }
+    spun:
+        u->sp_bad = hit ? (u->sp_bad > 4 ? u->sp_bad - 4 : 0) : (u->sp_bad < UT_SP_MAX ? u->sp_bad + 1 : UT_SP_MAX);
+        if (stat) { __atomic_fetch_add(&n_hit, hit, __ATOMIC_RELAXED);
+            if (!(__atomic_add_fetch(&n_spin, 1, __ATOMIC_RELAXED) & ((1 << 18) - 1)))
+                fprintf(stderr, "[fwspin] %llu spins, %.1f%% hit; %llu waits skipped the spin\n", (unsigned long long)n_spin, 100.0 * n_hit / n_spin, (unsigned long long)n_skip); }
+        if (hit) return;
+    }
+sleep:;
     struct timespec ts, *tp = NULL;
     if (timed) { i64 left = deadline - ntk_now100(); if (left <= 0) return; ts.tv_sec = left / 10000000; ts.tv_nsec = (left % 10000000) * 100; tp = &ts; }
     syscall(SYS_futex, &u->fw, FUTEX_WAIT_PRIVATE, seq, tp, NULL, 0);

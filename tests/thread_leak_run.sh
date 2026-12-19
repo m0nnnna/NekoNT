@@ -6,8 +6,9 @@
 # usage: tests/thread_leak_run.sh <ntlayer> <sysroot>
 [ $# = 2 ] || { sed -n 2,5p "$0"; exit 2; }
 NT=$1; ROOT=$2; fail=0
-# reserved address space may grow by one more of glibc's 64 MB heap areas, which appears at no fixed thread count, and 8 MB besides
-VSLACK_KB=$((65536 + 8192))
+# reserved address space may grow by one more of glibc's 64 MB heap areas, which appears at no fixed thread count (a thread that starts while the
+# last one is still freeing on its way out gets a new one), 8 MB for a cached thread stack, and up to 4 MB of heap and small blocks besides
+VSLACK_KB=$((65536 + 8192 + 4096))
 src=$(cd "$(dirname "$0")" && pwd)/thread_leak.c
 d=$(mktemp -d) || exit 1
 s32=$(ls -d "$ROOT"/c/[Ww]indows/system32 | head -n 1)

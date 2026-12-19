@@ -45,7 +45,8 @@ struct afdp {
 static u64 afd_ptr(const u8 *b, int w) { return w ? *(u32 *)b : *(u64 *)b; }
 static void afd_putptr(u8 *b, int w, u64 v) { if (w) *(u32 *)b = (u32)v; else *(u64 *)b = v; }
 static struct afdp afdps[256];
-static int afd_pending(void) { for (int i = 0; i < 256; i++) if (afdps[i].used) return 1; return 0; }
+static int afd_nused;   /* afdps entries in use: the poller asks on every sleep and wake, and the 256 entries are rarely all free to scan for nothing */
+static int afd_pending(void) { return afd_nused > 0; }
 /* Sockets created here (handle index + state), so the poller can watch their fds without walking the 4096-entry handle table on every wake.
    afd_poll's full pass runs only when something may have changed (afd_dirty: a watched fd became ready), on a coarse tick, or when a SELECT times out;
    readiness is otherwise noticed by ntk_sleep's ppoll over afd_pollfds. Before this the poller woke every 2 ms and each wake walked the handle table
@@ -260,10 +261,10 @@ static int afd_try(struct afdp *p, NTSTATUS *st, u64 *info)
     }
     *st = 0xC0000010; *info = 0; return 1;
 }
-static void afd_free(struct afdp *p) { free(p->sdata); p->sdata = NULL; p->used = 0; }
+static void afd_free(struct afdp *p) { free(p->sdata); p->sdata = NULL; if (p->used) afd_nused--; p->used = 0; }
 static int afd_nev;   /* some socket has an event mask (WSAEventSelect); refreshed by afd_poll */
 static int afd_sockok(int k) { struct handle *h = &htab[afd_socks[k].ix]; return afd_of(h) && (struct afds *)h->base == afd_socks[k].s; }
-static int afd_seldue(i64 now) { for (int i = 0; i < 256; i++) if (afdps[i].used && afdps[i].op == 9 && !afdps[i].infinite && now >= afdps[i].deadline) return 1; return 0; }
+static int afd_seldue(i64 now) { if (!afd_nused) return 0; for (int i = 0; i < 256; i++) if (afdps[i].used && afdps[i].op == 9 && !afdps[i].infinite && now >= afdps[i].deadline) return 1; return 0; }
 static void afd_poll(void)
 {
     i64 now = ntk_now100();
@@ -360,7 +361,7 @@ static int afd_connwait(struct handle *h, struct afds *s)
 }
 static NTSTATUS afd_queue(struct afdp *src, u64 iosb)
 {
-    iosb = iosb_async(iosb); for (int i = 0; i < 256; i++) if (!afdps[i].used) { afdps[i] = *src; afdps[i].iosb = iosb; afdps[i].used = 1; struct handle *e = src->evt ? h_get(src->evt) : NULL; if (e && e->type == H_EVENT) *ev_sig(e) = 0; put_iosb(iosb, 0x103, 0); return 0x103; }
+    iosb = iosb_async(iosb); for (int i = 0; i < 256; i++) if (!afdps[i].used) { afdps[i] = *src; afdps[i].iosb = iosb; afdps[i].used = 1; afd_nused++; struct handle *e = src->evt ? h_get(src->evt) : NULL; if (e && e->type == H_EVENT) *ev_sig(e) = 0; put_iosb(iosb, 0x103, 0); return 0x103; }
     free(src->sdata); return ST_NO_MEMORY;
 }
 

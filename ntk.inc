@@ -183,7 +183,13 @@ static volatile unsigned long ntk_baton_gen;   /* bumped on every hand-over; the
 static __thread int ntk_held;
 static int ntk_par_v = -1;
 static int ntk_par(void) { if (ntk_par_v < 0) ntk_par_v = !getenv("NT_SERIAL"); return ntk_par_v; }
-static void ntk_baton_release(struct nthread *me) { NTK_PUB(); me->w32thread = ntk_w32_thread; me->ethread = ntk_ethread; ntk_held = 0; pthread_mutex_unlock(&ntk_baton); }
+/* Futex wakes a baton holder makes (ntk_wake_th) are queued and sent once it has dropped the baton: a sleeper's first act on waking is to take the
+   baton back, so waking it while still holding the baton made it sleep again on the mutex at once (an extra futex wait, wake and context switch per
+   hand-off). The sleeper re-checks its objects after every wake, and nthreads are never freed, so a late or stale wake is harmless. */
+#include <linux/futex.h>
+static __thread struct nthread *ntk_pw[32]; static __thread int ntk_npw;
+static void ntk_wake_flush(void) { int n = ntk_npw; ntk_npw = 0; for (int i = 0; i < n; i++) syscall(SYS_futex, &ntk_pw[i]->kw, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+static void ntk_baton_release(struct nthread *me) { NTK_PUB(); me->w32thread = ntk_w32_thread; me->ethread = ntk_ethread; ntk_held = 0; pthread_mutex_unlock(&ntk_baton); if (ntk_npw) ntk_wake_flush(); }
 static const char *ntk_my_name(void) { return ntk_tls_me ? ntk_tls_me->name : "-"; }
 static void ntk_baton_acquire(struct nthread *me)
 {
@@ -226,11 +232,13 @@ static struct nthread *ntk_poller;
 static void ntk_watch_reset(void) { struct nthread *me = ntk_tls_me; if (me) me->nw = me->nfd = me->wany = 0; }
 static void ntk_watch(const void *a) { struct nthread *me = ntk_tls_me; if (!me) return; if (me->nw < 64) me->w[me->nw++] = a; else me->wany = 1; }
 static void ntk_watch_fd(int fd) { struct nthread *me = ntk_tls_me; if (!me || fd < 0) return; if (me->nfd < 8) me->fds[me->nfd++] = fd; }
+static int getenv_nodefer(void) { static int v = -1; if (v < 0) v = getenv("NT_NOWAKEDEFER") != NULL; return v; }   /* NT_NOWAKEDEFER=1: wake at once (A/B) */
 static int ntk_sleeping(struct nthread *t) { for (int i = 0; i < ntk_nslp; i++) if (ntk_slps[i] == t) return 1; return 0; }
 static void ntk_wake_th(struct nthread *t)
 {
     if (t->kw) return; t->kw = 1;
-    if (t->inpoll) { u64 one = 1; ssize_t r = write(t->efd, &one, 8); (void)r; }
+    if (t->inpoll) { u64 one = 1; ssize_t r = write(t->efd, &one, 8); (void)r; }   /* at once: a queued write could reach a closed, reused fd */
+    else if (ntk_held && ntk_npw < 32 && !getenv_nodefer()) ntk_pw[ntk_npw++] = t;   /* sent by ntk_baton_release */
     else syscall(SYS_futex, &t->kw, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
 static void ntk_kick(const void *a)
@@ -273,7 +281,6 @@ static void ntk_sleep(i64 us)
     enum { NPF = 256 }; struct pollfd pf[NPF]; struct nthread *own[NPF]; void *aown[NPF]; int npf = 0, p0 = 0, p1 = 0, a0 = 0, a1 = 0;
     if (poller) {
         ntk_poller = me; me->inpoll = 1;
-        { u64 v; ssize_t r = read(me->efd, &v, 8); (void)r; }
         pf[npf] = (struct pollfd){ me->efd, POLLIN, 0 }; own[npf++] = NULL;
         { int k = pio_pollfds(pf + npf, 64); for (int i = 0; i < k; i++) own[npf + i] = NULL; p0 = npf; npf += k; p1 = npf; }
         { int k = afd_pollfds(pf + npf, aown + npf, 128); for (int i = 0; i < k; i++) own[npf + i] = NULL; a0 = npf; npf += k; a1 = npf; }
@@ -281,16 +288,22 @@ static void ntk_sleep(i64 us)
         for (int i = 0; i < ntk_nslp; i++) for (int j = 0; j < ntk_slps[i]->nfd && npf < NPF; j++) { pf[npf] = (struct pollfd){ ntk_slps[i]->fds[j], POLLIN, 0 }; own[npf++] = ntk_slps[i]; }
         i64 b = ntk_poll_bound() / 10; if (us > b) us = b;
     }
+    /* a poller with nothing to poll but its own eventfd waits on its futex word instead: no ppoll and no eventfd write/read pair per wake.
+       Anything that later needs polling kicks the poller (ntk_kick_poller), which then wakes through the futex. Timers still bound the sleep. */
+    static int nofpoll = -1; if (nofpoll < 0) nofpoll = getenv("NT_NOFPOLL") != NULL;
+    int fpoll = poller && npf == 1 && !getenv_nodefer() && !nofpoll;
+    if (fpoll) me->inpoll = 0;
+    else if (poller) { u64 v; ssize_t r = read(me->efd, &v, 8); (void)r; }   /* drain old kicks (all writes happen under the baton, which is held here) */
     ntk_baton_release(me);
     struct timespec ts = { us / 1000000, (us % 1000000) * 1000 };
-    if (poller) ppoll(pf, npf, &ts, NULL);
+    if (poller && !fpoll) ppoll(pf, npf, &ts, NULL);
     else if (!me->kw) syscall(SYS_futex, &me->kw, FUTEX_WAIT_PRIVATE, 0, &ts, NULL, 0);
     ntk_baton_acquire(me);
     for (int i = 0; i < ntk_nslp; i++) if (ntk_slps[i] == me) { ntk_slps[i] = ntk_slps[--ntk_nslp]; break; }
     if (ntk_poller == me) { ntk_poller = NULL; if (ntk_nslp) ntk_wake_th(ntk_slps[0]); }
     me->inpoll = 0; me->kw = 1;
     if (poller) {
-        { u64 v; ssize_t r = read(me->efd, &v, 8); (void)r; }
+        if (!fpoll) { u64 v; ssize_t r = read(me->efd, &v, 8); (void)r; }
         for (int i = 1; i < npf; i++) if (pf[i].revents && own[i] && own[i] != me && ntk_sleeping(own[i])) ntk_wake_th(own[i]);
         for (int i = p0; i < p1; i++) if (pf[i].revents) pio_dirty = 1;
         for (int i = a0; i < a1; i++) if (pf[i].revents) afd_dirty = 1;
