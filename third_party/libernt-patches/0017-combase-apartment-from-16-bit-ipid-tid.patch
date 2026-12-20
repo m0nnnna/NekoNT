@@ -1,0 +1,29 @@
+--- a/dll/win32/combase/apartment.c
++++ b/dll/win32/combase/apartment.c
+@@ -690,6 +690,8 @@
+ /* gets the apartment which has a given creator thread ID. The caller must
+  * release the reference from the apartment as soon as the apartment pointer
+  * is no longer required. */
++/* The thread id comes from an IPID, which keeps only its low 16 bits (stubmanager.c), so only those are compared: thread ids above
++ * 0xffff (NekoNT's, and Windows' on busy systems) otherwise never matched and every cross-apartment proxy got RPC_E_DISCONNECTED. */
+ struct apartment * apartment_findfromtid(DWORD tid)
+ {
+     struct apartment *result = NULL, *apt;
+@@ -697,7 +699,7 @@
+     EnterCriticalSection(&apt_cs);
+     LIST_FOR_EACH_ENTRY(apt, &apts, struct apartment, entry)
+     {
+-        if (apt != mta && apt->tid == tid)
++        if (apt != mta && (USHORT)apt->tid == (USHORT)tid)
+         {
+             result = apt;
+             apartment_addref(result);
+@@ -705,7 +707,7 @@
+         }
+     }
+ 
+-    if (!result && mta && mta->tid == tid)
++    if (!result && mta && (USHORT)mta->tid == (USHORT)tid)
+     {
+         result = mta;
+         apartment_addref(result);

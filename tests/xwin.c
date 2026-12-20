@@ -7,6 +7,7 @@ static LRESULT CALLBACK wp(HWND h,UINT m,WPARAM w,LPARAM l){
   if(m==WM_COPYDATA){COPYDATASTRUCT*c=(void*)l;snprintf(b,sizeof b,"A got copydata id=%llu len=%lu text=%.40s\n",(unsigned long long)c->dwData,c->cbData,(char*)c->lpData);logmsg("C:\\xw_a.txt",b);return 55;}
   if(m==RegisterWindowMessageA("xwin-registered")){logmsg("C:\\xw_a.txt","A got registered message\n");return 0;}
   if(m==WM_USER+7){snprintf(b,sizeof b,"A got posted WM_USER+7 wparam=%llu\n",(unsigned long long)w);logmsg("C:\\xw_a.txt",b);return 0;}
+  if(m==WM_WINDOWPOSCHANGING){WINDOWPOS*p=(void*)l; if(p->cx==321){snprintf(b,sizeof b,"A got windowposchanging x=%d y=%d cx=%d cy=%d\n",p->x,p->y,p->cx,p->cy);logmsg("C:\\xw_a.txt",b);p->cx=333;}}
   if(m==WM_USER+8){snprintf(b,sizeof b,"A got sent WM_USER+8 wparam=%llu\n",(unsigned long long)w);logmsg("C:\\xw_a.txt",b);return 99;}
   return DefWindowProcA(h,m,w,l);}
 int main(int argc,char**argv){
@@ -25,6 +26,7 @@ int main(int argc,char**argv){
     char t[64]="";  GetWindowTextA(h,t,sizeof t); fprintf(o,"GetWindowText=%s\n",t);
     t[0]=0; SendMessageA(h,WM_GETTEXT,sizeof t,(LPARAM)t); fprintf(o,"WM_GETTEXT=%s\n",t);
     SendMessageA(h,WM_SETTEXT,0,(LPARAM)"renamed"); t[0]=0; SendMessageA(h,WM_GETTEXT,sizeof t,(LPARAM)t); fprintf(o,"after WM_SETTEXT=%s\n",t);
+    SetWindowPos(h,NULL,5,6,321,234,SWP_NOZORDER|SWP_NOACTIVATE); GetWindowRect(h,&rc); fprintf(o,"after SetWindowPos width=%ld height=%ld\n",rc.right-rc.left,rc.bottom-rc.top);
     fprintf(o,"prop=%llu\n",(unsigned long long)(ULONG_PTR)GetPropA(h,"xwprop"));
     PostMessageA(h,RegisterWindowMessageA("xwin-registered"),0,0);
     if(OpenClipboard(mine)){EmptyClipboard(); HGLOBAL g=GlobalAlloc(GMEM_MOVEABLE,16); strcpy(GlobalLock(g),"clip-from-b"); GlobalUnlock(g); fprintf(o,"SetClipboard=%d\n",SetClipboardData(CF_TEXT,g)!=NULL); CloseClipboard();} else fprintf(o,"OpenClipboard err=%lu\n",GetLastError());

@@ -1,0 +1,128 @@
+From: NekoNT
+Subject: [PATCH] [WIN32K] Keyboard input for a child window of another process's window
+
+Two gaps kept WebView2 (a browser window that is a child of the host's window,
+in another process) from getting keyboard input:
+- Every thread of the session's CSR process gets TIF_DONTATTACHQUEUE. In
+  NekoNT the first application process registers as CSR, so its own threads
+  never attached input with child windows of other threads. Only system
+  threads (desktop, raw input) and exiting threads refuse now.
+- Threads attached to one queue each took any keyboard message off it: the
+  host's loop took the keys meant for the browser's window. A keyboard message
+  for a window of another attached thread is left for that thread, as mouse
+  messages already are (NotForUs).
+- A peek updated the key state for every hardware message it looked at, even
+  ones it left in the queue (outside its filter). Chromium peeks for WM_CHAR
+  after each WM_KEYDOWN, so with keys queued a later Shift turned earlier
+  letters into capitals. The state now changes only for messages taken.
+---
+diff --git a/win32ss/user/ntuser/input.c b/win32ss/user/ntuser/input.c
+--- a/win32ss/user/ntuser/input.c
++++ b/win32ss/user/ntuser/input.c
+@@ -536,6 +536,25 @@
+     return Ret;
+ }
+ 
++#ifdef __REACTOS__
++/* Every thread of the session's CSR process gets TIF_DONTATTACHQUEUE. In NekoNT there is no separate CSRSS: the
++   first application process of a session registers as CSR, so its ordinary threads (an application's own windows)
++   would never share input with child windows of other threads, as WebView2 needs for keyboard focus. Only system
++   threads (desktop, raw input) and exiting threads keep refusing. */
++static BOOL
++IntThreadRefusesAttach(PTHREADINFO pti)
++{
++    if (!(pti->TIF_flags & TIF_DONTATTACHQUEUE))
++        return FALSE;
++    if ((pti->TIF_flags & (TIF_CSRSSTHREAD | TIF_SYSTEMTHREAD | TIF_INCLEANUP)) == TIF_CSRSSTHREAD &&
++        pti != gptiDesktopThread)
++        return FALSE;
++    return TRUE;
++}
++#else
++#define IntThreadRefusesAttach(pti) ((pti)->TIF_flags & TIF_DONTATTACHQUEUE)
++#endif
++
+ NTSTATUS FASTCALL
+ UserAttachThreadInput(PTHREADINFO ptiFrom, PTHREADINFO ptiTo, BOOL fAttach)
+ {
+@@ -547,8 +566,8 @@
+     if (ptiFrom == ptiTo) return STATUS_INVALID_PARAMETER;
+ 
+     /* Do not attach to system threads or between different desktops. */
+-    if (ptiFrom->TIF_flags & TIF_DONTATTACHQUEUE ||
+-        ptiTo->TIF_flags & TIF_DONTATTACHQUEUE ||
++    if (IntThreadRefusesAttach(ptiFrom) ||
++        IntThreadRefusesAttach(ptiTo) ||
+         ptiFrom->rpdesk != ptiTo->rpdesk)
+         return STATUS_ACCESS_DENIED;
+ 
+diff --git a/win32ss/user/ntuser/msgqueue.c b/win32ss/user/ntuser/msgqueue.c
+--- a/win32ss/user/ntuser/msgqueue.c
++++ b/win32ss/user/ntuser/msgqueue.c
+@@ -2186,6 +2186,9 @@
+    BOOL Ret = FALSE;
+    PUSER_MESSAGE_QUEUE MessageQueue = pti->MessageQueue;
+    INPUT_MESSAGE_SOURCE Source = { IMDT_UNAVAILABLE, IMO_UNAVAILABLE };
++#ifdef __REACTOS__
++   BYTE KeyStateSave[sizeof(MessageQueue->afKeyState)], KeyRecentSave[sizeof(MessageQueue->afKeyRecentDown)];
++#endif
+ 
+    if (!filter_contains_hw_range( MsgFilterLow, MsgFilterHigh )) return FALSE;
+ 
+@@ -2238,6 +2241,30 @@
+ 
+          NotForUs = FALSE;
+ 
++#ifdef __REACTOS__
++         /* Threads attached to one input queue each get only the input for their own windows. A keyboard message
++            is posted to its focus window's thread; another thread peeking the shared queue must leave it there, as
++            it does for mouse messages (NotForUs), or the key is dispatched to a window of a thread that never sees it
++            (WebView2: the host's message loop took the keys meant for the browser's window). */
++         if (MessageQueue->cThreads > 1 && msg.message >= WM_KEYFIRST && msg.message <= WM_KEYLAST && msg.hwnd)
++         {
++            PWND pwndKey = ValidateHwndNoErr(msg.hwnd);
++            if (pwndKey && pwndKey->head.pti != pti && pwndKey->head.pti->MessageQueue == MessageQueue &&
++                !(pwndKey->head.pti->TIF_flags & TIF_INCLEANUP))
++            {
++               MessageQueue->idSysPeek = idSave;
++               continue;
++            }
++         }
++#endif
++
++#ifdef __REACTOS__
++         /* The key state follows the messages a thread takes. A message this peek looks at and leaves in the queue
++            (outside the filter, not accepted) must not change it: Chromium peeks for WM_CHAR after each WM_KEYDOWN, and
++            with keys queued behind it a later Shift down made earlier letters capitals. */
++         RtlCopyMemory(KeyStateSave, MessageQueue->afKeyState, sizeof(KeyStateSave));
++         RtlCopyMemory(KeyRecentSave, MessageQueue->afKeyRecentDown, sizeof(KeyRecentSave));
++#endif
+          UpdateKeyStateFromMsg(MessageQueue, &msg);
+          AcceptMessage = co_IntProcessHardwareMessage(&msg, &Remove, &NotForUs, ExtraInfo, MsgFilterLow, MsgFilterHigh);
+ 
+@@ -2248,6 +2275,10 @@
+              {
+                  MessageQueue->msgDblClk = clk_msg;
+                  MessageQueue->idSysPeek = idSave;
++#ifdef __REACTOS__
++                 RtlCopyMemory(MessageQueue->afKeyState, KeyStateSave, sizeof(KeyStateSave));
++                 RtlCopyMemory(MessageQueue->afKeyRecentDown, KeyRecentSave, sizeof(KeyRecentSave));
++#endif
+                  continue;
+              }
+          }
+@@ -2263,6 +2294,14 @@
+ 
+          MessageQueue->idSysPeek = idSave;
+ 
++#ifdef __REACTOS__
++         if (NotForUs || (!AcceptMessage && !Remove))
++         {
++            RtlCopyMemory(MessageQueue->afKeyState, KeyStateSave, sizeof(KeyStateSave));
++            RtlCopyMemory(MessageQueue->afKeyRecentDown, KeyRecentSave, sizeof(KeyRecentSave));
++         }
++#endif
++
+          if (NotForUs)
+          {
+             Ret = FALSE;

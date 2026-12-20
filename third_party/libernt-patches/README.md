@@ -62,6 +62,24 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
   also grows back by one each time the spin gets the lock, and never drops below 256. 7 threads on one lock: 2.1 M acquisitions/s once decayed (half
   the runs), 4.2-4.75 in every run now (Proton 3.4). Only matters with more than one processor in the PEB (NekoNT reported 1 until 2026-12-19).
   Build for tests with tools/wowbench/build-ntdll.sh. Drop if upstream does the same.
+- 0017-combase-apartment-from-16-bit-ipid-tid: an IPID keeps only the low 16 bits of its apartment's thread id (stubmanager.c), but
+  apartment_findfromtid compared all 32, so with thread ids above 0xffff (NekoNT's always, Windows' on busy systems) no cross-apartment proxy
+  found its stub: every in-process marshal between apartments (CoMarshalInterThreadInterfaceInStream, the GIT) failed with RPC_E_DISCONNECTED.
+  Teams hands WebView2 its pages as IStreams through the GIT, so WebView2 got empty bodies and the window stayed black. Only the low 16 bits
+  are compared now. Changes combase.dll (both). Test: tests/gitstream_run.sh. Drop if upstream does the same.
+- 0018-win32k-sent-message-lparam-copy-across-processes: win32k's own callers send messages whose lParam points at their kernel stack
+  (WINDOWPOS, NCCALCSIZE_PARAMS, MINMAXINFO...). With processes sharing one win32k (NT_SESSION=1) each keeps its own kernel stack, so a receiver
+  in another process faulted reading them: SetWindowPos on another process's window killed that process, and WebView2's browser died when its
+  host resized it. co_MsqSendMessage now copies the data into pool for a receiver in another process and copies back what it wrote (left in
+  place after a timeout). Changes win32k.sys. Test: tests/xwin_run.sh ("WM_WINDOWPOSCHANGING from another process"). Needed with NT_SESSION=1.
+- 0019-win32k-keyboard-input-for-cross-process-child-windows: WebView2's browser window is a child of the host's window, in another
+  process, so Windows attaches the two threads' input. Two gaps lost every key: (1) all threads of the session's CSR process get
+  TIF_DONTATTACHQUEUE, and in NekoNT that process is the first application (Teams), so its threads never attached; now only system
+  threads (desktop, raw input) and exiting threads refuse. (2) Attached threads each took any keyboard message off the shared queue, so
+  the host's loop took the browser's keys; a key for another attached thread's window is now left for it, as mouse messages are.
+  (3) A peek updated the key state for messages it left in the queue, so with keys queued a later Shift capitalized earlier letters
+  (Chromium peeks for WM_CHAR after each WM_KEYDOWN); the state now changes only for messages taken.
+  Changes win32k.sys (input.c, msgqueue.c; applies after 0018). Test: tests/wv2kbd_run.sh. Needed with NT_SESSION=1.
 
 `newer-base/` is not applied by apply.sh. `nekont-newer-liberNT-work.patch` is NekoNT's other LiberNT work (d2d1, combase/roapi, esent, kernelbase,
 shcore, shlwapi, wininet cookies, widl metadata, appxdeploymentclient, virtiogpu, ...) written against a newer LiberNT (main-nt10, upstream commit

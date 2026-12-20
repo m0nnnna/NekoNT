@@ -1,0 +1,150 @@
+From: NekoNT
+Subject: [PATCH] [WIN32K] A message sent to another process gets a copy of its lParam data
+
+win32k's own callers send messages with lParam pointing at structures on
+their kernel stack (WINDOWPOS, NCCALCSIZE_PARAMS, MINMAXINFO...). On NT
+kernel stacks are system space; once processes share one win32k but keep
+their own kernel stacks (NT_SESSION=1), the receiving process faulted
+reading them. co_MsqSendMessage now copies such data into pool for a
+receiver in another process and copies back what it wrote.
+---
+diff --git a/win32ss/user/ntuser/msgqueue.c b/win32ss/user/ntuser/msgqueue.c
+--- a/win32ss/user/ntuser/msgqueue.c
++++ b/win32ss/user/ntuser/msgqueue.c
+@@ -1105,8 +1105,8 @@
+     return TRUE;
+ }
+ 
+-NTSTATUS FASTCALL
+-co_MsqSendMessage(PTHREADINFO ptirec,
++static NTSTATUS FASTCALL
++co_MsqSendMessageInner(PTHREADINFO ptirec,
+                   HWND Wnd,
+                   UINT Msg,
+                   WPARAM wParam,
+@@ -1399,6 +1399,125 @@
+    return WaitStatus;
+ }
+ 
++#ifdef __REACTOS__
++/* A message sent to a thread of another process is dispatched in that process. Its lParam may point
++   at memory only the sender can read: win32k's own callers pass structures on their kernel stack
++   (WINDOWPOS, NCCALCSIZE_PARAMS, MINMAXINFO...). On NT kernel stacks are system space and every
++   process sees them; when processes share one win32k but have their own kernel stacks they are not.
++   Copy such data into pool for the receiver and copy what it wrote back after the reply. */
++static PVOID
++MsqCaptureSentLParam(UINT Msg, WPARAM wParam, LPARAM lParam, UINT *pSize)
++{
++    PCHAR Copy;
++    UINT Size;
++
++    *pSize = 0;
++    if (!lParam || Msg == WM_CREATE || Msg == WM_NCCREATE || Msg == WM_MDICREATE)
++        return NULL;
++    Size = lParamMemorySize(Msg, wParam, lParam);
++    if (!Size)
++        return NULL;
++    Copy = ExAllocatePoolWithTag(NonPagedPool, Size, TAG_MSG);
++    if (!Copy)
++        return NULL;
++    _SEH2_TRY
++    {
++        if (Msg == WM_NCCALCSIZE && wParam)
++        {
++            NCCALCSIZE_PARAMS *Src = (NCCALCSIZE_PARAMS *)lParam, *Dst = (NCCALCSIZE_PARAMS *)Copy;
++            *Dst = *Src;
++            if (Src->lppos)
++            {
++                Dst->lppos = (PWINDOWPOS)(Dst + 1);
++                *Dst->lppos = *Src->lppos;
++            }
++        }
++        else if (Msg == WM_COPYDATA)
++        {
++            COPYDATASTRUCT *Src = (COPYDATASTRUCT *)lParam, *Dst = (COPYDATASTRUCT *)Copy;
++            *Dst = *Src;
++            if (Src->lpData)
++            {
++                Dst->lpData = Dst + 1;
++                RtlCopyMemory(Dst + 1, Src->lpData, Src->cbData);
++            }
++        }
++        else
++        {
++            RtlCopyMemory(Copy, (PVOID)lParam, Size);
++        }
++    }
++    _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
++    {
++        ExFreePoolWithTag(Copy, TAG_MSG);
++        _SEH2_YIELD(return NULL);
++    }
++    _SEH2_END;
++    *pSize = Size;
++    return Copy;
++}
++
++static VOID
++MsqReleaseSentLParam(UINT Msg, WPARAM wParam, LPARAM lParam, PVOID Copy, UINT Size)
++{
++    if (lParamMemoryFlags(Msg) & LPARAM_MEMORY_WRITE)
++    {
++        _SEH2_TRY
++        {
++            if (Msg == WM_NCCALCSIZE && wParam)
++            {
++                NCCALCSIZE_PARAMS *Dst = (NCCALCSIZE_PARAMS *)lParam, *Src = Copy;
++                RtlCopyMemory(Dst->rgrc, Src->rgrc, sizeof(Dst->rgrc));
++                if (Dst->lppos && Src->lppos)
++                    *Dst->lppos = *Src->lppos;
++            }
++            else if (Msg != WM_COPYDATA)
++            {
++                RtlCopyMemory((PVOID)lParam, Copy, Size);
++            }
++        }
++        _SEH2_EXCEPT(EXCEPTION_EXECUTE_HANDLER)
++        {
++        }
++        _SEH2_END;
++    }
++    ExFreePoolWithTag(Copy, TAG_MSG);
++}
++#endif
++
++NTSTATUS FASTCALL
++co_MsqSendMessage(PTHREADINFO ptirec,
++                  HWND Wnd,
++                  UINT Msg,
++                  WPARAM wParam,
++                  LPARAM lParam,
++                  UINT uTimeout,
++                  UINT Flags,
++                  INT HookMessage,
++                  ULONG_PTR *uResult)
++{
++#ifdef __REACTOS__
++   PTHREADINFO pti = PsGetCurrentThreadWin32Thread();
++   PVOID Copy = NULL;
++   UINT Size = 0;
++   NTSTATUS Status;
++
++   if (pti && ptirec && pti->ppi != ptirec->ppi && HookMessage == MSQ_NORMAL)
++      Copy = MsqCaptureSentLParam(Msg, wParam, lParam, &Size);
++   if (!Copy)
++      return co_MsqSendMessageInner(ptirec, Wnd, Msg, wParam, lParam, uTimeout, Flags, HookMessage, uResult);
++
++   Status = co_MsqSendMessageInner(ptirec, Wnd, Msg, wParam, (LPARAM)Copy, uTimeout, Flags, HookMessage, uResult);
++   /* After a timeout the receiver may still be using the copy: leave it. */
++   if (Status != STATUS_TIMEOUT)
++      MsqReleaseSentLParam(Msg, wParam, lParam, Copy, Size);
++   return Status;
++#else
++   return co_MsqSendMessageInner(ptirec, Wnd, Msg, wParam, lParam, uTimeout, Flags, HookMessage, uResult);
++#endif
++}
++
++
+ VOID FASTCALL
+ MsqPostMessage(PTHREADINFO pti,
+                MSG* Msg,
