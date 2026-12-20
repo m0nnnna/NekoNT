@@ -8,7 +8,7 @@ NT=$1; ROOT=$2; fail=0
 here=$(cd "$(dirname "$0")" && pwd)
 d=$(mktemp -d) || exit 1
 s32=$(ls -d "$ROOT"/c/[Ww]indows/system32 | head -n 1)
-progs=netloop; [ -n "$patched" ] && progs="netloop wsaaddr"
+progs="netloop evsrv"; [ -n "$patched" ] && progs="netloop evsrv wsaaddr"
 for p in $progs; do
     x86_64-w64-mingw32-gcc -O1 -o "$d/$p.exe" "$here/$p.c" -lws2_32 -liphlpapi && i686-w64-mingw32-gcc -O1 -o "$d/${p}32.exe" "$here/$p.c" -lws2_32 -liphlpapi || exit 1
     for t in $p ${p}32; do

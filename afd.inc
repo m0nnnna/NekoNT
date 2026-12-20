@@ -26,6 +26,7 @@ struct afds {
     u64 connevt;                         /* event of a pending nonblocking CONNECT whose msafd completion worker has not run yet (see afd_connsync) */
     i64 conndone;                        /* when that CONNECT's IOSB was completed */
     struct afdacc acc[16]; int nacc; u32 seq;
+    int nonblock;                        /* AFD_INFO_BLOCKING_MODE: ioctlsocket(FIONBIO) / WSAEventSelect / WSAAsyncSelect */
     u32 pwant; i64 mute; int strikes;    /* poller bookkeeping (afd_pollfds / afd_after_poll) */
 };
 struct afdp {
@@ -445,6 +446,10 @@ static NTSTATUS afd_ioctl2(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb
         s->state = AFDST_LISTEN; return afd_done(h, evt, ctx, iosb, 0, 0); }
     case 3: {   /* WAIT_FOR_LISTEN: out AFD_RECEIVED_ACCEPT_DATA { ULONG Seq; TRANSPORT_ADDRESS } */
         NTSTATUS st; u64 info; if (afd_try(&p, &st, &info)) return afd_done(h, evt, ctx, iosb, st, info);
+        /* non-blocking listener with nothing pending: STATUS_CANT_WAIT (WSAEWOULDBLOCK), as afd.sys answers. msafd's own check before this
+           (a zero-timeout select, then ReadSet.fd_array[0] after FD_ZERO, which still holds the socket) always passes, so accept() blocked
+           forever; Chromium's TCP servers (WebView2's DevTools) accept that way. */
+        if (s->nonblock) { put_iosb(iosb, 0xC00000D8, 0); return 0xC00000D8; }
         return afd_queue(&p, iosb); }
     case 4: {   /* ACCEPT, issued on the LISTENING endpoint: AFD_ACCEPT_DATA { ULONG UseSAN; ULONG Seq; HANDLE ListenHandle = the new accept endpoint } */
         if (il < (w ? 12u : 16u)) return 0xC000000D;
@@ -504,7 +509,7 @@ static NTSTATUS afd_ioctl2(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb
         return afd_done(h, evt, ctx, iosb, 0, ol); }
     case 14: case 30: {  /* SET_INFO / GET_INFO: AFD_INFO { ULONG Class; union (8 bytes at +8); ULONG Padding } */
         u32 cls = *(u32 *)in;
-        if (op == 14) return afd_done(h, evt, ctx, iosb, 0, 0);
+        if (op == 14) { if (cls == 0x02 && il >= 9) s->nonblock = in[8] != 0; return afd_done(h, evt, ctx, iosb, 0, 0); }
         if (ol < 24) return 0xC0000023;
         memcpy(out, in, il < ol ? il : ol); u8 *o = out + 8; memset(o, 0, 8);
         switch (cls) { case 0x06: *(u32 *)o = 65536; break; case 0x07: *(u32 *)o = 65536; break;
