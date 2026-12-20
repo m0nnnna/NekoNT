@@ -111,20 +111,35 @@ static const char *sc_key(const char *n) { for (int i = 0; i < 8192; i++) if (sy
 static u32 sysnum_max;
 
 #define RESV_MAX 32768
-struct resv { u64 base, size; int view; u32 owner; };   /* view: created by NtMapViewOfSection (data/pagefile section), so NtUnmapViewOfSection really unmaps it.
-   owner: the id of the NT thread ntlayer made this TEB or stack for, freed when that thread exits (threads.inc); 0 for everything else */
+struct resv { u64 base, size; int view; u32 owner; int ph; };   /* view: created by NtMapViewOfSection (data/pagefile section), so NtUnmapViewOfSection really unmaps it.
+   owner: the id of the NT thread ntlayer made this TEB or stack for, freed when that thread exits (threads.inc); 0 for everything else.
+   ph: a placeholder (VirtualAlloc2 MEM_RESERVE_PLACEHOLDER): reserved address space that only MEM_REPLACE_PLACEHOLDER may fill, see vm_op_inner */
 static struct resv resvs[RESV_MAX]; static int nresv;
-static void resv_add(u64 b, u64 sz) { for (int i = 0; i < nresv; i++) if (resvs[i].base == b) { resvs[i].size = sz; return; } if (nresv < RESV_MAX) { int j = nresv++; resvs[j].base = b; resvs[j].size = sz; resvs[j].view = 0; resvs[j].owner = 0; } }
+static void resv_add(u64 b, u64 sz) { for (int i = 0; i < nresv; i++) if (resvs[i].base == b) { resvs[i].size = sz; return; } if (nresv < RESV_MAX) { int j = nresv++; resvs[j].base = b; resvs[j].size = sz; resvs[j].view = 0; resvs[j].owner = 0; resvs[j].ph = 0; } }
 static void resv_add_view(u64 b, u64 sz) { resv_add(b, sz); for (int i = nresv - 1; i >= 0; i--) if (resvs[i].base == b) { resvs[i].view = 1; break; } }
 static int resv_contains(u64 lo, u64 hi) { for (int i = 0; i < nresv; i++) if (lo >= resvs[i].base && hi <= resvs[i].base + resvs[i].size) return 1; return 0; }
 static void resv_own(u64 b, u32 tid) { for (int i = 0; i < nresv; i++) if (resvs[i].base == b) { resvs[i].owner = tid; return; } }
 static void resv_del(u64 b) { for (int i = 0; i < nresv; i++) if (resvs[i].base == b) { resvs[i] = resvs[--nresv]; return; } }
+static void resv_set_ph(u64 b, int ph) { for (int i = 0; i < nresv; i++) if (resvs[i].base == b) { resvs[i].ph = ph; return; } }
 
 /* ---------------- low (below-4GB) placement for WoW64 ----------------
    The ADDR_COMPAT_LAYOUT re-exec makes mmap(NULL) hand out addresses near TASK_SIZE/3 (far above 4GB), so any allocation that must be
    reachable from 32-bit code (ZeroBits, MEM_EXTENDED_PARAMETER AddressRequirements, PE32 images, TEB32/PEB32/32-bit stacks) is placed
    by an explicit bottom-up gap search over /proc/self/maps, 64K aligned, then claimed with MAP_FIXED_NOREPLACE (retry on a race). */
 static __thread u64 vm_limit;   /* exclusive upper bound for the next 'A' allocation without an address (0 = anywhere) */
+/* mmap(NULL, ...) at a 64 KB boundary: NT places every reservation and view on its allocation granularity, and programs build on it (Chromium
+   rounds view pointers down to 64 KB to unmap them, PartitionAlloc and V8 check their reservations). mmap alone gives 4 KB alignment: Teams'
+   WebView2 renderer got a quarter of its allocations and half of its views off the boundary and unmapped addresses that held no view. */
+static void *mmap64k(size_t size, int prot, int flags, int fd, off_t off)
+{
+    size_t sz = (size + 0xfff) & ~(size_t)0xfff;
+    u8 *r = mmap(NULL, sz + 0x10000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (r == MAP_FAILED) return MAP_FAILED;
+    u8 *a = (u8 *)(((u64)r + 0xffff) & ~0xffffull);
+    void *m = mmap(a, sz, prot, flags | MAP_FIXED, fd, off); if (m == MAP_FAILED) { munmap(r, sz + 0x10000); return MAP_FAILED; }
+    if (a > r) munmap(r, a - r);
+    if (r + sz + 0x10000 > a + sz) munmap(a + sz, (r + sz + 0x10000) - (a + sz));
+    return a;
+}
 static void *low_mmap_scan(u64 size, u64 limit, int prot, int flags, int fd, off_t off)
 {
     for (int tries = 0; tries < 16; tries++) {
@@ -1410,6 +1425,13 @@ static NTSTATUS vm_op_inner(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 
             if (type & 0x80000) madvise((void *)al, end - al, MADV_FREE);
             *pbase = al; *psize = end - al; return ST_OK;
         }
+        if (type & 0x4000) {   /* MEM_REPLACE_PLACEHOLDER (VirtualAlloc2): the range must be exactly one placeholder, which becomes this allocation in place */
+            u64 al = want & ~0xfffull, end = (want + *psize + 0xfff) & ~0xfffull; int pi = -1;
+            for (int i = 0; i < nresv; i++) if (resvs[i].base == al) { pi = i; break; }
+            if (!want || pi < 0 || !resvs[pi].ph || resvs[pi].size != end - al) return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
+            if (mmap((void *)al, end - al, lp, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) return ST_NO_MEMORY;
+            resvs[pi].ph = 0; *pbase = al; *psize = end - al; return ST_OK;
+        }
         if (want) {
             u64 al = want & ~0xfffull; u64 end = (want + *psize + 0xfff) & ~0xfffull;
 #ifdef NT_VKD
@@ -1421,12 +1443,12 @@ static NTSTATUS vm_op_inner(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 
             if (resv_contains(al, end)) { if (type & 0x1000) { mprotect((void *)al, end - al, lp); *pbase = al; *psize = end - al; return ST_OK; } return (NTSTATUS)0xC0000018; }
             if (stt != 0) return (NTSTATUS)0xC0000018;
             void *m = mmap((void *)al, end - al, lp, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0); if (m == MAP_FAILED) return (NTSTATUS)0xC0000018;
-            resv_add(al, end - al);
+            resv_add(al, end - al); if (type & 0x40000) resv_set_ph(al, 1);   /* MEM_RESERVE_PLACEHOLDER */
             *pbase = al; *psize = end - al; return ST_OK;
         }
         (void)type;
         u64 lim = vm_limit ? vm_limit : wow64 ? 0x80000000ull : 0;   /* WoW64: 32-bit code (and win32k user-data such as DC_ATTR read by 32-bit gdi32) truncates pointers, so all unplaced allocations stay below 2GB */
-        void *m = lim ? low_mmap(size, lim, lp, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : mmap(NULL, size, lp, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *m = lim ? low_mmap(size, lim, lp, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : mmap64k(size, lp, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED && !vm_limit && wow64 && (exe_pe.chars & 0x20))   /* large-address-aware 32-bit exe (Windows WoW64 gives it 4GB): no explicit ZeroBits, so spill into 2..4GB once the low 2GB is full */
             m = low_mmap(size, 0xfffe0000ull, lp, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED) {
@@ -1436,7 +1458,7 @@ static NTSTATUS vm_op_inner(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 
                 if (f) fclose(f);
                 fprintf(stderr, "[vm pid=%d] NO_MEMORY size=%#lx limit=%#lx laa=%d wow64=%d low2g-used=%luMB low4g-used=%luMB\n", (int)getpid(), size, lim, !!(exe_pe.chars & 0x20), (int)wow64, (unsigned long)(lo >> 20), (unsigned long)(used >> 20)); }
             return ST_NO_MEMORY; }
-        resv_add((u64)m, size); *pbase = (u64)m; *psize = size; return ST_OK;
+        resv_add((u64)m, size); if (type & 0x40000) resv_set_ph((u64)m, 1); *pbase = (u64)m; *psize = size; return ST_OK;   /* 0x40000: MEM_RESERVE_PLACEHOLDER */
     }
     if (op == 'F') {
         /* Windows semantics: the range is [base rounded down, base+size rounded up); size 0 means "the whole region"
@@ -1448,6 +1470,29 @@ static NTSTATUS vm_op_inner(int op, u64 *pbase, u64 *psize, u32 a1, u32 a2, u32 
 #ifdef NT_VKD
         if (vkd_mem_overlaps(b, *psize ? e : b + 0x1000)) return (NTSTATUS)0xC000001A;   /* STATUS_UNABLE_TO_FREE_VM: a host library's mapping */
 #endif
+        if ((a1 & 0x8000) && (a1 & 3)) {
+            /* Placeholders (VirtualAlloc2 / VirtualFree on Windows 10 1803+; Chromium reserves address space so). Neither flag frees address space:
+               MEM_PRESERVE_PLACEHOLDER (2) turns [b,e) - part of a placeholder, or an allocation that replaced one - into a placeholder of its own;
+               MEM_COALESCE_PLACEHOLDERS (1) merges the adjacent placeholders that make up [b,e) into one. Both used to munmap: the split left a hole
+               that thread stacks were later placed in, and the coalesce then unmapped those live stacks (Teams' WebView2 renderer died, "c0000005"). */
+            if (!*psize || (a1 & 3) == 3 || (a1 & ~0x8003u)) return ST_INVALID_PARAM;
+            if (a1 & 2) {
+                if (ri < 0 || e > resvs[ri].base + resvs[ri].size || resvs[ri].view) return (NTSTATUS)0xC0000018;
+                if (mmap((void *)b, e - b, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) return ST_NO_MEMORY;   /* drop the contents, keep the range */
+                if (nstkz) stkz_drop(b, e);
+                u64 rb = resvs[ri].base, re = rb + resvs[ri].size; int wph = resvs[ri].ph; u32 wown = resvs[ri].owner;
+                resv_del(rb);
+                if (b > rb) { resv_add(rb, b - rb); resv_set_ph(rb, wph); resv_own(rb, wown); }
+                resv_add(b, e - b); resv_set_ph(b, 1);
+                if (e < re) { resv_add(e, re - e); resv_set_ph(e, wph); resv_own(e, wown); }
+            } else {
+                u64 cov = 0; for (int i = 0; i < nresv; i++) if (resvs[i].base >= b && resvs[i].base + resvs[i].size <= e) { if (!resvs[i].ph) return ST_INVALID_PARAM; cov += resvs[i].size; }
+                if (cov != e - b) return ST_INVALID_PARAM;   /* [b,e) must be placeholders end to end */
+                for (int i = nresv - 1; i >= 0; i--) if (resvs[i].base >= b && resvs[i].base + resvs[i].size <= e) resvs[i] = resvs[--nresv];
+                resv_add(b, e - b); resv_set_ph(b, 1);
+            }
+            *pbase = b; *psize = e - b; return ST_OK;
+        }
         if (a1 & 0x8000) {
             if (!*psize) {
                 if (ri >= 0 && resvs[ri].base != b) return (NTSTATUS)0xC000009F;   /* STATUS_FREE_VM_NOT_AT_BASE */
@@ -2619,7 +2664,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             u64 off = A(5) ? (*(u64 *)A(5) & ~0xffffull) : 0; if (off >= s->secsize) return (NTSTATUS)0xC000001F /*STATUS_INVALID_VIEW_SIZE*/;
             u64 sz = *psize ? *psize : s->secsize - off; sz = (sz + 0xfff) & ~0xfffull; if (off + sz > s->secsize) return (NTSTATUS)0xC000001F;
             void *m = !*pbase && vlim ? low_mmap(sz, vlim, vprot, MAP_SHARED, s->fd, (off_t)off)
-                    : mmap(*pbase ? (void *)(*pbase & ~0xffffull) : NULL, sz, vprot, MAP_SHARED | (*pbase ? MAP_FIXED_NOREPLACE : 0), s->fd, (off_t)off);
+                    : *pbase ? mmap((void *)(*pbase & ~0xffffull), sz, vprot, MAP_SHARED | MAP_FIXED_NOREPLACE, s->fd, (off_t)off) : mmap64k(sz, vprot, MAP_SHARED, s->fd, (off_t)off);
             if (trace) fprintf(stderr, "   anon view base=%#lx off=%#lx size=%#lx alloc=%#lx prot=%#lx -> %p\n", *pbase, off, sz, (u64)A(8), (u64)A(9), m);
             if (m == MAP_FAILED) return *pbase ? (NTSTATUS)0xC0000018 : ST_NO_MEMORY;
             resv_add_view((u64)m, sz); *pbase = (u64)m; *psize = sz; if (A(5)) *(u64 *)A(5) = off; return ST_OK;
@@ -2633,7 +2678,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
                read-only views stay private. NT_PRIVVIEW=1 restores the old behaviour. */
             int vfl = MAP_PRIVATE; { u32 wp = (u32)A(9) & 0xff; int ffl = fcntl(s->fd, F_GETFL); if ((wp == 0x04 || wp == 0x40) && ffl >= 0 && (ffl & O_ACCMODE) == O_RDWR && S_ISREG(st.st_mode) && !getenv("NT_PRIVVIEW")) vfl = MAP_SHARED; }
             void *m = !*pbase && vlim ? low_mmap((sz + 0xfff) & ~0xfffull, vlim, vprot, vfl, s->fd, A(5) ? *(u64 *)A(5) : 0)
-                    : mmap(*pbase ? (void *)*pbase : NULL, (sz + 0xfff) & ~0xfffull, vprot, vfl | (*pbase ? MAP_FIXED_NOREPLACE : 0), s->fd, A(5) ? *(u64 *)A(5) : 0);
+                    : *pbase ? mmap((void *)*pbase, (sz + 0xfff) & ~0xfffull, vprot, vfl | MAP_FIXED_NOREPLACE, s->fd, A(5) ? *(u64 *)A(5) : 0) : mmap64k((sz + 0xfff) & ~0xfffull, vprot, vfl, s->fd, A(5) ? *(u64 *)A(5) : 0);
             if (getenv("NT_SHVIEW")) fprintf(stderr, "[shview] %s %s off=%#llx sz=%#llx prot=%#x -> %p\n", vfl == MAP_SHARED ? "SHARED" : "private", s->path, A(5) ? (unsigned long long)*(u64 *)A(5) : 0ULL, (unsigned long long)sz, (u32)A(9), m);
             if (m != MAP_FAILED && *pbase && (u64)m != *pbase) { munmap(m, (sz + 0xfff) & ~0xfffull); m = MAP_FAILED; }
             if (m == MAP_FAILED) return *pbase ? (NTSTATUS)0xC0000018 : ST_NO_MEMORY; resv_add_view((u64)m, (sz + 0xfff) & ~0xfffull); *pbase = (u64)m; *psize = (sz + 0xfff) & ~0xfffull; if (getenv("NT_VMLOG")) fprintf(stderr, "[vm pid=%d] M file %s -> %#lx size=%#lx\n", (int)getpid(), s->path, (u64)m, (u64)*psize); return ST_OK;
@@ -2658,7 +2703,11 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
            next string compare then read through freed memory (kernelbase append_weights / get_char_type access violations) */
         for (int i = 0; i < nresv; i++) if (resvs[i].view && a > resvs[i].base && a < resvs[i].base + resvs[i].size) return (NTSTATUS)0xC0000019;   /* STATUS_NOT_MAPPED_VIEW */
         for (int i = 0; i < nresv; i++) if (resvs[i].view && a == resvs[i].base) {
-            u64 b = resvs[i].base, sz = resvs[i].size; munmap((void *)b, sz); resv_del(b); if (b < 0x100000000ull) low_freed(b); return ST_OK; }
+            u64 b = resvs[i].base, sz = resvs[i].size;
+            if (IS("NtUnmapViewOfSectionEx") && ((u32)A(2) & 2)) {   /* MEM_PRESERVE_PLACEHOLDER (UnmapViewOfFile2): the view's range becomes a placeholder again */
+                if (mmap((void *)b, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) return ST_NO_MEMORY;
+                resvs[i].view = 0; resvs[i].ph = 1; return ST_OK; }
+            munmap((void *)b, sz); resv_del(b); if (b < 0x100000000ull) low_freed(b); return ST_OK; }
         /* The main exe's image view at its exact base is unmapped too (NT_IMGUNMAP=1: any image but ntdll; DLL views are otherwise
            still kept, FreeLibrary never unmapped them here): Wow_loader's anti-tamper remaps Wow.exe by copying it into a pagefile
            section, unmapping the image at 0x140000000 and mapping the section back at that base. The no-op unmap made that map fail with
