@@ -3032,6 +3032,19 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (A(4)) *(u32 *)A(4) = need;
         return blen < need ? 0xC0000023 : ST_OK;  /* STATUS_BUFFER_TOO_SMALL like the real kernel (advapi32 CreateProcessAsUser and chromium's GetTokenInformation wrapper insist on it) */
     }
+    if (IS("NtFlushVirtualMemory")) {   /* FlushViewOfFile: write a mapped file view's dirty pages back (SQLite calls it at every commit of a memory-mapped database) */
+        u64 *pbase = (u64 *)A(1), *psize = (u64 *)A(2);
+        if (!pbase || !psize) return ST_INVALID_PARAM;
+        if (A(0) != (u64)-1 && A(0) != 0) { struct handle *ph = h_get(A(0)); if (!ph || ph->type != H_PROCESS) return ST_INVALID_HANDLE; }
+        u64 b = *pbase & ~0xfffULL, e = *psize ? ((*pbase + *psize + 0xfff) & ~0xfffULL) : b + 0x1000;
+        if (A(0) == (u64)-1 || A(0) == 0) {
+            int rr = msync((void *)b, e - b, MS_SYNC);
+            if (rr && errno == ENOMEM) return (NTSTATUS)0xC0000019;   /* STATUS_NOT_MAPPED_VIEW */
+        }
+        *pbase = b; *psize = e - b;
+        if (A(3)) put_iosb(A(3), 0, 0);
+        return ST_OK;
+    }
     if (IS("NtFlushInstructionCache") || IS("NtYieldExecution") || IS("NtTestAlert") || IS("NtSetEaFile")) return ST_OK;
 
     if (IS("NtAddAtom") || IS("NtFindAtom")) {
