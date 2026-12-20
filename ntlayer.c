@@ -1126,6 +1126,23 @@ static u32 sec_map_generic(u32 a)
     if (a & 0x20000000) a |= 0x20000 | 8;              /* GENERIC_EXECUTE -> SECTION_MAP_EXECUTE */
     return a & 0x01FFFFFF;
 }
+/* File handles report what they were opened for in ObjectBasicInformation.GrantedAccess. Chromium's Mojo reads it before it sends a file
+   handle to another process and CHECKs when a handle it opened read-only looks writable (WebView2's component unpacker died on FILE_ALL_ACCESS). */
+static u32 file_map_generic(u32 a)
+{
+    if (a & 0x12000000) a |= 0x1F01FF;                 /* GENERIC_ALL, MAXIMUM_ALLOWED -> FILE_ALL_ACCESS (nothing is enforced) */
+    if (a & 0x80000000) a |= 0x120089;                 /* GENERIC_READ -> FILE_GENERIC_READ */
+    if (a & 0x40000000) a |= 0x120116;                 /* GENERIC_WRITE -> FILE_GENERIC_WRITE */
+    if (a & 0x20000000) a |= 0x1200A0;                 /* GENERIC_EXECUTE -> FILE_GENERIC_EXECUTE */
+    return a & 0x01FFFFFF;
+}
+/* the access a duplicate holds: the source's for DUPLICATE_SAME_ACCESS, else what was asked for */
+static void dup_gacc(const struct handle *src, struct handle *dst, u32 want, u32 opts)
+{
+    if ((opts & 2) || (want & 0x02000000)) return;     /* DUPLICATE_SAME_ACCESS / MAXIMUM_ALLOWED: keep the source's */
+    if (src->type == H_SECTION) { dst->gacc = sec_map_generic(want); dst->gaccv = 1; }
+    else if ((src->type == H_FILE || src->type == H_DIR) && src->gaccv) { dst->gacc = file_map_generic(want); dst->gaccv = 1; }
+}
 static int sd_empty_dacl(const u8 *sd)   /* SE_DACL_PRESENT with a non-NULL DACL of zero ACEs (WoW64 hands us the 64-bit absolute form) */
 {
     if (!sd) return 0; u16 ctl = *(const u16 *)(sd + 2); if (!(ctl & 4)) return 0;
@@ -2384,6 +2401,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         else fd = open(hp, O_RDONLY);
         if (fd < 0) return errno == ENOENT ? ST_PATH_NOT_FOUND : ST_ACCESS_DENIED;
         int i = h_alloc((exists || mkdir_done) && (isdir_existing || mkdir_done) ? H_DIR : H_FILE); htab[i].inherit = oa && (oa->attrs & 2); htab[i].fd = fd; htab[i].delete_on_close = (opts & 0x1000) != 0; htab[i].async = !(opts & 0x30); snprintf(htab[i].path, sizeof htab[i].path, "%s", n);
+        htab[i].gacc = file_map_generic(access); htab[i].gaccv = 1;
         u32 info = mkdir_done ? 2 : !exists ? (disp == 0 ? 0 : 2) : truncated ? (disp == 0 ? 0 : 3) : 1;   /* FILE_SUPERSEDED/FILE_CREATED/FILE_OVERWRITTEN/FILE_OPENED */
         *ph = I2H(i); put_iosb(iosb, ST_OK, info); (void)opts; return ST_OK;
     }
@@ -2869,12 +2887,13 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             && (sec_map_generic((u32)A(4)) & ~src->gacc & ~(0x100000u | 0x20000 | 0x40000))) return (NTSTATUS)0xC0000022;   /* see sd_empty_dacl */
         { struct handle *tp = h_get(A(2)); if (tp && tp != &htab[MAXH-1] && tp->type == H_PROCESS && tp->pid > 0 && src->type == H_EVENT) ev_share(src);   /* cross-process event: shared memfd page */
           if (tp && tp != &htab[MAXH-1] && tp->type == H_PROCESS && tp->pid > 0 && (((src->type == H_SECTION || src->type == H_FILE || src->type == H_EVENT) && src->fd >= 0) || src->type == H_SEMA || src->type == H_MUTANT)) { if (src->type != H_EVENT) sync_share(src);
-            struct handle sx = *src; if (src->type == H_SECTION && !((u32)A(6) & 2) && !((u32)A(4) & 0x02000000)) { sx.gacc = sec_map_generic((u32)A(4)); sx.gaccv = 1; }
-            int ix = inject_handle(tp, src->type == H_SECTION ? &sx : src); PTR("dup inject type %d fd %d -> pid %d (tp idx %ld) fdsock %d: idx %d\n", src->type, src->fd, tp->pid, (long)(tp - htab), tp->fdsock, ix); if (ix) { *out = I2H(ix); if ((u32)A(6) & 1) { h_unarm(src); if (src->fd >= 0) close(src->fd); ns_drop(src); src->type = H_NONE; } return ST_OK; } } }
+            struct handle sx = *src; dup_gacc(src, &sx, (u32)A(4), (u32)A(6)); int own = src->type != H_SECTION && sx.gacc == src->gacc;
+            if (!own) h_share(src);   /* inject_handle marks the slot it is given; a copy has none */
+            int ix = inject_handle(tp, own ? src : &sx); PTR("dup inject type %d fd %d -> pid %d (tp idx %ld) fdsock %d: idx %d\n", src->type, src->fd, tp->pid, (long)(tp - htab), tp->fdsock, ix); if (ix) { *out = I2H(ix); if ((u32)A(6) & 1) { h_unarm(src); if (src->fd >= 0) close(src->fd); ns_drop(src); src->type = H_NONE; } return ST_OK; } } }
         if (src->type == H_EVENT && !src->base && !src->sigp) { src->sigp = malloc(sizeof(int)); *src->sigp = src->signaled; }
         if ((u32)A(6) & 1) { hc_dupcs_ign++; struct handle *tq = h_get(A(2)); if (tq && tq != &htab[MAXH-1]) hc_dupx_fall++; }
         int i = h_alloc(src->type); if (!i) return (NTSTATUS)0xC000009A; htab[i] = *src; ns_hold(&htab[i]);
-        if (src->type == H_SECTION && !((u32)A(6) & 2) && !((u32)A(4) & 0x02000000)) { htab[i].gacc = sec_map_generic((u32)A(4)); htab[i].gaccv = 1; } if (src->fd >= 0) { h_share(src); htab[i].fd = dup(src->fd); h_share(&htab[i]); } if (!((u32)A(6) & 4)) htab[i].inherit = ((u32)A(5) & 2) ? 1 : 0; *out = I2H(i);
+        dup_gacc(src, &htab[i], (u32)A(4), (u32)A(6)); if (src->fd >= 0) { h_share(src); htab[i].fd = dup(src->fd); h_share(&htab[i]); } if (!((u32)A(6) & 4)) htab[i].inherit = ((u32)A(5) & 2) ? 1 : 0; *out = I2H(i);
         if (((u32)A(6) & 1) && src->type != H_OTHER) { h_unarm(src); if (src->fd >= 0) close(src->fd); ns_drop(src); src->type = H_NONE; h_closed[src - htab].tid = (int)syscall(SYS_gettid); h_closed[src - htab].how = 'D'; }  /* DUPLICATE_CLOSE_SOURCE: the object lives on in the copy */
         return ST_OK;
     }

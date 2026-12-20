@@ -440,7 +440,7 @@ static NTSTATUS reg_syscall(const char *name, u64 *a, int *handled)
     if (SCIS(name, "NtQueryObject")) {
         struct handle *h = h_get(RA(0)); u32 cls = (u32)RA(1); u8 *buf = (u8 *)RA(2); u32 len = (u32)RA(3); u32 *ret = (u32 *)RA(4);
         if (!h || h->type == H_NONE) return ST_INVALID_HANDLE;
-        if (cls == 0) { if (ret) *ret = 0x38; if (len < 0x38) return ST_INFO_LEN; memset(buf, 0, 0x38); *(u32 *)(buf + 4) = h->type == H_KEY ? 0xF003F : 0x1F01FF; *(u32 *)(buf + 8) = 1; *(u32 *)(buf + 12) = 1; return ST_OK; }
+        if (cls == 0) { if (ret) *ret = 0x38; if (len < 0x38) return ST_INFO_LEN; memset(buf, 0, 0x38); *(u32 *)(buf + 4) = h->type == H_KEY ? 0xF003F : h->gaccv ? h->gacc : 0x1F01FF; *(u32 *)(buf + 8) = 1; *(u32 *)(buf + 12) = 1; return ST_OK; }
         if (cls == 1 && h->type == H_KEY) { char full[1200]; snprintf(full, sizeof full, "%s", h->path); if (!strncasecmp(full, "\\Registry\\", 10)) memcpy(full, "\\REGISTRY\\", 10);
             u32 nl = (u32)strlen(full) * 2, need = 16 + nl + 2; if (ret) *ret = need; if (len < need) return ST_INFO_LEN; memset(buf, 0, need); *(u16 *)buf = (u16)nl; *(u16 *)(buf + 2) = (u16)(nl + 2); *(u64 *)(buf + 8) = (u64)(buf + 16);
             for (u32 i = 0; i < nl / 2; i++) ((u16 *)(buf + 16))[i] = (u8)full[i]; return ST_OK; }
