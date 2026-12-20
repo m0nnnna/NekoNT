@@ -341,6 +341,7 @@ struct win {
     int dirty, ocx, ocy, ocw, och, cur_drawn; int pend_w, pend_h; long last_req; int req_w, req_h, maxed, req_max, ntmax, fs; char title[128]; struct win *parent, *tparent;   /* tparent: xdg_toplevel.set_parent sent (owner) */
     struct wl_callback *fcb; double fcb_t;                             /* frame callback of the last commit (pacing) */
     int dmacov;                                                        /* client rect under a shown dmabuf swapchain: not diffed */
+    int mini;                                                          /* NT minimized it: the host toplevel was asked to minimize */
     int mapped, hfs, fsok, fstries; long fs_t;                         /* host fullscreen: buffer committed, host says fullscreen, host has
                                                                           honoured the request since it was made, re-requests sent, last one */
     int rdy, rfull, ry0, ry1, rc[4], kc[4];                            /* mailbox: ready buffer, its damage since the last commit (full or
@@ -465,6 +466,7 @@ static void sm_kbd_enter(struct wl_surface *f)
 {
     struct win *w = win_by_surf(f); if (!w || w->popup) return;
     const struct wle *e = wle_of(w->hwnd); struct win *c;
+    if (e && (e->style & 0x20000000)) { send_ev(19, (int)w->hwnd, 0, 0); return; }   /* back from the host's taskbar: SW_RESTORE */
     if (e && (e->style & 0x08000000) && (c = modal_child(w->hwnd))) { host_activate(c); return; }
     send_ev(20, (int)w->hwnd, 0, 0);
 }
@@ -483,10 +485,18 @@ static void sync_windows(void)
     /* toplevels first (create/update), then popups (all recreated whenever the popup set or geometry changes) */
     int keep[WL_MAX] = { 0 };
     for (int i = 0; i < nwl; i++) {
-        struct wle *e = &wl[i]; int cx, cy, cw, ch; clipc(e, &cx, &cy, &cw, &ch); if (cw < 2 || ch < 2) continue;
+        struct wle *e = &wl[i];
+        if (e->style & 0x20000000) {   /* NT minimized it (the minimize button, Win+M): minimize the host window, keep it as it was */
+            struct win *w = win_by_hwnd(e->hwnd);
+            if (w && !w->popup && w->tl) { if (!w->mini) { w->mini = 1; xdg_toplevel_set_minimized(w->tl); } keep[w - wins] = 1; }
+            continue;
+        }
+        int cx, cy, cw, ch; clipc(e, &cx, &cy, &cw, &ch); if (cw < 2 || ch < 2) continue;
         int top = is_toplevel(e); if (!top) { int anytop = 0; for (int j = 0; j < nwl; j++) if (is_toplevel(&wl[j])) anytop = 1; if (anytop) continue; }
         struct win *w = win_by_hwnd(e->hwnd);
         if (w && w->popup) { win_destroy(w); w = NULL; }
+        /* restored on the NT side (after a taskbar click here, or by the app): the host window may still be minimized, so ask for it */
+        if (w && w->mini) { w->mini = 0; w->dirty = 1; host_activate(w); }
         if (!w) {
             w = win_new(e->hwnd); if (!w) continue;
             w->s = wl_compositor_create_surface(comp); w->xs = xdg_wm_base_get_xdg_surface(wm, w->s); xdg_surface_add_listener(w->xs, &sxsl, w);
@@ -950,7 +960,7 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
             int c = w->configured && win_dmacovered(w); if (w->dmacov && !c) w->dirty = 1; w->dmacov = c; }
         /* rows r0..r1 of each window to snapshot/diff: whole rect when new/dirty or on a full pass, else the pending written rows */
 #define WANT_ROWS() for (int i = 0; i < WL_MAX; i++) { struct win *w = &wins[i]; r0[i] = H; r1[i] = -1; \
-            want[i] = w->used && w->configured && w->cw > 0 && w->ch > 0 && (first || w->dirty || (scan && !w->dmacov)); if (!want[i]) continue; \
+            want[i] = w->used && w->configured && !w->mini && w->cw > 0 && w->ch > 0 && (first || w->dirty || (scan && !w->dmacov)); if (!want[i]) continue; \
             if (first || w->dirty || full) { r0[i] = w->cy; r1[i] = w->cy + w->ch - 1; } \
             else { r0[i] = pt0 > w->cy ? pt0 : w->cy; r1[i] = pt1 < w->cy + w->ch - 1 ? pt1 : w->cy + w->ch - 1; } \
             if (r1[i] < r0[i]) want[i] = 0; nwant += want[i]; }

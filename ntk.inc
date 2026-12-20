@@ -1904,9 +1904,11 @@ static void ntk_winlist_update(void)
     for (u32 i = 0; i < need && i < 128 && cnt < NTK_WL_MAX; i++) {
         u64 h = list[i]; if (h == 0 || h == 1) break;
         u32 style = (u32)cwp(h, (u64)-16, 118, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        if (!(style & 0x10000000) || (style & 0x20000000)) continue;            /* WS_VISIBLE, not WS_MINIMIZE */
+        if (!(style & 0x10000000)) continue;                                    /* WS_VISIBLE */
         i32 rc[4] = { 0 }; if (!cwp(h, (u64)rc, 120, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) continue;
-        if (rc[2] - rc[0] < 2 || rc[3] - rc[1] < 2 || rc[2] <= 0 || rc[3] <= 0 || rc[0] >= FB_W || rc[1] >= FB_H) continue;
+        /* a minimized window (WS_MINIMIZE, parked off screen) is listed all the same: the viewer minimizes its host window, rather than
+           closing it and leaving the app with no window to come back to; its rect is not one to show */
+        if (!(style & 0x20000000) && (rc[2] - rc[0] < 2 || rc[3] - rc[1] < 2 || rc[2] <= 0 || rc[3] <= 0 || rc[0] >= FB_W || rc[1] >= FB_H)) continue;
         struct ntk_wle *e = &cur[cnt++]; e->hwnd = (u32)h; e->x = rc[0]; e->y = rc[1]; e->w = rc[2] - rc[0]; e->h = rc[3] - rc[1]; e->style = style;
         { u32 wi[16] = { 0 }; i32 *cr = (i32 *)wi + 4;                          /* ROS_GETWINDOWINFO: rcWindow, rcClient (screen) */
           if (cwp(h, (u64)wi, 123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) && cr[2] > cr[0] && cr[3] > cr[1]) { e->pad[0] = cr[0]; e->pad[1] = cr[1]; e->pad[2] = cr[2] - cr[0]; e->pad[3] = cr[3] - cr[1]; }
