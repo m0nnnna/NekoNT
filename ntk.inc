@@ -630,7 +630,7 @@ static int ntk_sig(u8 *o) { return (o[0] == 0 || o[0] == 1 || o[0] == 8 || o[0] 
 static void ntk_consume(u8 *o) { if (o[0] == 1 || o[0] == 9 || o[0] == 8) *(u32 *)(o + 4) = 0; }
 /* set while the main thread is inside a message-retrieval service; a kernel wait made there is the idle message wait (win32k's locks do not come through here) */
 static int ntk_msgwait;
-static void ntk_winlist_idle(void);
+static void ntk_winlist_idle(void); static int ntk_winlist_due(void); static void ntk_viewer_for_minimized(void);
 static u64 ntk_do_wait(u32 count, u8 **objs, int any, i64p to)
 {
     if (ntk_tls_me && ntk_tls_me->park && count >= 2 && !getenv("NT_RIT")) { if (trace) fprintf(stderr, "[ntk] raw input thread parked (no input devices yet)\n"); ntk_baton_release(ntk_tls_me); for (;;) pause(); }
@@ -1910,7 +1910,11 @@ static void ntk_winlist_update(void)
            closing it and leaving the app with no window to come back to; its rect is not one to show */
         if (!(style & 0x20000000) && (rc[2] - rc[0] < 2 || rc[3] - rc[1] < 2 || rc[2] <= 0 || rc[3] <= 0 || rc[0] >= FB_W || rc[1] >= FB_H)) continue;
         struct ntk_wle *e = &cur[cnt++]; e->hwnd = (u32)h; e->x = rc[0]; e->y = rc[1]; e->w = rc[2] - rc[0]; e->h = rc[3] - rc[1]; e->style = style;
-        { u32 wi[16] = { 0 }; i32 *cr = (i32 *)wi + 4;                          /* ROS_GETWINDOWINFO: rcWindow, rcClient (screen) */
+        if (style & 0x20000000) {   /* minimized: the rect it is restored to (WINDOWPLACEMENT.rcNormalPosition), the client taken as all of it */
+            u32 wp[11] = { 44 }; i32 *nr = (i32 *)wp + 7;
+            if (ntk_call("NtUserGetWindowPlacement", 2, h, (u64)wp, 0, 0, 0, 0) && nr[2] > nr[0] && nr[3] > nr[1]) { e->x = nr[0]; e->y = nr[1]; e->w = nr[2] - nr[0]; e->h = nr[3] - nr[1]; }
+            e->pad[0] = e->x; e->pad[1] = e->y; e->pad[2] = e->w; e->pad[3] = e->h;
+        } else { u32 wi[16] = { 0 }; i32 *cr = (i32 *)wi + 4;                   /* ROS_GETWINDOWINFO: rcWindow, rcClient (screen) */
           if (cwp(h, (u64)wi, 123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) && cr[2] > cr[0] && cr[3] > cr[1]) { e->pad[0] = cr[0]; e->pad[1] = cr[1]; e->pad[2] = cr[2] - cr[0]; e->pad[3] = cr[3] - cr[1]; }
           else { e->pad[0] = e->x; e->pad[1] = e->y; e->pad[2] = e->w; e->pad[3] = e->h; } }
         e->exstyle = (u32)cwp(h, (u64)-20, 118, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); e->owner = (u32)cwp(h, 4 /*GW_OWNER*/, 122, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -2416,7 +2420,7 @@ static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
     static u8 *msgcall; if (!msgcall && ism && ntk_session_done) { msgcall = calloc(8192, 1); static const char *const mc[] = { "NtUserPeekMessage", "NtUserGetMessage", "NtUserRealInternalGetMessage",
             "NtUserMsgWaitForMultipleObjectsEx", "NtUserWaitMessage", "NtUserRealWaitMessageEx", "NtUserWaitForMsgAndEvent" };
         for (u32 i = 0x1000; i < 0x1000 + ntk_ssdt_limit && i < 8192; i++) if (sysnames[i]) for (unsigned j = 0; j < sizeof mc / sizeof *mc; j++) if (!strcmp(sysnames[i], mc[j])) msgcall[i] = 1; }
-    if (ism && !ntk_main_depth && ntk_present_ok && ntk_session_done) { ntk_main_depth++; if (msgcall && id < 8192 && msgcall[id]) { if (nt_term_req == 1) ntk_term_close(); ntk_ctl_drain(); } if (ntk_viewer_up || getenv("NT_WINLOG")) ntk_winlist_update(); ntk_main_depth--; }
+    if (ism && !ntk_main_depth && ntk_present_ok && ntk_session_done) { ntk_main_depth++; if (msgcall && id < 8192 && msgcall[id]) { if (nt_term_req == 1) ntk_term_close(); ntk_ctl_drain(); } if (ntk_winlist_due()) { ntk_winlist_update(); ntk_viewer_for_minimized(); } ntk_main_depth--; }
     ntk_gdi_flush();
     int o_mw = ntk_msgwait; if (ism) ntk_msgwait = msgcall && id < 8192 && msgcall[id];
     if (ism) ntk_main_depth++;
@@ -2436,9 +2440,11 @@ static NTSTATUS ntk_syscall(u32 id, u64 *a, u64 *ret)
    would never get it published. So also publish while the main thread idles in the message wait. */
 static void ntk_winlist_idle(void)
 {
-    if (!ntk_present_ok || !ntk_session_done || !(ntk_viewer_up || getenv("NT_WINLOG")) || !ntk_is_main_thread()) return;
-    static i64 last; i64 n = ntk_now100(); if (n - last < 1000000) return; last = n;
-    int o = ntk_msgwait; ntk_msgwait = 0; ntk_main_depth++; ntk_winlist_update();
+    if (!ntk_present_ok || !ntk_session_done || !ntk_is_main_thread()) return;
+    static i64 last; i64 n = ntk_now100(); if (n - last < 1000000) return;
+    if (!ntk_winlist_due()) return;
+    last = n;
+    int o = ntk_msgwait; ntk_msgwait = 0; ntk_main_depth++; ntk_winlist_update(); ntk_viewer_for_minimized();
     /* Host window requests (close, resize, ...) and SIGTERM are applied only on entry to a message call, since they send messages into the app.
        An idle app makes none, so post it a WM_NULL: the wait returns and the next message call applies them. */
     u32 h = 0; if (ntk_ctl_h != ntk_ctl_t) h = (u32)ntk_ctlq[ntk_ctl_h].a;
@@ -2447,3 +2453,19 @@ static void ntk_winlist_idle(void)
     ntk_main_depth--; ntk_msgwait = o;
 }
 static int ntk_is_main_thread(void) { return ntk_tls_me && !strcmp(ntk_tls_me->name, "main"); }
+/* The viewer starts once the app draws (ntk_viewer_maybe).  An app whose only window starts minimized (Teams after it was minimized when last
+   closed) draws nothing: the list is then also taken once a second without a viewer, and a minimized window in it starts one, which shows it
+   on the host's taskbar. */
+static int ntk_winlist_due(void)
+{
+    if (ntk_viewer_up || getenv("NT_WINLOG")) return 1;
+    if (!getenv("NT_PRESENT") || ntk_attach || !ntk_fb) return 0;
+    static i64 last; i64 n = ntk_now100(); if (n - last < 10000000) return 0; last = n; return 1;
+}
+static void ntk_viewer_for_minimized(void)
+{
+    if (ntk_viewer_up || !getenv("NT_PRESENT") || ntk_attach || !ntk_fb) return;
+    u32 *hd = (u32 *)(ntk_fb + NTK_WL_OFF); if (hd[0] != 0x4c57544e) return;
+    struct ntk_wle *w = (struct ntk_wle *)(hd + 4);
+    for (u32 i = 0; i < hd[2] && i < NTK_WL_MAX; i++) if ((w[i].style & 0x20000000) && !w[i].owner) { ntk_viewer_up = 1; ntk_spawn_viewer(); return; }
+}

@@ -341,7 +341,7 @@ struct win {
     int dirty, ocx, ocy, ocw, och, cur_drawn; int pend_w, pend_h; long last_req; int req_w, req_h, maxed, req_max, ntmax, fs; char title[128]; struct win *parent, *tparent;   /* tparent: xdg_toplevel.set_parent sent (owner) */
     struct wl_callback *fcb; double fcb_t;                             /* frame callback of the last commit (pacing) */
     int dmacov;                                                        /* client rect under a shown dmabuf swapchain: not diffed */
-    int mini;                                                          /* NT minimized it: the host toplevel was asked to minimize */
+    int mini, mini_want;                                               /* NT minimized it: the host toplevel was asked to minimize / will be once mapped */
     int mapped, hfs, fsok, fstries; long fs_t;                         /* host fullscreen: buffer committed, host says fullscreen, host has
                                                                           honoured the request since it was made, re-requests sent, last one */
     int rdy, rfull, ry0, ry1, rc[4], kc[4];                            /* mailbox: ready buffer, its damage since the last commit (full or
@@ -486,17 +486,20 @@ static void sync_windows(void)
     int keep[WL_MAX] = { 0 };
     for (int i = 0; i < nwl; i++) {
         struct wle *e = &wl[i];
-        if (e->style & 0x20000000) {   /* NT minimized it (the minimize button, Win+M): minimize the host window, keep it as it was */
+        int emin = (e->style & 0x20000000) != 0;
+        if (emin) {   /* NT minimized it (the minimize button, Win+M): minimize the host window, keep it as it was */
             struct win *w = win_by_hwnd(e->hwnd);
-            if (w && !w->popup && w->tl) { if (!w->mini) { w->mini = 1; xdg_toplevel_set_minimized(w->tl); } keep[w - wins] = 1; }
-            continue;
+            if (w && !w->popup && w->tl) { if (!w->mini && !w->mini_want) { if (w->mapped) { w->mini = 1; xdg_toplevel_set_minimized(w->tl); } else w->mini_want = 1; } keep[w - wins] = 1; continue; }
+            /* minimized before it was ever shown here (an app started minimized): a host window at its restored rect (ntlayer lists that),
+               minimized as soon as it is mapped, so it is on the taskbar to be brought back */
+            if (e->owner || !is_toplevel(e)) continue;
         }
         int cx, cy, cw, ch; clipc(e, &cx, &cy, &cw, &ch); if (cw < 2 || ch < 2) continue;
         int top = is_toplevel(e); if (!top) { int anytop = 0; for (int j = 0; j < nwl; j++) if (is_toplevel(&wl[j])) anytop = 1; if (anytop) continue; }
         struct win *w = win_by_hwnd(e->hwnd);
         if (w && w->popup) { win_destroy(w); w = NULL; }
         /* restored on the NT side (after a taskbar click here, or by the app): the host window may still be minimized, so ask for it */
-        if (w && w->mini) { w->mini = 0; w->dirty = 1; host_activate(w); }
+        if (w && !emin && (w->mini || w->mini_want)) { int was = w->mini; w->mini = w->mini_want = 0; w->dirty = 1; if (was) host_activate(w); }
         if (!w) {
             w = win_new(e->hwnd); if (!w) continue;
             w->s = wl_compositor_create_surface(comp); w->xs = xdg_wm_base_get_xdg_surface(wm, w->s); xdg_surface_add_listener(w->xs, &sxsl, w);
@@ -507,6 +510,7 @@ static void sync_windows(void)
             if (covers_screen(e)) { w->fs = 1; w->fs_t = now_ms(); xdg_toplevel_set_max_size(w->tl, 0, 0); xdg_toplevel_set_fullscreen(w->tl, NULL); }
             else xdg_toplevel_set_max_size(w->tl, W, H);
             w->title[0] = 1;
+            w->mini_want = emin;
             wl_surface_commit(w->s);
         }
         if (strcmp(w->title, e->title)) { snprintf(w->title, sizeof w->title, "%s", e->title); char ht[128]; host_title(e->title, ht, sizeof ht); xdg_toplevel_set_title(w->tl, ht); }
@@ -934,6 +938,8 @@ static int seamless_main(int fd, volatile unsigned *cur, volatile unsigned *wlhd
         relmode_tick(cur);
         if (read_winlist()) { sync_windows(); dma_recheck(); }
         fs_retry();
+        for (int i = 0; i < WL_MAX; i++) { struct win *w = &wins[i];   /* a window NT has minimized, now mapped: minimize it on the host */
+            if (w->used && w->tl && w->mini_want && w->mapped) { w->mini_want = 0; w->mini = 1; xdg_toplevel_set_minimized(w->tl); wl_display_flush(dp); } }
         dma_tick(dp, cur);
         int any = 0; for (int i = 0; i < WL_MAX; i++) if (wins[i].used) any = 1;
         if (any) ever = 1, idle_t = 0; else if (ever) { if (!idle_t) idle_t = now_s(); else if (now_s() - idle_t > 30) { why = "no windows for 30 s"; break; } }   /* all NT windows gone for 30 s */
