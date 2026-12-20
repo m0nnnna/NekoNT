@@ -83,7 +83,7 @@ def windows_dir(host, env, host_drives):
 
 
 def build_env(settings):
-    env = {"NT_WIN32K": "1", "NT_W32K_SESSION": "1", "NT_PRESENT": "1", "NT_VIEWER": BIN}
+    env = {"NT_WIN32K": "1", "NT_W32K_SESSION": "1", "NT_SESSION": "1", "NT_PRESENT": "1", "NT_VIEWER": BIN}   # one shared win32k, as the manager runs it
     opt = lambda key, default: bool(settings.get(key, default))
     if not opt("debug", False):
         env["NT_QUIET"] = "1"
