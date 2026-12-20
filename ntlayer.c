@@ -3629,6 +3629,21 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
            else st = do_syscall(name, &c, uc); if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
     if ((u32)st >= 0xFFFFFF00u && getenv("NT_VMLOG")) fprintf(stderr, "[sys:%d] %s(%#lx,%#lx,%#lx,%#lx) returned errno-like status %#x\n", (int)syscall(SYS_gettid), name, c.a[0], c.a[1], c.a[2], c.a[3], (u32)st);
     { static int rg = -1; if (rg < 0) rg = getenv("NT_EXITTRACE") != NULL; if (rg && st != (NTSTATUS)0x7fffffff) { struct sring *e = &sring[sring_n++ & 127]; e->name = name; e->st = (u32)st; e->a0 = c.a[0]; e->a1 = c.a[1]; e->a2 = c.a[2]; e->a3 = c.a[3]; e->tid = (int)syscall(SYS_gettid); } }
+    { static const char *ftr = (const char *)1; if (ftr == (const char *)1) ftr = getenv("NT_FILETRACE");   /* debug: file calls on handles whose path contains this */
+      if (ftr && id < 0x1000 && name[2] != 'U' && (strstr(name, "File") || strstr(name, "Section") || SCIS(name, "NtClose"))) {
+        struct handle *fh = NULL; char pth[600] = "";
+        if (SCIS(name, "NtCreateFile") || SCIS(name, "NtOpenFile")) { u64 oa = c.a[2]; if (oa) { u64 us = *(u64 *)(oa + 16); if (us) { u16 *b = *(u16 **)(us + 8); int n = *(u16 *)us / 2; if (b) u16_to_ascii(b, n, pth, sizeof pth); } } }
+        else if (c.a[0] && (fh = h_get(c.a[0])) && fh != &htab[MAXH-1]) snprintf(pth, sizeof pth, "%s", fh->path);
+        if (pth[0] && strcasestr(pth, ftr)) {
+          char extra[160] = "";
+          if (SCIS(name, "NtReadFile") || SCIS(name, "NtWriteFile")) snprintf(extra, sizeof extra, " len=%lu off=%lld", (unsigned long)(u32)c.a[6], c.a[7] ? *(long long *)c.a[7] : -1LL);
+          else if (SCIS(name, "NtLockFile")) snprintf(extra, sizeof extra, " off=%llu len=%llu excl=%lu wait=%lu", *(unsigned long long *)c.a[5], *(unsigned long long *)c.a[6], (unsigned long)(c.a[9] & 0xff), (unsigned long)(c.a[8] & 0xff));
+          else if (SCIS(name, "NtUnlockFile")) snprintf(extra, sizeof extra, " off=%llu len=%llu", *(unsigned long long *)c.a[2], *(unsigned long long *)c.a[3]);
+          else if (SCIS(name, "NtSetInformationFile") || SCIS(name, "NtQueryInformationFile")) snprintf(extra, sizeof extra, " class=%lu len=%lu%s", (unsigned long)(u32)c.a[4], (unsigned long)(u32)c.a[3], SCIS(name, "NtSetInformationFile") && (u32)c.a[4] == 20 ? "" : "");
+          else if (SCIS(name, "NtCreateFile")) snprintf(extra, sizeof extra, " access=%#lx share=%#lx disp=%lu opts=%#lx", (unsigned long)(u32)c.a[1], (unsigned long)(u32)c.a[6], (unsigned long)(u32)c.a[7], (unsigned long)(u32)c.a[8]);
+          if (SCIS(name, "NtSetInformationFile") && (u32)c.a[4] == 20 && c.a[2]) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " eof=%lld", *(long long *)c.a[2]);
+          fprintf(stderr, "[ftr %d/%ld] %s %s = %#x%s\n", getpid(), (long)syscall(SYS_gettid), name, pth, (u32)st, extra);
+        } } }
     if (st == (NTSTATUS)0x7fffffff) { if (trace) fprintf(stderr, "[sys] %s -> context switch rip=%#llx\n", name, (unsigned long long)r[REG_RIP]); }
     else {
         if (trace) {
