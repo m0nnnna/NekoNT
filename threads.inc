@@ -624,6 +624,19 @@ static void ut_kill_check(struct uthread *u) { if (u->kill_req && !u->is_main &&
 /* NtTerminateProcess(NULL, status): RtlExitUserProcess calls it before LdrShutdownProcess so that DLL_PROCESS_DETACH runs with every other thread
    gone (a DLL joining its workers there returns at once on Windows). Kill requests go to all other non-main uthreads (they die at their next
    syscall, wait wake-up or preemption tick); then wait, baton dropped, up to 500 ms for them to exit. NT_EXITKEEP=1: old no-op. */
+/* NT_VMSTK=1 (debug): log an NtFreeVirtualMemory whose range covers another live thread's stack [DeallocationStack, StackBase), with the
+   caller's module chain: that thread's next stack access kills the whole process (Teams' WebView2 renderer died so, reported as c0000005). */
+static void vmstk_check(u64 base, u64 size, u32 type, u64 rsp)
+{
+    u64 b = base & ~0xfffull, e = size ? (base + size + 0xfff) & ~0xfffull : b + 0x1000; u32 me = ut_cur_tid(); int n = __atomic_load_n(&nuthreads, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) { struct uthread *u = uthreads[i]; if (!u || u->tid == me || u->exited || !u->teb) continue;
+        u64 sb = *(u64 *)(u->teb + 0x08), sd = *(u64 *)(u->teb + 0x1478); if (!sd) sd = *(u64 *)(u->teb + 0x10);
+        if (!(b < sb && e > sd)) continue;
+        fprintf(stderr, "[vmstk pid=%d] NtFreeVirtualMemory(%#llx,%#llx,type=%#x) by tid %u covers live thread %u stack %#llx..%#llx\n", (int)getpid(),
+            (unsigned long long)base, (unsigned long long)size, type, me, u->tid, (unsigned long long)sd, (unsigned long long)sb);
+        u64 *sp = (u64 *)rsp; int hits = 0;
+        for (int k = 0; k < 2048 && hits < 24 && mem_readable(sp + k, 8); k++) { u64 off; const char *m = mod_for(sp[k], &off); if (strcmp(m, "?")) { fprintf(stderr, "   [rsp+%#x] %s+%#llx\n", k * 8, m, (unsigned long long)off); hits++; } } }
+}
 static void ut_terminate_others(u32 status)
 {
     if (getenv("NT_EXITKEEP")) return;

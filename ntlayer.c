@@ -170,6 +170,7 @@ static void *low_mmap_scan(u64 size, u64 limit, int prot, int flags, int fd, off
    low_hint[k] is a lower bound below which no free 64K-aligned slot of 2^k bytes exists. Allocating never invalidates a lower bound;
    every low munmap calls low_freed() to pull the hints down. A failed hinted walk rescans from the bottom, so a stale hint only costs time. */
 static void ut_terminate_others(u32 status);
+static void vmstk_check(u64 base, u64 size, u32 type, u64 rsp);
 static int pmq_find(u64 a, int next, u64 *st, u64 *en, u64 *fl);
 static u64 low_hint[34];
 static int lclass(u64 sz) { int k = 63 - __builtin_clzll(sz); return k < 12 ? 12 : k > 33 ? 33 : k; }
@@ -2163,6 +2164,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
                 return ST_INVALID_PARAM;
             }
         }
+        if (op == 'F' && getenv("NT_VMSTK")) vmstk_check(*pbase, *psize, a1, c->r[REG_RSP]);   /* debug: a free over another live thread's stack */
         u64 vb0 = *pbase, vs0 = *psize;
         u32 o = 0; if (op == 'A') { vm_limit = zero_bits_limit(A(2)); if (wow64 && (exe_pe.chars & 0x20) && A(2) == 0x7fffffffull && !*pbase) vm_limit = 0; /* the wow64 thunk's default ZeroBits, not an app request: an LAA process may use 2..4GB */ } NTSTATUS rs = vm_op(op, pbase, psize, a1, a2, &o); vm_limit = 0; if (old) *old = o;
         { static u64 vw = 1; if (vw == 1) vw = getenv("NT_VMWATCH") ? strtoull(getenv("NT_VMWATCH"), 0, 16) : 0;   /* debug: every VM op whose range covers one address, with the 32-bit caller chain */
