@@ -1239,6 +1239,15 @@ static int cef_dir_has_libcef(const char *d, const char *stem)
     closedir(D); return found;
 }
 
+/* icudtl.dat (any case) in host directory d: every Chromium build (CEF, Electron, Edge and its WebView2 runtime) ships it next to its
+   exe. Only the auto-DXVK decision uses it; the CEF switches above stay keyed on libcef.dll. */
+static int chromium_dir(const char *d)
+{
+    DIR *D = opendir(d); if (!D) return 0; struct dirent *e; int found = 0;
+    while (!found && (e = readdir(D))) found = !strcasecmp(e->d_name, "icudtl.dat");
+    closedir(D); return found;
+}
+
 #include "vkd_select.inc"
 static int kp_fd = -1;   /* the shared session arena's memfd (ntk.inc), kept across spawn */
 static int spawn_child(const char *img, const u8 *params_in, u32 plen, const u8 *envp, u32 envsz, struct hello_msg *hello, int *ctl_out, pid_t *pid_out, const int *stdfd)
@@ -4638,8 +4647,12 @@ int main(int argc, char **argv)
             *(u32 *)(params + 8) |= 1; }
     }
     cef_browser_flags(params, child_mode ? (u16 *)(params + 0x7000) : (u16 *)(((u64)ew + 15) & ~15ull));   /* child: received params end below 0x7000 */
-    if (child_mode && getenv("NT_DXVK_AUTO")) { unsetenv("NT_DXVK"); unsetenv("NT_DXVK_AUTO"); dxvk_on = -1; }   /* an auto decision is per image, not inherited */
-    if (child_mode && !getenv("NT_DXVK") && getenv("NT_GPU") && *getenv("NT_GPU") == '1' && !getenv("NT_DXVK_NOAUTO")) {
+    /* A process that starts its own exe again (Teams' SlimCore module, Chromium's helpers) is one multi-process app, not a launcher
+       starting a game: it keeps its parent's DXVK decision. Each process records its image in NT_PARENT_IMG for its children. */
+    const char *pimg = getenv("NT_PARENT_IMG"); const char *self_img = ntpath + (strncmp(ntpath, "\\??\\", 4) ? 0 : 4);
+    int same_img = child_mode && pimg && !strcasecmp(pimg, self_img);
+    if (child_mode && !same_img && getenv("NT_DXVK_AUTO")) { unsetenv("NT_DXVK"); unsetenv("NT_DXVK_AUTO"); dxvk_on = -1; }   /* an auto decision is per image, not inherited */
+    if (child_mode && !same_img && !getenv("NT_DXVK") && getenv("NT_GPU") && *getenv("NT_GPU") == '1' && !getenv("NT_DXVK_NOAUTO")) {
         /* A game started by a launcher inherits the launcher's environment: the manager sets NT_DXVK per app, and Battle.net (a CEF app)
            runs without it, so Wow.exe started from its Play button got wined3d over llvmpipe and only showed an empty error box.
            With NT_GPU=1 and NT_DXVK unset (an explicit NT_DXVK=0 is kept), a child process whose image is not a CEF app gets DXVK;
@@ -4653,8 +4666,11 @@ int main(int argc, char **argv)
             if (trace || getenv("NT_CEFLOG")) fprintf(stderr, "[dxvk %d] child %s: launcher/system image, no auto DXVK\n", (int)getpid(), ip); ip[0] = 0; }
         { char *bs = strrchr(ip, '\\');
             if (bs) { *bs = 0; char stem[300]; snprintf(stem, sizeof stem, "%s", bs + 1); size_t sl = strlen(stem); if (sl > 4 && !strcasecmp(stem + sl - 4, ".exe")) stem[sl - 4] = 0;
-                if (!nt_to_host(ip, hp, sizeof hp) && !cef_dir_has_libcef(hp, stem)) { setenv("NT_DXVK", "1", 1); setenv("NT_DXVK_AUTO", "1", 1); dxvk_on = -1;
+                /* Chromium apps (icudtl.dat: Electron, Edge's WebView2 runtime) draw through ANGLE over d3d11; DXVK's d3d11 lacks the WinRT
+                   interop exports they and their hosts import (Teams' SlimCore: CreateDirect3D11DeviceFromDXGIDevice). */
+                if (!nt_to_host(ip, hp, sizeof hp) && !cef_dir_has_libcef(hp, stem) && !chromium_dir(hp)) { setenv("NT_DXVK", "1", 1); setenv("NT_DXVK_AUTO", "1", 1); dxvk_on = -1;
                     if (trace || getenv("NT_CEFLOG")) fprintf(stderr, "[dxvk %d] child %s\\%s.exe: NT_DXVK=1 (parent had none)\n", (int)getpid(), ip, stem); } } } }
+    setenv("NT_PARENT_IMG", self_img, 1);
 
     *(u64 *)(peb + 0x10) = (u64)exe_pe.base; *(u64 *)(peb + 0x20) = (u64)params;
     /* NumberOfProcessors: the count GetSystemInfo and NUMBER_OF_PROCESSORS report (64 at most, as the affinity map). It was 1, and ntdll reads it to
