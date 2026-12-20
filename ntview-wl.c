@@ -90,6 +90,7 @@ static const struct wl_buffer_listener bl = { b_rel };
 /* seamless mode: pointer coordinates are surface-local; (pofx, pofy) maps them into the framebuffer. While a button is held the offset
    stays frozen, so an NT-side move/size loop does not feed back into the pointer position. */
 static int seamless, pofx, pofy, btn_held; static uint32_t press_serial;
+static double press_x, press_y; static struct wl_surface *press_surf;   /* where the left button went down (surface-local) */
 static void sm_pointer_enter(struct wl_surface *f);
 /* Mouse-look (ours; the policy is Wine winewayland's: pointer locked + relative motion while the app hides and warps/clips the cursor).
    A Wayland client cannot warp the host pointer, so with absolute positions every SetCursorPos(centre) of a camera loop was undone by the
@@ -137,7 +138,7 @@ static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint
 {
     int dn = st == WL_POINTER_BUTTON_STATE_PRESSED;
     if (dn) pbtns |= 1 << (b & 7); else pbtns &= ~(1 << (b & 7));
-    if (seamless) { if (dn) { if (!btn_held && psurf) sm_pointer_enter(psurf); btn_held |= 1 << (b & 7); press_serial = s; } else { btn_held &= ~(1 << (b & 7)); } }
+    if (seamless) { if (dn) { if (!btn_held && psurf) sm_pointer_enter(psurf); btn_held |= 1 << (b & 7); press_serial = s; if (b == BTN_LEFT) { press_x = px_; press_y = py_; press_surf = psurf; } } else { btn_held &= ~(1 << (b & 7)); } }
     if (!locked) send_ev(1, pofx + (int)px_, pofy + (int)py_, 0);
     if (b == BTN_LEFT) send_ev(2, dn ? 0x2 : 0x4, 0, 0); else if (b == BTN_MIDDLE) send_ev(2, dn ? 0x20 : 0x40, 0, 0); else if (b == BTN_RIGHT) send_ev(2, dn ? 0x8 : 0x10, 0, 0);
 }
@@ -334,7 +335,7 @@ static int desktop_main(int fd)
 /* ------------------------------------------------------------------ seamless mode ------------------------------------------------------------------ */
 struct win {
     unsigned hwnd; int used, popup, configured, cx, cy, cw, ch;        /* crop rect (clipped to the framebuffer) */
-    int nx, ny;                                                        /* raw NT origin */
+    int nx, ny, nw, nh;                                                /* raw NT rect */
     struct wl_surface *s; struct xdg_surface *xs; struct xdg_toplevel *tl; struct xdg_popup *pp; struct zxdg_toplevel_decoration_v1 *dec;
     struct wl_shm_pool *pool; int pfd; unsigned *px; size_t psz; int bw, bh; struct { struct wl_buffer *b; int busy; } buf[NBUF];
     int dirty, ocx, ocy, ocw, och, cur_drawn; int pend_w, pend_h; long last_req; int req_w, req_h, maxed, req_max, ntmax, fs; char title[128]; struct win *parent, *tparent;   /* tparent: xdg_toplevel.set_parent sent (owner) */
@@ -503,7 +504,21 @@ static void sync_windows(void)
         /* NT moved the window while the user holds the left button on it: that is a caption drag; end NT's move loop and let the host move it */
         if ((btn_held & 1 << (BTN_LEFT & 7)) && psurf == w->s && cw == w->cw && ch == w->ch && (e->x != w->nx || e->y != w->ny) && w->configured && seat) {
             send_ev(2, 0x4, 0, 0); btn_held = 0; xdg_toplevel_move(w->tl, seat, press_serial); }
-        w->cx = cx; w->cy = cy; w->cw = cw; w->ch = ch; w->nx = e->x; w->ny = e->y;
+        /* NT resized it while the left button, pressed at one of the surface's edges, is held: a border drag (WM_NCLBUTTONDOWN on
+           HTTOP and friends, or an app's own frame starting SC_SIZE). The host cannot move a surface's top or left edge, so NT's own
+           loop looks like the opposite edge collapsing toward the pointer; end it and let the host resize, as for a caption drag */
+        else if ((btn_held & 1 << (BTN_LEFT & 7)) && psurf == w->s && press_surf == w->s && w->nw > 0 && (e->w != w->nw || e->h != w->nh) && w->configured && seat) {
+            int ed = 0, m = 16;
+            if (e->y != w->ny && e->y + e->h == w->ny + w->nh && press_y < m) ed |= XDG_TOPLEVEL_RESIZE_EDGE_TOP;
+            else if (e->y == w->ny && e->h != w->nh && press_y >= w->ch - m) ed |= XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+            if (e->x != w->nx && e->x + e->w == w->nx + w->nw && press_x < m) ed |= XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
+            else if (e->x == w->nx && e->w != w->nw && press_x >= w->cw - m) ed |= XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+            /* every NT edge that moved must be one the press was at, or this was an app resizing itself during a click */
+            int moved_v = e->y != w->ny || e->h != w->nh, moved_h = e->x != w->nx || e->w != w->nw;
+            if (ed && (!moved_v || (ed & 3)) && (!moved_h || (ed & 12))) {
+                send_ev(2, 0x4, 0, 0); btn_held = 0; press_surf = NULL; xdg_toplevel_resize(w->tl, seat, press_serial, ed); }
+        }
+        w->cx = cx; w->cy = cy; w->cw = cw; w->ch = ch; w->nx = e->x; w->ny = e->y; w->nw = e->w; w->nh = e->h;
         int mx = (e->style & 0x01000000) != 0;   /* follow NT's maximize state only when it changes on the NT side */
         if (mx != w->ntmax) { w->ntmax = mx; w->req_max = mx; if (mx != w->maxed) { if (mx) xdg_toplevel_set_maximized(w->tl); else xdg_toplevel_unset_maximized(w->tl); } }
         int fs = covers_screen(e);
