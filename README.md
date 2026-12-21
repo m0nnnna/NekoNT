@@ -152,6 +152,12 @@ or `-vvv` to trace every system call.
 
 The development log is a set of raw working notes. Parts of it are out of date.
 
+## Support NekoNT
+
+If you found the project useful and want to aid in making it even better, become a supporter and donate some
+cat food today! 🐾 Tip, support monthly, send something from the wishlist or donate crypto at
+**[mino.cat/donate](https://mino.cat/donate/)**, or use the **Sponsor** button at the top of this page.
+
 ## License
 
 NekoNT is licensed under the [GNU General Public License v3.0](LICENSE). Code taken from LiberNT keeps its own license headers;

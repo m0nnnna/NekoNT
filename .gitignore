@@ -9,6 +9,7 @@
 !tools/iob/reg.base
 !.gitignore
 !LICENSE
+!.github/FUNDING.yml
 # big or generated trees
 sysroot/
 apps/
