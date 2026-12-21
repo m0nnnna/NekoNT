@@ -531,7 +531,7 @@ static int sem_take(struct sstate *s)
     return 0;
 }
 static u64 mut_me(void) { u64 t; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(t)); return (u64)getpid() << 32 | (u32)t; }
-struct handle { int type; int fd; u8 psrv; /* named pipe: server end */ char path[512]; u32 attrs; u8 *base; struct pe pe; int signaled; char **dnames; int dn, dpos; char dpat[260]; int dstarted; int pid, ctl, exited; u32 exit_status; u64 child_peb, child_peb32; int inherit; int delete_on_close; u64 secsize; int secanon; int *sigp; int async; u64 iocp, iocp_key; int imptoken; int fdsock; struct mstate *ms; void *rk_hive; u32 rk_cell, rk_gen; u32 gacc; int gaccv, nodacl; int skipcp; int xpl, pnowait, given;  u64 nsid; int nsfd; struct sstate *ss;};
+struct handle { int type; int fd; u8 psrv; /* named pipe: server end */ char path[512]; u32 attrs; u8 *base; struct pe pe; int signaled; char **dnames; int dn, dpos; char dpat[260]; int dstarted; int pid, ctl, exited; u32 exit_status; u64 child_peb, child_peb32; int inherit; int delete_on_close; u64 secsize; int secanon; int *sigp; int async; u64 iocp, iocp_key; int imptoken; int fdsock; struct mstate *ms; void *rk_hive; u32 rk_cell, rk_gen; u32 gacc; int gaccv, nodacl; int skipcp; int xpl, pnowait, given; u8 *mrem; u32 mremn, mremo; /* message pipe: unread rest of a message bigger than the last read */  u64 nsid; int nsfd; struct sstate *ss;};
 #define MAXH 32768
 #define INJ_BASE 24576  /* handle indices >= INJ_BASE are chosen by a parent that duplicates an object into this process (see inject_handle) */
 #define H_RESV 15       /* injected slot reserved by the parent (written into this process's htab with process_vm_writev) until its inj_msg is drained */
@@ -1583,16 +1583,45 @@ static void ntk_kick_poller(void);
 #include "audiodev.inc"
 /* Anonymous/named pipes (CreatePipe uses \Device\NamedPipe\Win32Pipes.*): host pipe()/socketpair() pairs keyed by name */
 struct npipe { char name[256]; int cfd; unsigned seq; int hidx; };
+/* PIPE_TYPE_MESSAGE pipes are SOCK_SEQPACKET sockets, so each WriteFile stays one message: on a byte stream two messages written back to
+   back came back from one ReadFile merged, and Teams (which reads one JSON message per read from its calling engine) dropped them -- the
+   engine's "media initialized" event among them, leaving Settings > Devices empty. A message bigger than the read buffer is read whole
+   and handed out in pieces (STATUS_BUFFER_OVERFLOW = ERROR_MORE_DATA until the last), from the handle's mrem. */
+static int pipe_ismsg(int fd) { int t = 0; socklen_t l = sizeof t; return fd >= 0 && !getsockopt(fd, SOL_SOCKET, SO_TYPE, &t, &l) && t == SOCK_SEQPACKET; }
+static void pmsg_bufs(int fd) { int sz = 4 << 20; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz); }
+/* one message (or the next piece of one) into buf: bytes, *st = 0 or STATUS_BUFFER_OVERFLOW; 0 = the other end is gone; -1 = errno */
+static ssize_t pmsg_read(struct handle *h, int fd, u8 *buf, u32 len, NTSTATUS *st)
+{
+    *st = 0;
+    if (h->mrem) { u32 left = h->mremn - h->mremo, k = left < len ? left : len; memcpy(buf, h->mrem + h->mremo, k); h->mremo += k;
+        if (h->mremo < h->mremn) *st = (NTSTATUS)0x80000005; else { free(h->mrem); h->mrem = NULL; h->mremn = h->mremo = 0; } return k; }
+    ssize_t m = recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC);   /* blocks until a message (or EOF): callers poll first */
+    if (m < 0) return -1;
+    if ((size_t)m <= len) return recv(fd, buf, len, 0);
+    u8 *all = malloc((size_t)m); if (!all) return recv(fd, buf, len, 0);
+    ssize_t r = recv(fd, all, (size_t)m, 0); if (r <= 0) { free(all); return r; }
+    memcpy(buf, all, len); if ((size_t)r > len) { h->mrem = all; h->mremn = (u32)r; h->mremo = len; *st = (NTSTATUS)0x80000005; } else free(all);
+    return len;
+}
+/* one WriteFile = one message; a zero-length one is not sent (a reader could not tell it from the writer closing) */
+static ssize_t pmsg_write(int fd, const u8 *buf, u32 len)
+{
+    if (!len) return 0;
+    ssize_t n = send(fd, buf, len, MSG_NOSIGNAL);
+    if (n < 0 && errno == EMSGSIZE) { u32 o = 0; while (o < len) { u32 k = len - o > 65536 ? 65536 : len - o; ssize_t r = send(fd, buf + o, k, MSG_NOSIGNAL); if (r < 0) return o ? (ssize_t)o : -1; o += (u32)r; } return len; }   /* past the socket buffer: pieces, boundaries lost */
+    return n;
+}
 #define NPIPE_MAX 512
 static unsigned npipe_seq;
 static int pipetrace = -1;
 #define PTR(...) do { if (pipetrace < 0) pipetrace = getenv("NT_PIPETRACE") != NULL; if (pipetrace) { char _b[400]; int _n = snprintf(_b, sizeof _b, "[pt %d/%ld] ", getpid(), syscall(SYS_gettid)); _n += snprintf(_b + _n, sizeof _b - _n, __VA_ARGS__); write(2, _b, _n); } } while (0)
 static struct npipe npipes[NPIPE_MAX];
-static NTSTATUS npipe_create(u64 *ph, u32 access, const char *name, int inh)
+static NTSTATUS npipe_create(u64 *ph, u32 access, const char *name, int inh, int msg)
 {
     int rd = access & (0x80000000u | 0x1 | 0x20000000u | 0x10000000u), wr = access & (0x40000000u | 0x2 | 0x20000000u | 0x10000000u), s, cl;
     int fds[2];
-    if (rd && wr) { if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) return ST_NO_MEMORY; s = fds[0]; cl = fds[1]; }
+    if (msg) { if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds)) return ST_NO_MEMORY; s = fds[0]; cl = fds[1]; pmsg_bufs(s); pmsg_bufs(cl); }
+    else if (rd && wr) { if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) return ST_NO_MEMORY; s = fds[0]; cl = fds[1]; }
     else { if (pipe(fds)) return ST_NO_MEMORY; if (wr && !rd) { s = fds[1]; cl = fds[0]; } else { s = fds[0]; cl = fds[1]; } }
     /* servers (e.g. RPC/OLE lrpc) may stack many listening instances of one name that no client ever opens:
        keep at most 8 unopened instances per name, recycling the oldest, so they cannot exhaust the table */
@@ -1622,12 +1651,12 @@ static socklen_t xpl_addr(const char *name, struct sockaddr_un *sa)
     return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
 }
 /* listener for name: the one this process already has, else bind a new one. 0 = none (another process owns the name, or failure); -1 = in use elsewhere */
-static int xpl_get(const char *name)
+static int xpl_get(const char *name, int msg)
 {
     int fr = -1; for (int i = 0; i < 64; i++) { if (xpls[i].used && !strcasecmp(xpls[i].name, name)) return i + 1; if (!xpls[i].used && fr < 0) fr = i; }
     if (fr < 0) return 0;
     struct sockaddr_un sa; socklen_t sl = xpl_addr(name, &sa);
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0); if (fd < 0) return 0;
+    int fd = socket(AF_UNIX, (msg ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0); if (fd < 0) return 0;
     if (bind(fd, (struct sockaddr *)&sa, sl) || listen(fd, 16)) { int e = errno; close(fd); PTR("xpl bind %s: %s\n", name, strerror(e)); return e == EADDRINUSE ? -1 : 0; }
     xpls[fr].used = 1; xpls[fr].lfd = fd; snprintf(xpls[fr].name, sizeof xpls[fr].name, "%s", name); PTR("xpl listen %s fd=%d\n", name, fd); return fr + 1;
 }
@@ -1645,7 +1674,7 @@ static int xpl_take(struct handle *h)
 {
     if (h->xpl <= 0 || h->xpl > 64 || !xpls[h->xpl - 1].used) return 0;
     int a = accept4(xpls[h->xpl - 1].lfd, NULL, NULL, SOCK_CLOEXEC); if (a < 0) return 0;
-    dup2(a, h->fd); close(a); int k = xpl_slot((int)(h - htab)); if (k >= 0) { close(npipes[k].cfd); npipes[k].name[0] = 0; }
+    if (pipe_ismsg(a)) pmsg_bufs(a); dup2(a, h->fd); close(a); int k = xpl_slot((int)(h - htab)); if (k >= 0) { close(npipes[k].cfd); npipes[k].name[0] = 0; }
     PTR("xpl accept %s on fd %d\n", h->path, h->fd); return 1;
 }
 static int npipe_open(const char *name, u64 *ph, int inh)
@@ -1655,7 +1684,10 @@ static int npipe_open(const char *name, u64 *ph, int inh)
     if (!xpl_named(name)) return 0;
     struct sockaddr_un sa; socklen_t sl = xpl_addr(name, &sa);
     int fd = socket(AF_UNIX, SOCK_STREAM, 0); if (fd < 0) return 0;
-    if (connect(fd, (struct sockaddr *)&sa, sl)) { PTR("xpl connect %s: %s\n", name, strerror(errno)); close(fd); return 0; }
+    int rc = connect(fd, (struct sockaddr *)&sa, sl);
+    if (rc && (errno == ECONNREFUSED || errno == EPROTOTYPE)) {   /* the server's pipe may be message-type: its listener is SOCK_SEQPACKET (abstract names are per socket type) */
+        close(fd); fd = socket(AF_UNIX, SOCK_SEQPACKET, 0); if (fd < 0) return 0; pmsg_bufs(fd); rc = connect(fd, (struct sockaddr *)&sa, sl); }
+    if (rc) { PTR("xpl connect %s: %s\n", name, strerror(errno)); close(fd); return 0; }
     int h = h_alloc(H_FILE); htab[h].inherit = inh; htab[h].fd = fd; snprintf(htab[h].path, sizeof htab[h].path, "%s", name); *ph = I2H(h);
     PTR("xpl connected %s fd=%d\n", name, fd); return 1;
 }
@@ -1703,7 +1735,7 @@ static NTSTATUS xpl_listen(struct handle *h, u64 evt, u64 ctx, u64 iosb)
 static void xpl_disconnect(struct handle *h)
 {
     int hidx = (int)(h - htab); if (xpl_slot(hidx) >= 0) return;
-    int fds[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) return;
+    int msg = pipe_ismsg(h->fd), fds[2]; if (socketpair(AF_UNIX, msg ? SOCK_SEQPACKET : SOCK_STREAM, 0, fds)) return; if (msg) { pmsg_bufs(fds[0]); pmsg_bufs(fds[1]); }
     pio_cancel(h, 0); dup2(fds[0], h->fd); close(fds[0]);
     int slot = -1; for (int i = 0; i < NPIPE_MAX; i++) if (!npipes[i].name[0]) { slot = i; break; }
     if (slot < 0) { close(fds[1]); return; }
@@ -1717,6 +1749,9 @@ static NTSTATUS pipe_peek(struct handle *h, u8 *out, u32 len, u64 *info)
 {
     if (!out || len < 16) return ST_INFO_LEN;
     memset(out, 0, 16); *(u32 *)out = 3;   /* FILE_PIPE_CONNECTED_STATE */
+    if (h->mrem) { u32 left = h->mremn - h->mremo, want = len - 16 < left ? len - 16 : left; memcpy(out + 16, h->mrem + h->mremo, want);   /* rest of a message read in pieces */
+        int more = 0; if (h->fd >= 0) ioctl(h->fd, FIONREAD, &more); *(u32 *)(out + 4) = left + (more > 0 ? (u32)more : 0); *(u32 *)(out + 8) = 1; *(u32 *)(out + 12) = left;
+        *info = 16 + (u64)want; return want < left ? (NTSTATUS)0x80000005 : ST_OK; }
     int avail = 0; if (h->fd < 0 || ioctl(h->fd, FIONREAD, &avail) || avail < 0) avail = 0;
     if (!avail && h->fd >= 0) { struct pollfd pf = { h->fd, POLLIN, 0 };
         if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLIN | POLLHUP)) && !ioctl(h->fd, FIONREAD, &avail) && !avail) return (NTSTATUS)0xC000014B; }
@@ -1725,6 +1760,7 @@ static NTSTATUS pipe_peek(struct handle *h, u8 *out, u32 len, u64 *info)
             ssize_t n = tee(h->fd, t[1], want, SPLICE_F_NONBLOCK); if (n > 0) got = read(t[0], out + 16, (size_t)n); close(t[0]); close(t[1]); } }
     if (got < 0) got = 0;
     *(u32 *)(out + 4) = (u32)avail; *info = 16 + (u64)got;
+    if (avail > 0 && pipe_ismsg(h->fd)) { ssize_t m = recv(h->fd, NULL, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); if (m > 0) { *(u32 *)(out + 8) = 1; *(u32 *)(out + 12) = (u32)m; if (got > m) got = m, *info = 16 + (u64)got; } }   /* NumberOfMessages, MessageLength */
     return (u32)got < (u32)avail ? (NTSTATUS)0x80000005 : ST_OK;
 }
 static void pipe_norm(char *n)
@@ -2052,7 +2088,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     if (IS("NtSetInformationObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); if (h && h_is_selfproc(H2I(c->a[0]))) h = &htab[H2I(c->a[0])]; if (!h) return ST_INVALID_HANDLE; if ((u32)c->a[3] < 2) return ST_INFO_LEN; h->inherit = ((u8 *)c->a[2])[0] != 0; return ST_OK; }
     { int rh; NTSTATUS rs = reg_syscall(name, c->a, &rh); if (rh) return rs; }
     if (IS("NtClose") && h_is_selfproc(H2I(A(0)))) { htab[H2I(A(0))].type = H_NONE; return ST_OK; }
-    if (IS("NtClose")) { struct handle *h = h_get(A(0)); if (!h || h == &htab[MAXH-1] || h == &htab[MAXH-2]) { if (++hc_closebad % 50 == 1 && getenv("NT_HSTAT")) { int ix = H2I(A(0)); fprintf(stderr, "[hstat] closebad h=%#llx idx=%d type=%d tag=%s\n", (unsigned long long)A(0), ix, ix > 0 && ix < MAXH ? htab[ix].type : -1, ix > 0 && ix < MAXH && h_tag[ix] ? h_tag[ix] : "-"); } static int nlog; if (A(0) && A(0) < (u64)-16 && getenv("NT_PROCLOG") && nlog++ < 200) {   /* NULL and pseudo handles are ordinary noise */ int ix = H2I(A(0)), in = ix > 0 && ix < MAXH; fprintf(stderr, "[close] pid=%d tid=%d NtClose(%#llx) fails: idx=%d type=%d last closed by tid=%d how=%c\n", (int)getpid(), (int)syscall(SYS_gettid), (unsigned long long)A(0), ix, in ? htab[ix].type : -1, in ? h_closed[ix].tid : 0, in && h_closed[ix].how ? h_closed[ix].how : '-'); } return ST_INVALID_HANDLE; } if (h->delete_on_close) { char dp[1100]; if (!nt_to_host(h->path, dp, sizeof dp)) { if (h->type == H_DIR) rmdir(dp); else unlink(dp); } h->delete_on_close = 0; } if (afd_isafd(h)) afd_cancel(h); if (h->type == H_FILE) pio_cancel(h, 0); if (h->type == H_FILE && h->xpl) { int k = xpl_slot((int)(h - htab)); if (k >= 0) { if (h->given) npipes[k].hidx = 0; else { close(npipes[k].cfd); npipes[k].name[0] = 0; } } xpl_release(h); }   /* a child holds the server end: the name stays open for clients */ dpend_on_close(h); h_unarm(h); if (h->fd >= 0) close(h->fd); ns_drop(h); h->type = H_NONE; { int ix = (int)(h - htab); h_closed[ix].tid = (int)syscall(SYS_gettid); h_closed[ix].how = 'N'; } return ST_OK; }
+    if (IS("NtClose")) { struct handle *h = h_get(A(0)); if (!h || h == &htab[MAXH-1] || h == &htab[MAXH-2]) { if (++hc_closebad % 50 == 1 && getenv("NT_HSTAT")) { int ix = H2I(A(0)); fprintf(stderr, "[hstat] closebad h=%#llx idx=%d type=%d tag=%s\n", (unsigned long long)A(0), ix, ix > 0 && ix < MAXH ? htab[ix].type : -1, ix > 0 && ix < MAXH && h_tag[ix] ? h_tag[ix] : "-"); } static int nlog; if (A(0) && A(0) < (u64)-16 && getenv("NT_PROCLOG") && nlog++ < 200) {   /* NULL and pseudo handles are ordinary noise */ int ix = H2I(A(0)), in = ix > 0 && ix < MAXH; fprintf(stderr, "[close] pid=%d tid=%d NtClose(%#llx) fails: idx=%d type=%d last closed by tid=%d how=%c\n", (int)getpid(), (int)syscall(SYS_gettid), (unsigned long long)A(0), ix, in ? htab[ix].type : -1, in ? h_closed[ix].tid : 0, in && h_closed[ix].how ? h_closed[ix].how : '-'); } return ST_INVALID_HANDLE; } if (h->delete_on_close) { char dp[1100]; if (!nt_to_host(h->path, dp, sizeof dp)) { if (h->type == H_DIR) rmdir(dp); else unlink(dp); } h->delete_on_close = 0; } if (afd_isafd(h)) afd_cancel(h); if (h->type == H_FILE) pio_cancel(h, 0); if (h->type == H_FILE && h->xpl) { int k = xpl_slot((int)(h - htab)); if (k >= 0) { if (h->given) npipes[k].hidx = 0; else { close(npipes[k].cfd); npipes[k].name[0] = 0; } } xpl_release(h); }   /* a child holds the server end: the name stays open for clients */ dpend_on_close(h); h_unarm(h); if (h->mrem) { free(h->mrem); h->mrem = NULL; h->mremn = h->mremo = 0; } if (h->fd >= 0) close(h->fd); ns_drop(h); h->type = H_NONE; { int ix = (int)(h - htab); h_closed[ix].tid = (int)syscall(SYS_gettid); h_closed[ix].how = 'N'; } return ST_OK; }
     if (IS("NtFsControlFile") && (u32)A(5) == 0x110018 && h_get(A(0)) && h_get(A(0))->type == H_OTHER && !strcasecmp(h_get(A(0))->path, "\\Device\\NamedPipe\\")) {
         NTSTATUS r = npipe_wait((const u8 *)A(6), (u32)A(7)); PTR("wait -> %#x\n", r); if (A(4)) put_iosb(A(4), r, 0); return r; }
     if (IS("NtFsControlFile") && h_get(A(0)) && h_get(A(0))->type == H_FILE && !strncasecmp(h_get(A(0))->path, "\\Device\\NamedPipe", 16)) {
@@ -2091,8 +2127,8 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     if (IS("NtCreateNamedPipeFile")) { struct objattr *oa = (struct objattr *)A(2); char n[512]; get_objname(oa, n, sizeof n); pipe_norm(n);
         if (oa && oa->root) { struct handle *rh = h_get(oa->root); if (rh) { char t[1100]; snprintf(t, sizeof t, "%s%s%s", rh->path, rh->path[strlen(rh->path)-1]=='\\'?"":"\\", n); snprintf(n, sizeof n, "%s", t); } }
         else if (n[0] != '\\') { char t[600]; snprintf(t, sizeof t, "\\Device\\NamedPipe\\%s", n); snprintf(n, sizeof n, "%s", t); }
-        if (trace) fprintf(stderr, "   pipe create: %s\n", n); int xl = 0; if (xpl_named(n)) { xl = xpl_get(n); if (xl < 0 && (u32)A(5) == 2) return ST_ACCESS_DENIED; if (xl < 0) xl = 0; }   /* FILE_FLAG_FIRST_PIPE_INSTANCE (FILE_CREATE) while another process serves the name */
-        NTSTATUS r = npipe_create((u64 *)A(0), (u32)A(1), n, oa && (oa->attrs & 2)); if (r == 0) { struct handle *ph = &htab[H2I(*(u64 *)A(0))]; ph->async = !(A(6) & 0x30); ph->xpl = xl; ph->pnowait = (u32)A(9) & 1; } if (r == 0 && A(3)) { ((u64 *)A(3))[0] = 0; ((u64 *)A(3))[1] = 1; } return r; }
+        if (trace) fprintf(stderr, "   pipe create: %s\n", n); int xl = 0; if (xpl_named(n)) { xl = xpl_get(n, (u32)A(7) & 1); if (xl < 0 && (u32)A(5) == 2) return ST_ACCESS_DENIED; if (xl < 0) xl = 0; }   /* FILE_FLAG_FIRST_PIPE_INSTANCE (FILE_CREATE) while another process serves the name */
+        NTSTATUS r = npipe_create((u64 *)A(0), (u32)A(1), n, oa && (oa->attrs & 2), (u32)A(7) & 1);   /* NamedPipeType: 1 = FILE_PIPE_MESSAGE_TYPE */ if (r == 0) { struct handle *ph = &htab[H2I(*(u64 *)A(0))]; ph->async = !(A(6) & 0x30); ph->xpl = xl; ph->pnowait = (u32)A(9) & 1; } if (r == 0 && A(3)) { ((u64 *)A(3))[0] = 0; ((u64 *)A(3))[1] = 1; } return r; }
     if (IS("NtDeviceIoControlFile") && h_get(A(0)) && h_get(A(0))->type == H_OTHER && !strcmp(h_get(A(0))->path, "\\Device\\MountPointManager")) {
         /* IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH: MOUNTMGR_TARGET_NAME {USHORT len; WCHAR name[]} "\Device\HarddiskVolumeN" -> MOUNTMGR_VOLUME_PATHS {ULONG MultiSzLength; "X:\0\0"} (GetFinalPathNameByHandle) */
         u8 *in = (u8 *)A(6), *out = (u8 *)A(8); u32 inl = (u32)A(7), outl = (u32)A(9);
@@ -2589,11 +2625,21 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         int ispipe = h->type == H_FILE && !strncasecmp(h->path, "\\Device\\NamedPipe", 16) && fd >= 0;
         if (ispipe) {
             struct pollfd pf = { fd, POLLIN, 0 };
-            if (poll(&pf, 1, 0) == 0) {
+            if (!h->mrem && poll(&pf, 1, 0) == 0) {
                 PTR("read h=%#llx fd=%d len=%u async=%d iocp=%#llx evt=%#llx -> %s\n", (unsigned long long)A(0), fd, len, h->async, (unsigned long long)h->iocp, (unsigned long long)A(1), h->async ? "queued" : "sync-wait");
                 if (h->async) { pio_next_apc = A(2); return pio_queue(h, A(1), A(3), iosb, buf, len); }
                 for (i64 bo = 0; poll(&pf, 1, 0) == 0; ) { if (ut_multi()) { ntk_watch_reset(); ntk_watch_fd(fd); ut_sleep_bo(&bo, 0, 0, 20000); } else usleep(1000); pio_poll(); }
             }
+        }
+        if (ispipe && (h->mrem || pipe_ismsg(fd))) {   /* message pipe: one message, or the next piece of one */
+            NTSTATUS mst; ssize_t n = pmsg_read(h, fd, buf, len, &mst);
+            if (n == 0 && !mst && len) return (NTSTATUS)0xC000014B;   /* STATUS_PIPE_BROKEN, as below */
+            if (n < 0) { put_iosb(iosb, ST_END_OF_FILE, 0); return ST_END_OF_FILE; }
+            PTR("read h=%#llx fd=%d len=%u msg -> n=%zd st=%#x\n", (unsigned long long)A(0), fd, len, n, (unsigned)mst);
+            u64 apc_io = A(2) && h->async ? iosb_async(iosb) & ~IOSB32_TAG : 0;
+            put_iosb_inline(h, iosb, mst, n); pio_complete(h, A(1), A(3), mst, n);
+            if (apc_io) apc_queue(apc_cur_tid(), A(2), A(3), apc_io, 0);
+            return mst;
         }
         struct handle snap; ssize_t n = file_rw(&h, &snap, 0, fd, buf, len, off, !ispipe);
         { static const char *rt; static int ri; if (!ri) { ri = 1; rt = getenv("NT_RDTRACE"); } if (rt && strcasestr(h->path, rt)) { static int rn; if (++rn <= (getenv("NT_RDTRACE_N") ? atoi(getenv("NT_RDTRACE_N")) : 400)) fprintf(stderr, "[rd] t%u %s off=%lld len=%u async=%d evt=%#llx apc=%#llx -> n=%zd errno=%d\n", (u32)*(u64 *)(teb + 0x48), h->path, off ? (long long)*off : -999LL, len, h->async, (unsigned long long)A(1), (unsigned long long)A(2), n, n < 0 ? errno : 0); } }
@@ -2618,7 +2664,8 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (aud_kind_of(h)) return aud_write(h, A(1), iosb, buf, len);
         pipe_dump(h, "w", buf, len);
         if (h->type == H_NONE || fd < 0) return ST_INVALID_HANDLE;
-        struct handle snap; ssize_t n = file_rw(&h, &snap, 1, fd, buf, len, off, strncasecmp(h->path, "\\Device\\NamedPipe", 16) != 0);
+        int npw = !strncasecmp(h->path, "\\Device\\NamedPipe", 16);
+        struct handle snap; ssize_t n = npw && pipe_ismsg(fd) ? pmsg_write(fd, buf, len) : file_rw(&h, &snap, 1, fd, buf, len, off, !npw);
         if (!strncasecmp(h->path, "\\Device\\NamedPipe", 16)) PTR("write h=%#llx fd=%d len=%u async=%d iocp=%#llx evt=%#llx -> n=%zd errno=%d\n", (unsigned long long)A(0), fd, len, h->async, (unsigned long long)h->iocp, (unsigned long long)A(1), n, n < 0 ? errno : 0);
         if (n < 0) return errno == EPIPE ? (NTSTATUS)0xC00000B1 /* STATUS_PIPE_CLOSING */ : ST_ACCESS_DENIED;
         u64 apc_io = A(2) && h->async ? iosb_async(iosb) & ~IOSB32_TAG : 0;   /* before the IOSB is written: WoW64 keeps the 32-bit block's address there */
@@ -2814,7 +2861,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (tmo && *tmo > 0) { struct timespec rt; clock_gettime(CLOCK_REALTIME, &rt); limit = *tmo - (((i64)rt.tv_sec + 11644473600ll) * 10000000 + rt.tv_nsec / 100); if (limit < 0) limit = 0; }
     again:;
         for (u32 k = 0; k < cnt; k++) { struct handle *h = h_get(hs[k]); if (h && ((h->type == H_EVENT && (h->nsid || (h->base && h->fd >= 0))) || (h->type == H_SEMA && h->fd >= 0))) shared = 1; }
-        int nsig = 0; int first = -1; aud_poll();
+        int nsig = 0; int first = -1; aud_poll(); pio_poll();   /* single-threaded: no poller completes a queued overlapped pipe read, so its event never got set (tests/pipemsg.c) */
         for (u32 k = 0; k < cnt; k++) { struct handle *h = h_get(hs[k]); if (!h) return ST_INVALID_HANDLE; if (h->type == H_MUTANT && h->base) h = &htab[(long)h->base - 1]; int sg = (h->type == H_SEMA) ? (h->ss && h->ss->count > 0) : (h->type == H_MUTANT) ? 1 : (h->type == H_EVENT) ? (*ev_sig(h)) : (h->type == H_PROCESS && h != &htab[MAXH-1]) ? ctl_fd_parent_wait(h, tmo) : 1; if (sg) { nsig++; if (first < 0) first = k; } }
         if ((any && nsig) || (!any && nsig == (int)cnt)) {
             int lost = 0;   /* another process can take a semaphore between the check and here */

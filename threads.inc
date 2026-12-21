@@ -1175,7 +1175,7 @@ static void pio_poll(void)
     for (int k = 0; k < n; k++) if (pf[k].revents) {
         struct pio *p = &pios[idx[k]]; if (!p->used || p->h->type != H_FILE || p->h->fd != p->fd) continue;
         if (p->accept) { if (xpl_take(p->h)) pio_accept_done(p); continue; }
-        ssize_t n = read(p->fd, p->buf, p->len); NTSTATUS st = n > 0 ? 0 : (NTSTATUS)0xC000014B;
+        NTSTATUS mst = 0; ssize_t n = pipe_ismsg(p->fd) ? pmsg_read(p->h, p->fd, p->buf, p->len, &mst) : read(p->fd, p->buf, p->len); NTSTATUS st = n > 0 ? mst : (NTSTATUS)0xC000014B;
         PTR("pio done fd=%d len=%u n=%zd async=%d iocp=%#llx evt=%#llx\n", p->fd, p->len, n, p->h->async, (unsigned long long)p->h->iocp, (unsigned long long)p->evt);
         put_iosb(p->iosb, st, n > 0 ? n : 0); p->used = 0; pio_complete(p->h, p->evt, p->ctx, st, n > 0 ? n : 0); pio_apc(p);
     }
