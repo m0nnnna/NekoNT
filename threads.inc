@@ -1041,7 +1041,7 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
                 aud_poll(); ntk_watch_reset(); if (apc_alertable) ntk_watch(&apc_kick_word); bo = 1000000; ut_sleep_bo(&bo, timed, deadline, 0); }
             fprintf(stderr, "[nano] delay tid=%ld req=%lld elapsed=%lld st=%#x\n", (long)syscall(SYS_gettid), (long long)*tmo, (long long)(ntk_now100() - t0), rs); return rs; }
         if (timed && deadline <= ntk_now100()) { ut_yield(); return ST_OK; }           /* Sleep(0) */
-        for (i64 bo = 0; !timed || ntk_now100() < deadline; ) { if (apc_alertable && apc_pending(ut_cur_tid())) return (NTSTATUS)0xC0;
+        for (i64 bo = 0; !timed || ntk_now100() < deadline; ) { if (apc_alertable) pio_poll(); if (apc_alertable && apc_pending(ut_cur_tid())) return (NTSTATUS)0xC0;
             aud_poll(); ntk_watch_reset(); if (apc_alertable) ntk_watch(&apc_kick_word); bo = 1000000; ut_sleep_bo(&bo, timed, deadline, 0); } return ST_OK; }
     if (SCIS(name, "NtWaitForSingleObject") || SCIS(name, "NtWaitForMultipleObjects")) {
         int multi = SCIS(name, "NtWaitForMultipleObjects");
@@ -1096,7 +1096,12 @@ static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled)
 
 /* Asynchronous named-pipe I/O: reads on overlapped pipe handles with no data pending are queued and completed from pio_poll (called in every wait loop);
    completions signal the OVERLAPPED event and post a packet to the handle's linked I/O completion port. */
-struct pio { int used, fd; struct handle *h; u64 evt, ctx, iosb; u8 *buf; u32 len; int accept; };   /* accept: a pending FSCTL_PIPE_LISTEN on a cross-process instance (xpl) */
+struct pio { int used, fd; struct handle *h; u64 evt, ctx, iosb; u8 *buf; u32 len; int accept; u64 apc, uiosb; u32 tid; };
+/* apc: the I/O's ApcRoutine (ReadFileEx / WriteFileEx): on completion it is queued as a user APC to the thread that issued the I/O,
+   ApcRoutine(ApcContext, IoStatusBlock, 0), as NT's I/O manager does. Without it a completion-routine reader (Teams' native-module
+   pipes) never learns its read finished and never reads again. */
+static u64 pio_next_apc;
+static void pio_apc(struct pio *p) { if (p->apc) apc_queue(p->tid, p->apc, p->ctx, p->uiosb, 0); }   /* accept: a pending FSCTL_PIPE_LISTEN on a cross-process instance (xpl) */
 static struct pio pios[64];
 /* A file object is unsignaled while an I/O issued on it without an event is pending (NT resets it at I/O start, sets it on completion).
    kernel32 ReadFile on an overlapped handle with lpOverlapped = NULL gets STATUS_PENDING and then waits on the file handle before reading
@@ -1116,7 +1121,7 @@ static int pio_mkaccept;
 static int pio_queue(struct handle *h, u64 evt, u64 ctx, u64 iosb, u8 *buf, u32 len)
 {
     for (int i = 0; i < 64; i++) if (!pios[i].used) {
-        iosb = iosb_async(iosb); pios[i] = (struct pio){ 1, h->fd, h, evt, ctx, iosb, buf, len, pio_mkaccept };
+        iosb = iosb_async(iosb); u64 uiosb = iosb & ~IOSB32_TAG;   /* the APC gets the caller's block (WoW64: its IO_STATUS_BLOCK32, which Wow64ApcRoutine passes on as is) */ pios[i] = (struct pio){ 1, h->fd, h, evt, ctx, iosb, buf, len, pio_mkaccept, pio_next_apc, uiosb, apc_cur_tid() }; pio_next_apc = 0;
         struct handle *e = evt ? h_get(evt) : NULL; if (e && e->type == H_EVENT) *ev_sig(e) = 0;
         put_iosb(iosb, 0x103, 0); pio_dirty = 1; ntk_kick_poller(); return 0x103; }
     return ST_NO_MEMORY;
@@ -1128,7 +1133,7 @@ static int pio_queue_accept(struct handle *h, u64 evt, u64 ctx, u64 iosb)
 static void pio_accept_done(struct pio *p)
 {
     PTR("pio listen done %s iocp=%#llx evt=%#llx\n", p->h->path, (unsigned long long)p->h->iocp, (unsigned long long)p->evt);
-    put_iosb(p->iosb, 0, 0); p->used = 0; pio_complete(p->h, p->evt, p->ctx, 0, 0);
+    put_iosb(p->iosb, 0, 0); p->used = 0; pio_complete(p->h, p->evt, p->ctx, 0, 0); pio_apc(p);
 }
 /* a local client took instance h's in-process end: its pending listen completes */
 static void pio_listen_done(struct handle *h)
@@ -1144,7 +1149,7 @@ static int pio_cancel(struct handle *h, u64 iosb)
     for (int i = 0; i < 64; i++) if (pios[i].used && pios[i].h == h && pios[i].fd == h->fd && (!iosb || iosb_same(pios[i].iosb, iosb))) {
         struct pio *p = &pios[i]; p->used = 0; n++;
         PTR("pio cancel fd=%d iocp=%#llx evt=%#llx\n", p->fd, (unsigned long long)h->iocp, (unsigned long long)p->evt);
-        put_iosb(p->iosb, (NTSTATUS)0xC0000120, 0); pio_complete(h, p->evt, p->ctx, (NTSTATUS)0xC0000120, 0); }
+        put_iosb(p->iosb, (NTSTATUS)0xC0000120, 0); pio_complete(h, p->evt, p->ctx, (NTSTATUS)0xC0000120, 0); pio_apc(p); }
     return n;
 }
 /* the fds of the queued reads, for ntk_sleep's poller */
@@ -1172,6 +1177,6 @@ static void pio_poll(void)
         if (p->accept) { if (xpl_take(p->h)) pio_accept_done(p); continue; }
         ssize_t n = read(p->fd, p->buf, p->len); NTSTATUS st = n > 0 ? 0 : (NTSTATUS)0xC000014B;
         PTR("pio done fd=%d len=%u n=%zd async=%d iocp=%#llx evt=%#llx\n", p->fd, p->len, n, p->h->async, (unsigned long long)p->h->iocp, (unsigned long long)p->evt);
-        put_iosb(p->iosb, st, n > 0 ? n : 0); p->used = 0; pio_complete(p->h, p->evt, p->ctx, st, n > 0 ? n : 0);
+        put_iosb(p->iosb, st, n > 0 ? n : 0); p->used = 0; pio_complete(p->h, p->evt, p->ctx, st, n > 0 ? n : 0); pio_apc(p);
     }
 }

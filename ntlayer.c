@@ -1736,7 +1736,7 @@ static NTSTATUS afd_ioctl(struct handle *h, u64 evt, u64 apc, u64 ctx, u64 iosb,
 static int afd_isafd(struct handle *h);
 static void afd_cancel(struct handle *h);
 static void afd_poll(void);
-static int pio_queue(struct handle *h, u64 evt, u64 ctx, u64 iosb, u8 *buf, u32 len);
+static int pio_queue(struct handle *h, u64 evt, u64 ctx, u64 iosb, u8 *buf, u32 len); static u64 pio_next_apc;
 static int pio_cancel(struct handle *h, u64 iosb);
 static NTSTATUS ut_syscall(const char *name, struct sc *c, int *handled);
 static u32 ut_tid_of_handle(u64 hv);
@@ -2582,7 +2582,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             struct pollfd pf = { fd, POLLIN, 0 };
             if (poll(&pf, 1, 0) == 0) {
                 PTR("read h=%#llx fd=%d len=%u async=%d iocp=%#llx evt=%#llx -> %s\n", (unsigned long long)A(0), fd, len, h->async, (unsigned long long)h->iocp, (unsigned long long)A(1), h->async ? "queued" : "sync-wait");
-                if (h->async) return pio_queue(h, A(1), A(3), iosb, buf, len);
+                if (h->async) { pio_next_apc = A(2); return pio_queue(h, A(1), A(3), iosb, buf, len); }
                 for (i64 bo = 0; poll(&pf, 1, 0) == 0; ) { if (ut_multi()) { ntk_watch_reset(); ntk_watch_fd(fd); ut_sleep_bo(&bo, 0, 0, 20000); } else usleep(1000); pio_poll(); }
             }
         }
@@ -2594,7 +2594,10 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (n <= 0) { put_iosb(iosb, ST_END_OF_FILE, 0); return ST_END_OF_FILE; }
         if (ispipe) PTR("read h=%#llx fd=%d len=%u async=%d iocp=%#llx evt=%#llx -> now n=%zd\n", (unsigned long long)A(0), fd, len, h->async, (unsigned long long)h->iocp, (unsigned long long)A(1), n);
         if (!ispipe && h != &snap) h_io_arm(h, fd, len);
-        put_iosb_inline(h, iosb, 0, n); if (h->type == H_FILE) pio_complete(h, A(1), A(3), 0, n); return ST_OK;   /* any file, not just pipes: an overlapped disk read bound to an IOCP
+        u64 apc_io = A(2) && h->async ? iosb_async(iosb) & ~IOSB32_TAG : 0;   /* before the IOSB is written: WoW64 keeps the 32-bit block's address there */
+        put_iosb_inline(h, iosb, 0, n); if (h->type == H_FILE) pio_complete(h, A(1), A(3), 0, n);
+        if (apc_io) apc_queue(apc_cur_tid(), A(2), A(3), apc_io, 0);   /* ReadFileEx: its completion routine runs even when the read completed at once */
+        return ST_OK;   /* any file, not just pipes: an overlapped disk read bound to an IOCP
             must post its packet even when it completes inline (Battle.net tact reads its cached build config that way and waited forever at 25%) */
     }
     if (IS("NtCancelIoFile") || IS("NtCancelIoFileEx")) { struct handle *h = h_get(A(0)); if (afd_isafd(h)) afd_cancel(h); if (h && h->type == H_FILE && !afd_isafd(h)) pio_cancel(h, IS("NtCancelIoFileEx") ? A(1) : 0); if (aud_kind_of(h)) { NTSTATUS r = aud_cancel(h, IS("NtCancelIoFileEx") ? A(1) : 0); u64 ios = IS("NtCancelIoFileEx") ? A(2) : A(1); if (ios) put_iosb(ios, r, 0); return r; } put_iosb(IS("NtCancelIoFileEx") ? A(2) : A(1), 0, 0); return ST_OK; }
@@ -2608,7 +2611,10 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         struct handle snap; ssize_t n = file_rw(&h, &snap, 1, fd, buf, len, off, strncasecmp(h->path, "\\Device\\NamedPipe", 16) != 0);
         if (!strncasecmp(h->path, "\\Device\\NamedPipe", 16)) PTR("write h=%#llx fd=%d len=%u async=%d iocp=%#llx evt=%#llx -> n=%zd errno=%d\n", (unsigned long long)A(0), fd, len, h->async, (unsigned long long)h->iocp, (unsigned long long)A(1), n, n < 0 ? errno : 0);
         if (n < 0) return errno == EPIPE ? (NTSTATUS)0xC00000B1 /* STATUS_PIPE_CLOSING */ : ST_ACCESS_DENIED;
-        put_iosb_inline(h, iosb, 0, n); if (h->type == H_FILE) pio_complete(h, A(1), A(3), 0, n); return ST_OK;   /* event + IOCP packet for every file, as in NtReadFile */
+        u64 apc_io = A(2) && h->async ? iosb_async(iosb) & ~IOSB32_TAG : 0;   /* before the IOSB is written: WoW64 keeps the 32-bit block's address there */
+        put_iosb_inline(h, iosb, 0, n); if (h->type == H_FILE) pio_complete(h, A(1), A(3), 0, n);
+        if (apc_io) apc_queue(apc_cur_tid(), A(2), A(3), apc_io, 0);   /* WriteFileEx: its completion routine, as for reads */
+        return ST_OK;   /* event + IOCP packet for every file, as in NtReadFile */
     }
     if (IS("NtCreateSection")) {
         u64 *ph = (u64 *)A(0); u32 prot = (u32)A(4), attrs = (u32)A(5); struct handle *fh = h_get(A(6));
@@ -2816,7 +2822,12 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         else if (!tmo && trace) fprintf(stderr, "   WARNING: infinite wait on unsignaled object (single-threaded): returning TIMEOUT\n");
         return (NTSTATUS)0x102;
     }
-    if (IS("NtDelayExecution")) { i64p tmo = (i64p)A(1); if (tmo && *tmo < 0) { u64 us = (u64)(-*tmo) / 10; if (us > 5000000) us = 5000000; int w = ntk_share_window_open(); usleep(us); ntk_share_window_close(w); } return ST_OK; }
+    if (IS("NtDelayExecution")) { i64p tmo = (i64p)A(1);
+        if (apc_alertable) {   /* SleepEx(n, TRUE): a queued APC (an I/O completion routine whose pipe read finishes meanwhile) ends it */
+            i64 dl = tmo && *tmo < 0 ? ntk_now100() - *tmo : tmo && *tmo > 0 ? ntk_now100() + 50000000 : ntk_now100();
+            for (;;) { pio_poll(); aud_poll(); if (apc_pending(apc_cur_tid())) return (NTSTATUS)0xC0; if (tmo && ntk_now100() >= dl) return ST_OK;
+                int w = ntk_share_window_open(); usleep(1000); ntk_share_window_close(w); } }
+        if (tmo && *tmo < 0) { u64 us = (u64)(-*tmo) / 10; if (us > 5000000) us = 5000000; int w = ntk_share_window_open(); usleep(us); ntk_share_window_close(w); } return ST_OK; }
 
     if (IS("NtCreateUserProcess")) {
         u8 *params = (u8 *)A(8), *ci = (u8 *)A(9), *al = (u8 *)A(10);
