@@ -2575,6 +2575,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         struct handle *h = h_get(A(0)); u64 iosb = A(4); u8 *buf = (u8 *)A(5); u32 len = (u32)A(6); u64 *off = (u64 *)A(7);
         if (!h) { if (getenv("NT_RDTRACE")) fprintf(stderr, "[rd] t%u BADHANDLE %#llx len=%u\n", (u32)*(u64 *)(teb + 0x48), (unsigned long long)A(0), len); return ST_INVALID_HANDLE; }
         { NTSTATUS ist; if (idev_read(h, iosb, buf, len, &ist)) return ist; }
+        if (aud_kind_of(h)) return aud_read(h, A(1), iosb, buf, len);
         int fd = h->fd; if (h == &htab[MAXH-1]) fd = 0;
         int ispipe = h->type == H_FILE && !strncasecmp(h->path, "\\Device\\NamedPipe", 16) && fd >= 0;
         if (ispipe) {
