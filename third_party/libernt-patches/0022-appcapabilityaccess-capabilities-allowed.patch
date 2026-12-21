@@ -1,0 +1,642 @@
+diff --git a/dll/win32/CMakeLists.txt b/dll/win32/CMakeLists.txt
+index aa2be10bbc6..0ac736b0960 100644
+--- a/dll/win32/CMakeLists.txt
++++ b/dll/win32/CMakeLists.txt
+@@ -367,6 +367,7 @@ add_subdirectory(windows.security.authentication.web.core)
+ add_subdirectory(windows.security.credentials.ui.userconsentverifier)
+ add_subdirectory(windows.storage)
+ add_subdirectory(windows.storage.applicationdata)
++add_subdirectory(windows.security.authorization.appcapabilityaccess)
+ add_subdirectory(windows.system.profile.systemid)
+ add_subdirectory(windows.system.profile.systemmanufacturers)
+ add_subdirectory(windows.ui)
+diff --git a/dll/win32/windows.security.authorization.appcapabilityaccess/CMakeLists.txt b/dll/win32/windows.security.authorization.appcapabilityaccess/CMakeLists.txt
+new file mode 100644
+index 00000000000..9ebdbcc14d8
+--- /dev/null
++++ b/dll/win32/windows.security.authorization.appcapabilityaccess/CMakeLists.txt
+@@ -0,0 +1,11 @@
++spec2def(windows.security.authorization.appcapabilityaccess.dll windows.security.authorization.appcapabilityaccess.spec)
++
++add_library(windows_security_authorization_appcapabilityaccess MODULE main.c ${CMAKE_CURRENT_BINARY_DIR}/windows.security.authorization.appcapabilityaccess.def ${CMAKE_CURRENT_BINARY_DIR}/windows.security.authorization.appcapabilityaccess_stubs.c)
++set_target_properties(windows_security_authorization_appcapabilityaccess PROPERTIES OUTPUT_NAME "windows.security.authorization.appcapabilityaccess")
++add_idl_reg_scripts(windows_security_authorization_appcapabilityaccess winrt classes.idl)
++set_module_type(windows_security_authorization_appcapabilityaccess win32dll)
++target_compile_definitions(windows_security_authorization_appcapabilityaccess PRIVATE __WINESRC__)
++target_link_libraries(windows_security_authorization_appcapabilityaccess uuid wine)
++add_importlibs(windows_security_authorization_appcapabilityaccess combase msvcrt kernel32 ntdll)
++add_cd_file(TARGET windows_security_authorization_appcapabilityaccess DESTINATION reactos/system32 FOR all)
++set_wine_module_FIXME(windows_security_authorization_appcapabilityaccess)
+diff --git a/dll/win32/windows.security.authorization.appcapabilityaccess/classes.idl b/dll/win32/windows.security.authorization.appcapabilityaccess/classes.idl
+new file mode 100644
+index 00000000000..fcf37a13af6
+--- /dev/null
++++ b/dll/win32/windows.security.authorization.appcapabilityaccess/classes.idl
+@@ -0,0 +1,14 @@
++/*
++ * PROJECT:     LiberNT Windows Runtime
++ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
++ * PURPOSE:     Runtime classes registered by windows.security.authorization.appcapabilityaccess.dll
++ */
++
++#pragma makedep register
++#pragma winrt ns_prefix
++
++import "windows.security.authorization.appcapabilityaccess.idl";
++
++namespace Windows.Security.Authorization.AppCapabilityAccess {
++    runtimeclass AppCapability;
++}
+diff --git a/dll/win32/windows.security.authorization.appcapabilityaccess/main.c b/dll/win32/windows.security.authorization.appcapabilityaccess/main.c
+new file mode 100644
+index 00000000000..54850c29cfb
+--- /dev/null
++++ b/dll/win32/windows.security.authorization.appcapabilityaccess/main.c
+@@ -0,0 +1,579 @@
++/*
++ * PROJECT:     LiberNT Windows Runtime
++ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
++ * PURPOSE:     Windows.Security.Authorization.AppCapabilityAccess.AppCapability: whether an app may use a capability
++ *              such as the microphone or the camera.
++ *
++ * There is no Windows privacy settings store here: on the host, access to devices is the host's business. So a
++ * capability is reported Allowed, except location, which is reported denied by the user (no location service backs it).
++ * Teams' calling engine asks this for "microphone" and "webcam"; with the class missing it took both as denied by the
++ * system and listed no devices.
++ */
++
++#include <stdarg.h>
++/* IAppCapability2 is in contract 15 */
++#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0xf0000
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++#include "initguid.h"
++#include "activation.h"
++#include "roapi.h"
++#include "objbase.h"
++#include "wine/debug.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#include "windows.foundation.h"
++#define WIDL_using_Windows_System
++#define WIDL_using_Windows_Security_Authorization_AppCapabilityAccess
++#include "windows.security.authorization.appcapabilityaccess.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(appcap);
++
++static HRESULT make_hstring(const WCHAR *str, HSTRING *out)
++{
++    if (!out) return E_POINTER;
++    return WindowsCreateString(str, wcslen(str), out);
++}
++
++static AppCapabilityAccessStatus status_for(HSTRING name)
++{
++    const WCHAR *n = WindowsGetStringRawBuffer(name, NULL);
++    if (n && !_wcsicmp(n, L"location")) return AppCapabilityAccessStatus_DeniedByUser;
++    return AppCapabilityAccessStatus_Allowed;
++}
++
++/* A finished IAsyncOperation<AppCapabilityAccessStatus>: RequestAccessAsync never has to ask anyone. */
++
++struct status_op
++{
++    IAsyncOperation_AppCapabilityAccessStatus IAsyncOperation_AppCapabilityAccessStatus_iface;
++    IAsyncInfo IAsyncInfo_iface;
++    IAsyncOperationCompletedHandler_AppCapabilityAccessStatus *handler;
++    AppCapabilityAccessStatus status;
++    BOOL handler_set;
++    LONG ref;
++};
++
++static struct status_op *impl_from_op(IAsyncOperation_AppCapabilityAccessStatus *iface)
++{
++    return CONTAINING_RECORD(iface, struct status_op, IAsyncOperation_AppCapabilityAccessStatus_iface);
++}
++
++static HRESULT WINAPI op_QueryInterface(IAsyncOperation_AppCapabilityAccessStatus *iface, REFIID iid, void **out)
++{
++    struct status_op *impl = impl_from_op(iface);
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable) || IsEqualGUID(iid, &IID_IAgileObject) ||
++        IsEqualGUID(iid, &IID_IAsyncOperation_AppCapabilityAccessStatus))
++        *out = &impl->IAsyncOperation_AppCapabilityAccessStatus_iface;
++    else if (IsEqualGUID(iid, &IID_IAsyncInfo))
++        *out = &impl->IAsyncInfo_iface;
++    else
++    {
++        FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef((IUnknown *)*out);
++    return S_OK;
++}
++
++static ULONG WINAPI op_AddRef(IAsyncOperation_AppCapabilityAccessStatus *iface)
++{
++    return InterlockedIncrement(&impl_from_op(iface)->ref);
++}
++
++static ULONG WINAPI op_Release(IAsyncOperation_AppCapabilityAccessStatus *iface)
++{
++    struct status_op *impl = impl_from_op(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++    if (!ref)
++    {
++        if (impl->handler) IAsyncOperationCompletedHandler_AppCapabilityAccessStatus_Release(impl->handler);
++        HeapFree(GetProcessHeap(), 0, impl);
++    }
++    return ref;
++}
++
++static HRESULT WINAPI op_GetIids(IAsyncOperation_AppCapabilityAccessStatus *iface, ULONG *count, IID **iids)
++{
++    if (!count || !iids) return E_POINTER;
++    *count = 0; *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI op_GetRuntimeClassName(IAsyncOperation_AppCapabilityAccessStatus *iface, HSTRING *name)
++{
++    return make_hstring(L"Windows.Foundation.IAsyncOperation`1<Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus>", name);
++}
++
++static HRESULT WINAPI op_GetTrustLevel(IAsyncOperation_AppCapabilityAccessStatus *iface, TrustLevel *level)
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++/* The operation is already complete, so a handler is called at once, as Windows does for a finished operation. */
++static HRESULT WINAPI op_put_Completed(IAsyncOperation_AppCapabilityAccessStatus *iface,
++                                      IAsyncOperationCompletedHandler_AppCapabilityAccessStatus *handler)
++{
++    struct status_op *impl = impl_from_op(iface);
++    if (!handler) return E_POINTER;
++    if (impl->handler_set) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    impl->handler_set = TRUE;
++    IAsyncOperationCompletedHandler_AppCapabilityAccessStatus_AddRef(handler);
++    impl->handler = handler;
++    IAsyncOperationCompletedHandler_AppCapabilityAccessStatus_Invoke(handler, iface, Completed);
++    return S_OK;
++}
++
++static HRESULT WINAPI op_get_Completed(IAsyncOperation_AppCapabilityAccessStatus *iface,
++                                      IAsyncOperationCompletedHandler_AppCapabilityAccessStatus **handler)
++{
++    struct status_op *impl = impl_from_op(iface);
++    if (!handler) return E_POINTER;
++    if ((*handler = impl->handler)) IAsyncOperationCompletedHandler_AppCapabilityAccessStatus_AddRef(impl->handler);
++    return S_OK;
++}
++
++static HRESULT WINAPI op_GetResults(IAsyncOperation_AppCapabilityAccessStatus *iface, AppCapabilityAccessStatus *results)
++{
++    if (!results) return E_POINTER;
++    *results = impl_from_op(iface)->status;
++    return S_OK;
++}
++
++static const IAsyncOperation_AppCapabilityAccessStatusVtbl op_vtbl =
++{
++    op_QueryInterface, op_AddRef, op_Release, op_GetIids, op_GetRuntimeClassName, op_GetTrustLevel,
++    op_put_Completed, op_get_Completed, op_GetResults
++};
++
++static struct status_op *impl_from_info(IAsyncInfo *iface)
++{
++    return CONTAINING_RECORD(iface, struct status_op, IAsyncInfo_iface);
++}
++
++static HRESULT WINAPI info_QueryInterface(IAsyncInfo *iface, REFIID iid, void **out)
++{
++    return op_QueryInterface(&impl_from_info(iface)->IAsyncOperation_AppCapabilityAccessStatus_iface, iid, out);
++}
++static ULONG WINAPI info_AddRef(IAsyncInfo *iface)
++{
++    return op_AddRef(&impl_from_info(iface)->IAsyncOperation_AppCapabilityAccessStatus_iface);
++}
++static ULONG WINAPI info_Release(IAsyncInfo *iface)
++{
++    return op_Release(&impl_from_info(iface)->IAsyncOperation_AppCapabilityAccessStatus_iface);
++}
++static HRESULT WINAPI info_GetIids(IAsyncInfo *iface, ULONG *count, IID **iids)
++{
++    return op_GetIids(&impl_from_info(iface)->IAsyncOperation_AppCapabilityAccessStatus_iface, count, iids);
++}
++static HRESULT WINAPI info_GetRuntimeClassName(IAsyncInfo *iface, HSTRING *name)
++{
++    return op_GetRuntimeClassName(&impl_from_info(iface)->IAsyncOperation_AppCapabilityAccessStatus_iface, name);
++}
++static HRESULT WINAPI info_GetTrustLevel(IAsyncInfo *iface, TrustLevel *level)
++{
++    return op_GetTrustLevel(&impl_from_info(iface)->IAsyncOperation_AppCapabilityAccessStatus_iface, level);
++}
++static HRESULT WINAPI info_get_Id(IAsyncInfo *iface, UINT32 *id)
++{
++    if (!id) return E_POINTER;
++    *id = 1;
++    return S_OK;
++}
++static HRESULT WINAPI info_get_Status(IAsyncInfo *iface, AsyncStatus *status)
++{
++    if (!status) return E_POINTER;
++    *status = Completed;
++    return S_OK;
++}
++static HRESULT WINAPI info_get_ErrorCode(IAsyncInfo *iface, HRESULT *code)
++{
++    if (!code) return E_POINTER;
++    *code = S_OK;
++    return S_OK;
++}
++static HRESULT WINAPI info_Cancel(IAsyncInfo *iface) { return S_OK; }
++static HRESULT WINAPI info_Close(IAsyncInfo *iface) { return S_OK; }
++
++static const IAsyncInfoVtbl info_vtbl =
++{
++    info_QueryInterface, info_AddRef, info_Release, info_GetIids, info_GetRuntimeClassName, info_GetTrustLevel,
++    info_get_Id, info_get_Status, info_get_ErrorCode, info_Cancel, info_Close
++};
++
++/* One AppCapability object per Create call. */
++
++struct app_capability
++{
++    IAppCapability IAppCapability_iface;
++    IAppCapability2 IAppCapability2_iface;
++    HSTRING name, message;
++    LONG ref;
++};
++
++static struct app_capability *impl_from_cap(IAppCapability *iface)
++{
++    return CONTAINING_RECORD(iface, struct app_capability, IAppCapability_iface);
++}
++
++static HRESULT WINAPI cap_QueryInterface(IAppCapability *iface, REFIID iid, void **out)
++{
++    struct app_capability *impl = impl_from_cap(iface);
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable) || IsEqualGUID(iid, &IID_IAgileObject) ||
++        IsEqualGUID(iid, &IID_IAppCapability))
++        *out = &impl->IAppCapability_iface;
++    else if (IsEqualGUID(iid, &IID_IAppCapability2))
++        *out = &impl->IAppCapability2_iface;
++    else
++    {
++        FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef((IUnknown *)*out);
++    return S_OK;
++}
++
++static ULONG WINAPI cap_AddRef(IAppCapability *iface)
++{
++    return InterlockedIncrement(&impl_from_cap(iface)->ref);
++}
++
++static ULONG WINAPI cap_Release(IAppCapability *iface)
++{
++    struct app_capability *impl = impl_from_cap(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++    if (!ref)
++    {
++        WindowsDeleteString(impl->name);
++        WindowsDeleteString(impl->message);
++        HeapFree(GetProcessHeap(), 0, impl);
++    }
++    return ref;
++}
++
++static HRESULT WINAPI cap_GetIids(IAppCapability *iface, ULONG *count, IID **iids)
++{
++    if (!count || !iids) return E_POINTER;
++    *count = 0;
++    *iids = CoTaskMemAlloc(2 * sizeof(**iids));
++    if (!*iids) return E_OUTOFMEMORY;
++    (*iids)[0] = IID_IAppCapability; (*iids)[1] = IID_IAppCapability2;
++    *count = 2;
++    return S_OK;
++}
++
++static HRESULT WINAPI cap_GetRuntimeClassName(IAppCapability *iface, HSTRING *name)
++{
++    return make_hstring(RuntimeClass_Windows_Security_Authorization_AppCapabilityAccess_AppCapability, name);
++}
++
++static HRESULT WINAPI cap_GetTrustLevel(IAppCapability *iface, TrustLevel *level)
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI cap_get_CapabilityName(IAppCapability *iface, HSTRING *value)
++{
++    if (!value) return E_POINTER;
++    return WindowsDuplicateString(impl_from_cap(iface)->name, value);
++}
++
++static HRESULT WINAPI cap_get_User(IAppCapability *iface, __x_ABI_CWindows_CSystem_CIUser **value)
++{
++    if (!value) return E_POINTER;
++    *value = NULL; /* the current user, as for an AppCapability created without one */
++    return S_OK;
++}
++
++static HRESULT WINAPI cap_RequestAccessAsync(IAppCapability *iface, IAsyncOperation_AppCapabilityAccessStatus **operation)
++{
++    struct status_op *op;
++    if (!operation) return E_POINTER;
++    *operation = NULL;
++    if (!(op = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*op)))) return E_OUTOFMEMORY;
++    op->IAsyncOperation_AppCapabilityAccessStatus_iface.lpVtbl = &op_vtbl;
++    op->IAsyncInfo_iface.lpVtbl = &info_vtbl;
++    op->status = status_for(impl_from_cap(iface)->name);
++    op->ref = 1;
++    *operation = &op->IAsyncOperation_AppCapabilityAccessStatus_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI cap_CheckAccess(IAppCapability *iface, AppCapabilityAccessStatus *result)
++{
++    struct app_capability *impl = impl_from_cap(iface);
++    if (!result) return E_POINTER;
++    *result = status_for(impl->name);
++    TRACE("%s -> %d\n", debugstr_hstring(impl->name), *result);
++    return S_OK;
++}
++
++/* Access never changes here, so a handler is kept by token only and never called. */
++static HRESULT WINAPI cap_add_AccessChanged(IAppCapability *iface,
++        ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs *handler, EventRegistrationToken *token)
++{
++    static LONG next;
++    if (!handler || !token) return E_POINTER;
++    token->value = InterlockedIncrement(&next);
++    return S_OK;
++}
++
++static HRESULT WINAPI cap_remove_AccessChanged(IAppCapability *iface, EventRegistrationToken token)
++{
++    return S_OK;
++}
++
++static const IAppCapabilityVtbl cap_vtbl =
++{
++    cap_QueryInterface, cap_AddRef, cap_Release, cap_GetIids, cap_GetRuntimeClassName, cap_GetTrustLevel,
++    cap_get_CapabilityName, cap_get_User, cap_RequestAccessAsync, cap_CheckAccess,
++    cap_add_AccessChanged, cap_remove_AccessChanged
++};
++
++static struct app_capability *impl_from_cap2(IAppCapability2 *iface)
++{
++    return CONTAINING_RECORD(iface, struct app_capability, IAppCapability2_iface);
++}
++static HRESULT WINAPI cap2_QueryInterface(IAppCapability2 *iface, REFIID iid, void **out)
++{
++    return cap_QueryInterface(&impl_from_cap2(iface)->IAppCapability_iface, iid, out);
++}
++static ULONG WINAPI cap2_AddRef(IAppCapability2 *iface)
++{
++    return cap_AddRef(&impl_from_cap2(iface)->IAppCapability_iface);
++}
++static ULONG WINAPI cap2_Release(IAppCapability2 *iface)
++{
++    return cap_Release(&impl_from_cap2(iface)->IAppCapability_iface);
++}
++static HRESULT WINAPI cap2_GetIids(IAppCapability2 *iface, ULONG *count, IID **iids)
++{
++    return cap_GetIids(&impl_from_cap2(iface)->IAppCapability_iface, count, iids);
++}
++static HRESULT WINAPI cap2_GetRuntimeClassName(IAppCapability2 *iface, HSTRING *name)
++{
++    return cap_GetRuntimeClassName(&impl_from_cap2(iface)->IAppCapability_iface, name);
++}
++static HRESULT WINAPI cap2_GetTrustLevel(IAppCapability2 *iface, TrustLevel *level)
++{
++    return cap_GetTrustLevel(&impl_from_cap2(iface)->IAppCapability_iface, level);
++}
++static HRESULT WINAPI cap2_get_DisplayMessage(IAppCapability2 *iface, HSTRING *value)
++{
++    if (!value) return E_POINTER;
++    return WindowsDuplicateString(impl_from_cap2(iface)->message, value);
++}
++static HRESULT WINAPI cap2_put_DisplayMessage(IAppCapability2 *iface, HSTRING value)
++{
++    struct app_capability *impl = impl_from_cap2(iface);
++    HSTRING copy;
++    HRESULT hr = WindowsDuplicateString(value, &copy);
++    if (FAILED(hr)) return hr;
++    WindowsDeleteString(impl->message);
++    impl->message = copy;
++    return S_OK;
++}
++
++static const IAppCapability2Vtbl cap2_vtbl =
++{
++    cap2_QueryInterface, cap2_AddRef, cap2_Release, cap2_GetIids, cap2_GetRuntimeClassName, cap2_GetTrustLevel,
++    cap2_get_DisplayMessage, cap2_put_DisplayMessage
++};
++
++static HRESULT create_capability(HSTRING name, IAppCapability **out)
++{
++    struct app_capability *impl;
++    HRESULT hr;
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!name) return E_INVALIDARG;
++    if (!(impl = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*impl)))) return E_OUTOFMEMORY;
++    impl->IAppCapability_iface.lpVtbl = &cap_vtbl;
++    impl->IAppCapability2_iface.lpVtbl = &cap2_vtbl;
++    impl->ref = 1;
++    if (FAILED(hr = WindowsDuplicateString(name, &impl->name)))
++    {
++        HeapFree(GetProcessHeap(), 0, impl);
++        return hr;
++    }
++    TRACE("%s\n", debugstr_hstring(name));
++    *out = &impl->IAppCapability_iface;
++    return S_OK;
++}
++
++/* The activation factory, which also carries the statics. */
++
++struct factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IAppCapabilityStatics IAppCapabilityStatics_iface;
++    LONG ref;
++};
++
++static struct factory *impl_from_factory(IActivationFactory *iface)
++{
++    return CONTAINING_RECORD(iface, struct factory, IActivationFactory_iface);
++}
++
++static HRESULT WINAPI factory_QueryInterface(IActivationFactory *iface, REFIID iid, void **out)
++{
++    struct factory *impl = impl_from_factory(iface);
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable) ||
++        IsEqualGUID(iid, &IID_IActivationFactory) || IsEqualGUID(iid, &IID_IAgileObject))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID(iid, &IID_IAppCapabilityStatics))
++        *out = &impl->IAppCapabilityStatics_iface;
++    else
++    {
++        FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef((IUnknown *)*out);
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef(IActivationFactory *iface)
++{
++    return InterlockedIncrement(&impl_from_factory(iface)->ref);
++}
++
++static ULONG WINAPI factory_Release(IActivationFactory *iface)
++{
++    return InterlockedDecrement(&impl_from_factory(iface)->ref);
++}
++
++static HRESULT WINAPI factory_GetIids(IActivationFactory *iface, ULONG *count, IID **iids)
++{
++    if (!count || !iids) return E_POINTER;
++    *count = 0;
++    *iids = CoTaskMemAlloc(sizeof(**iids));
++    if (!*iids) return E_OUTOFMEMORY;
++    **iids = IID_IAppCapabilityStatics;
++    *count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName(IActivationFactory *iface, HSTRING *name)
++{
++    return make_hstring(RuntimeClass_Windows_Security_Authorization_AppCapabilityAccess_AppCapability, name);
++}
++
++static HRESULT WINAPI factory_GetTrustLevel(IActivationFactory *iface, TrustLevel *level)
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance(IActivationFactory *iface, IInspectable **out)
++{
++    if (!out) return E_POINTER;
++    *out = NULL;
++    return E_NOTIMPL; /* created through the statics only */
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release,
++    factory_GetIids, factory_GetRuntimeClassName, factory_GetTrustLevel,
++    factory_ActivateInstance
++};
++
++static struct factory *impl_from_statics(IAppCapabilityStatics *iface)
++{
++    return CONTAINING_RECORD(iface, struct factory, IAppCapabilityStatics_iface);
++}
++static HRESULT WINAPI statics_QueryInterface(IAppCapabilityStatics *iface, REFIID iid, void **out)
++{
++    return factory_QueryInterface(&impl_from_statics(iface)->IActivationFactory_iface, iid, out);
++}
++static ULONG WINAPI statics_AddRef(IAppCapabilityStatics *iface)
++{
++    return factory_AddRef(&impl_from_statics(iface)->IActivationFactory_iface);
++}
++static ULONG WINAPI statics_Release(IAppCapabilityStatics *iface)
++{
++    return factory_Release(&impl_from_statics(iface)->IActivationFactory_iface);
++}
++static HRESULT WINAPI statics_GetIids(IAppCapabilityStatics *iface, ULONG *count, IID **iids)
++{
++    return factory_GetIids(&impl_from_statics(iface)->IActivationFactory_iface, count, iids);
++}
++static HRESULT WINAPI statics_GetRuntimeClassName(IAppCapabilityStatics *iface, HSTRING *name)
++{
++    return factory_GetRuntimeClassName(&impl_from_statics(iface)->IActivationFactory_iface, name);
++}
++static HRESULT WINAPI statics_GetTrustLevel(IAppCapabilityStatics *iface, TrustLevel *level)
++{
++    return factory_GetTrustLevel(&impl_from_statics(iface)->IActivationFactory_iface, level);
++}
++
++static HRESULT WINAPI statics_RequestAccessForCapabilitiesAsync(IAppCapabilityStatics *iface, IIterable_HSTRING *names,
++        IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus **operation)
++{
++    FIXME("not implemented\n");
++    if (operation) *operation = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics_RequestAccessForCapabilitiesForUserAsync(IAppCapabilityStatics *iface,
++        __x_ABI_CWindows_CSystem_CIUser *user, IIterable_HSTRING *names,
++        IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus **operation)
++{
++    FIXME("not implemented\n");
++    if (operation) *operation = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics_Create(IAppCapabilityStatics *iface, HSTRING name, IAppCapability **result)
++{
++    return create_capability(name, result);
++}
++
++static HRESULT WINAPI statics_CreateWithProcessIdForUser(IAppCapabilityStatics *iface, __x_ABI_CWindows_CSystem_CIUser *user,
++        HSTRING name, UINT32 pid, IAppCapability **result)
++{
++    return create_capability(name, result);
++}
++
++static const IAppCapabilityStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release,
++    statics_GetIids, statics_GetRuntimeClassName, statics_GetTrustLevel,
++    statics_RequestAccessForCapabilitiesAsync, statics_RequestAccessForCapabilitiesForUserAsync,
++    statics_Create, statics_CreateWithProcessIdForUser
++};
++
++static struct factory app_capability_factory = {{&factory_vtbl}, {&statics_vtbl}, 1};
++
++HRESULT WINAPI DllCanUnloadNow(void)
++{
++    return S_FALSE;
++}
++
++HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **factory)
++{
++    const WCHAR *name = WindowsGetStringRawBuffer(classid, NULL);
++
++    TRACE("classid %s, factory %p.\n", debugstr_hstring(classid), factory);
++    if (!factory) return E_POINTER;
++    *factory = NULL;
++    if (!wcscmp(name, RuntimeClass_Windows_Security_Authorization_AppCapabilityAccess_AppCapability))
++        return IActivationFactory_QueryInterface(&app_capability_factory.IActivationFactory_iface, &IID_IActivationFactory, (void **)factory);
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dll/win32/windows.security.authorization.appcapabilityaccess/windows.security.authorization.appcapabilityaccess.spec b/dll/win32/windows.security.authorization.appcapabilityaccess/windows.security.authorization.appcapabilityaccess.spec
+new file mode 100644
+index 00000000000..fcb7a275a00
+--- /dev/null
++++ b/dll/win32/windows.security.authorization.appcapabilityaccess/windows.security.authorization.appcapabilityaccess.spec
+@@ -0,0 +1,2 @@
++@ stdcall -private DllGetActivationFactory(ptr ptr)
++@ stdcall -private DllCanUnloadNow()

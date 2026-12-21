@@ -83,6 +83,13 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
 - 0020-rtl-process-heap-list-grows: RtlpAddHeapToProcessList hit ASSERT(FALSE) once a process had PEB MaximumNumberOfHeaps heaps (128 under
   nekoNT) and the thread looped in the assertion prompt forever; Teams' calling engine hung in EngineStart. The array now doubles into new
   memory, as on Windows. Test: tests/manyheaps_run.sh.
+- 0021-cfgmgr32-device-notifications-without-pnp-service: RegisterDeviceNotificationW returned NULL because CMP_RegisterNotification
+  only asked the Plug and Play service, which nekoNT does not run. Teams' calling engine (its video PnP listener) then abandoned device setup
+  and never listed the speaker or microphone. When the RPC raises, the registration is now kept locally (no notifications arrive, as on a
+  system whose devices never change) and unregistering frees it. Apply after 0007. Test: Teams Settings > Devices.
+- 0022-appcapabilityaccess-capabilities-allowed: a new DLL, Windows.Security.Authorization.AppCapabilityAccess. AppCapability reports
+  Allowed for every capability (microphone, webcam, ...); Teams asks before it opens the microphone. Registered by the prefix's
+  registry.d/66-appcap.db. Test: tests/appcap_run.sh.
 
 `newer-base/` is not applied by apply.sh. `nekont-newer-liberNT-work.patch` is NekoNT's other LiberNT work (d2d1, combase/roapi, esent, kernelbase,
 shcore, shlwapi, wininet cookies, widl metadata, appxdeploymentclient, virtiogpu, ...) written against a newer LiberNT (main-nt10, upstream commit

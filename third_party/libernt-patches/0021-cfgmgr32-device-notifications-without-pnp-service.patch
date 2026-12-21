@@ -1,0 +1,35 @@
+diff --git a/dll/win32/cfgmgr32/cfgmgr.c b/dll/win32/cfgmgr32/cfgmgr.c
+index 052833b1807..5f3e8adc211 100644
+--- a/dll/win32/cfgmgr32/cfgmgr.c
++++ b/dll/win32/cfgmgr32/cfgmgr.c
+@@ -1128,7 +1128,14 @@ CMP_RegisterNotification(
+     }
+     RpcExcept(EXCEPTION_EXECUTE_HANDLER)
+     {
+-        ret = RpcStatusToCmStatus(RpcExceptionCode());
++        /* No Plug and Play service to reach: keep the registration in this
++         * process only. Nothing will be sent to the recipient (no device
++         * arrives or leaves), but the caller gets a handle as on a system
++         * whose devices never change. Callers such as Teams' video PnP
++         * listener abandon their whole device setup when this fails. */
++        WARN("PNP_RegisterNotification raised %lx, registering locally\n", RpcExceptionCode());
++        pNotifyData->hNotifyHandle = NULL;
++        ret = CR_SUCCESS;
+     }
+     RpcEndExcept;
+ 
+@@ -1227,6 +1234,14 @@ CMP_UnregisterNotification(
+         return CR_SUCCESS;
+     }
+ 
++    if (pNotifyData->hNotifyHandle == NULL)
++    {
++        /* registered locally, without the Plug and Play service */
++        pNotifyData->ulMagic = 0;
++        HeapFree(GetProcessHeap(), 0, pNotifyData);
++        return CR_SUCCESS;
++    }
++
+     if (!PnpGetLocalHandles(&BindingHandle))
+         return CR_FAILURE;
+ 

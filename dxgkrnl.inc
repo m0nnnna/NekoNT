@@ -37,11 +37,12 @@ static int dxg_host_ids(u32 ids[5])
     return have;
 }
 static int dxg_hw(void) { static int h = -1; if (h < 0) { u32 t[5]; h = getenv("NT_DXVK") && *getenv("NT_DXVK") == '1' && dxg_host_ids(t); } return h; }
-static u64 dxg_umd_version(void)
+/* the version of the host GPU's driver, as its Windows driver would number it; 0 when the GPU is not one of these */
+static u64 dxg_host_umd_version(void)
 {
     u32 ids[5];
 #define DXV(a, b, c, d) (((u64)(a) << 48) | ((u64)(b) << 32) | ((u64)(c) << 16) | (u64)(d))
-    if (dxg_hw() && dxg_host_ids(ids)) {
+    if (dxg_host_ids(ids)) {
         if (ids[0] == 0x10de) {   /* NVIDIA: Linux 595.99 -> Windows 32.0.15.9599 */
             unsigned maj = 0, min = 0; FILE *fp = fopen("/sys/module/nvidia/version", "r");
             if (fp) { if (fscanf(fp, "%u.%u", &maj, &min) != 2) maj = 0; fclose(fp); }
@@ -51,7 +52,12 @@ static u64 dxg_umd_version(void)
         if (ids[0] == 0x1002) return DXV(31, 0, 24000, 0);    /* AMD Adrenalin-era */
         if (ids[0] == 0x8086) return DXV(31, 0, 101, 5000);   /* Intel */
     }
-    return DXV(10, 0, 19041, 1);                             /* Basic Render Driver (in-box) */
+    return 0;
+}
+static u64 dxg_umd_version(void)
+{
+    u64 v = dxg_hw() ? dxg_host_umd_version() : 0;
+    return v ? v : DXV(10, 0, 19041, 1);                     /* Basic Render Driver (in-box) */
 #undef DXV
 }
 /* ---- one GPU, described the same way on every route (ours; tests/gpuid.cpp, Proton-GE as the reference). A game matches its Direct3D adapter
@@ -76,13 +82,19 @@ static void dxg_hardware_id(char *out, size_t cap)   /* subsystem and revision 0
     u32 ids[5] = { 0 }; dxg_host_ids(ids); snprintf(out, cap, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00", ids[0], ids[1]);
 }
 /* the display's registry key, as a display driver's installation leaves it: win32k takes the display's name from it, games its driver version */
+/* A process without DXVK draws in software, but the machine still has its GPU: Windows lists it as a display device either way, and
+   programs ask (WMI Win32_VideoController; Teams' calling engine gives up on audio and video devices with no row). So the device and its
+   class key are written for every process; the display's own key (vkey), which win32k and Direct3D answers come from, only with DXVK. */
 static void dxg_display_reg(const char *vkey)
 {
-    if (!dxg_hw()) return;
-    u64 v = dxg_umd_version(); char ver[48], id[96]; u32 ids[5] = { 0 }; dxg_host_ids(ids); dxg_hardware_id(id, sizeof id);
+    u32 ids[5] = { 0 };
+    if (!dxg_host_ids(ids)) return;
+    int hw = dxg_hw();
+    u64 v = dxg_host_umd_version(); char ver[48], id[96]; dxg_hardware_id(id, sizeof id);
+    if (!v) v = (10ull << 48) | (19041ull << 16) | 1;
     snprintf(ver, sizeof ver, "%u.%u.%u.%u", (unsigned)(v >> 48), (unsigned)(v >> 32) & 0xffff, (unsigned)(v >> 16) & 0xffff, (unsigned)v & 0xffff);
-    const char *keys[] = { vkey, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000" };
-    reg_set_str(vkey, "Device Description", dxg_gpu_name(), 1);
+    const char *keys[] = { "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000", vkey };
+    if (hw) reg_set_str(vkey, "Device Description", dxg_gpu_name(), 1);
     {   /* the installed device: SetupAPI and cfgmgr32 list devices from the Enum key alone. WoW takes the driver version and date from here
            (this device's Driver names the class key written below). */
         char dev[300]; snprintf(dev, sizeof dev, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\%s\\00000000", id);
@@ -98,7 +110,7 @@ static void dxg_display_reg(const char *vkey)
         u32 removal = 1;   /* DEVPKEY_Device_RemovalPolicy: CM_REMOVAL_POLICY_EXPECT_NO_REMOVAL, a card that stays in the machine */
         snprintf(prop, sizeof prop, "%s\\Properties\\{A45C254E-DF1C-4EFD-8020-67D146A850E0}\\0021", dev); reg_setval(prop, "", 0xffff0007u /* UINT32 */, (u8 *)&removal, 4);
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 1 + hw; i++) {
         reg_set_str(keys[i], "DriverDesc", dxg_gpu_name(), 1); reg_set_str(keys[i], "DriverVersion", ver, 1); reg_set_str(keys[i], "MatchingDeviceId", id, 1);
         reg_set_str(keys[i], "ProviderName", ids[0] == 0x10de ? "NVIDIA" : ids[0] == 0x1002 ? "Advanced Micro Devices, Inc." : ids[0] == 0x8086 ? "Intel Corporation" : "Microsoft", 1);
         struct stat st; char date[24]; struct tm tm;   /* the host driver's installation date */
