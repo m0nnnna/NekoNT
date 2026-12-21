@@ -1541,6 +1541,15 @@ static u64 *stk;
    with only Pointer = the caller's IO_STATUS_BLOCK32 filled in, and copy it back when the call returns. An I/O that pends must therefore complete
    into the 32-bit block directly: writing the stale 64-bit one later scribbles 16 bytes over whatever frame now occupies that 64-bit stack slot. */
 #define IOSB32_TAG (1ULL << 62)
+/* debug: NT_PIPEDUMP=<part of a pipe name> prints what is written to matching pipes (printable bytes, others as '.') */
+static void pipe_dump(struct handle *h, const char *dir, const u8 *b, u32 n)
+{
+    static const char *pd = (const char *)1; if (pd == (const char *)1) pd = getenv("NT_PIPEDUMP");
+    if (!pd || !h || !b || !n || !strcasestr(h->path, pd)) return;
+    char o[4200]; int k = snprintf(o, sizeof o, "[pipedump %d %s %u] ", (int)getpid(), dir, n);
+    for (u32 i = 0; i < n && k < (int)sizeof o - 2; i++) o[k++] = b[i] >= 32 && b[i] < 127 ? b[i] : '.';
+    o[k++] = '\n'; write(2, o, k);
+}
 static u64 iosb_async(u64 iosb)
 {
     if (!iosb || !ntdll32_img || iosb < 0x100000000ull) return iosb;
@@ -2607,6 +2616,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         { static const char *so; static int sinit; if (!sinit) { sinit = 1; so = getenv("NT_STACKON"); } if (so && buf && len && memmem(buf, len, so, strlen(so))) stackon_dump(buf, len); }  /* debug: guest stack module hits when a write contains the marker */
         int fd = h->fd;
         if (aud_kind_of(h)) return aud_write(h, A(1), iosb, buf, len);
+        pipe_dump(h, "w", buf, len);
         if (h->type == H_NONE || fd < 0) return ST_INVALID_HANDLE;
         struct handle snap; ssize_t n = file_rw(&h, &snap, 1, fd, buf, len, off, strncasecmp(h->path, "\\Device\\NamedPipe", 16) != 0);
         if (!strncasecmp(h->path, "\\Device\\NamedPipe", 16)) PTR("write h=%#llx fd=%d len=%u async=%d iocp=%#llx evt=%#llx -> n=%zd errno=%d\n", (unsigned long long)A(0), fd, len, h->async, (unsigned long long)h->iocp, (unsigned long long)A(1), n, n < 0 ? errno : 0);

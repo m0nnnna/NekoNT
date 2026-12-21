@@ -80,6 +80,9 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
   (3) A peek updated the key state for messages it left in the queue, so with keys queued a later Shift capitalized earlier letters
   (Chromium peeks for WM_CHAR after each WM_KEYDOWN); the state now changes only for messages taken.
   Changes win32k.sys (input.c, msgqueue.c; applies after 0018). Test: tests/wv2kbd_run.sh. Needed with NT_SESSION=1.
+- 0020-rtl-process-heap-list-grows: RtlpAddHeapToProcessList hit ASSERT(FALSE) once a process had PEB MaximumNumberOfHeaps heaps (128 under
+  nekoNT) and the thread looped in the assertion prompt forever; Teams' calling engine hung in EngineStart. The array now doubles into new
+  memory, as on Windows. Test: tests/manyheaps_run.sh.
 
 `newer-base/` is not applied by apply.sh. `nekont-newer-liberNT-work.patch` is NekoNT's other LiberNT work (d2d1, combase/roapi, esent, kernelbase,
 shcore, shlwapi, wininet cookies, widl metadata, appxdeploymentclient, virtiogpu, ...) written against a newer LiberNT (main-nt10, upstream commit

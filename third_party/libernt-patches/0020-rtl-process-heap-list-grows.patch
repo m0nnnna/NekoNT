@@ -1,0 +1,32 @@
+diff --git a/sdk/lib/rtl/heapuser.c b/sdk/lib/rtl/heapuser.c
+index fa9e2e57a87..d2ef8b994aa 100644
+--- a/sdk/lib/rtl/heapuser.c
++++ b/sdk/lib/rtl/heapuser.c
+@@ -32,10 +32,24 @@ RtlpAddHeapToProcessList(PHEAP Heap)
+ 
+     //_SEH2_TRY {
+     /* Check if max number of heaps reached */
+-    if (Peb->NumberOfHeaps == Peb->MaximumNumberOfHeaps)
++    if (Peb->NumberOfHeaps >= Peb->MaximumNumberOfHeaps)
+     {
+-        // TODO: Handle this case
+-        ASSERT(FALSE);
++        /* Full: grow the array, as Windows does (apps such as Teams' calling engine create more than a hundred heaps).
++           The old array may live inside the PEB page, so it is not freed. */
++        ULONG NewMax = Peb->MaximumNumberOfHeaps ? Peb->MaximumNumberOfHeaps * 2 : 16;
++        SIZE_T Size = NewMax * sizeof(PVOID);
++        PVOID NewList = NULL;
++        NTSTATUS Status = ZwAllocateVirtualMemory(NtCurrentProcess(), &NewList, 0, &Size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++        if (!NT_SUCCESS(Status))
++        {
++            /* No room: leave this heap out of the list (it still works; RtlGetProcessHeaps just does not report it) */
++            Heap->ProcessHeapsListIndex = 0;
++            RtlLeaveCriticalSection(&RtlpProcessHeapsListLock);
++            return;
++        }
++        RtlCopyMemory(NewList, Peb->ProcessHeaps, Peb->NumberOfHeaps * sizeof(PVOID));
++        Peb->ProcessHeaps = (PVOID *)NewList;
++        Peb->MaximumNumberOfHeaps = NewMax;
+     }
+ 
+     /* Add the heap to the process heaps */
