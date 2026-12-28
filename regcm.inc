@@ -9,7 +9,7 @@
    a registry link (CurrentControlSet, the WoW64 links) names the link target, as NtQueryKey does on Windows. */
 static int reg_ready, reg_seeded;
 #define sysroot_dir sysroot
-static void aud_reg_seed(void);
+static void aud_reg_seed(void); static void cam_reg_seed(void);
 /* normalize a path in place (buffers are 1100+ bytes): strip trailing '\', then link prefixes -> their targets (the engine's
    link table: CurrentControlSet -> ControlSet001, SOFTWARE\Wow6432Node\Classes -> SOFTWARE\Classes\Wow6432Node, ...) */
 static void reg_norm(char *p)
@@ -300,7 +300,7 @@ static void reg_init(void)
       char dir[1200]; snprintf(dir, sizeof dir, "%s/c/Windows/system32", sysroot_dir ? sysroot_dir : "."); DIR *d = opendir(dir);
       if (d) { struct dirent *de; while ((de = readdir(d))) { int cpn; char tail[8]; if (sscanf(de->d_name, "c_%d.%7s", &cpn, tail) == 2 && !strcasecmp(tail, "nls")) { char nm[32]; snprintf(nm, sizeof nm, "%d", cpn); reg_set_str(cp, nm, de->d_name, 1); } } closedir(d); }
       char lang[600]; snprintf(lang, sizeof lang, "%s\\Language", NLSKEY); reg_set_str(lang, "Default", "0409", 1); reg_set_str(lang, "InstallLanguage", "0409", 1); }
-    aud_reg_seed(); ntk_display_reg(); reg_seed_roots();
+    aud_reg_seed(); cam_reg_seed(); ntk_display_reg(); reg_seed_roots();
     reg_set_str("\\Registry\\Machine\\System\\Select", "x", "", 1);
     reg_set_dword("\\Registry\\Machine\\System\\ControlSet001\\Control\\TimeZoneInformation", "ActiveTimeBias", 0);
     reg_set_dword("\\Registry\\Machine\\System\\Select", "Current", 1); reg_set_dword("\\Registry\\Machine\\System\\Select", "Default", 1); reg_set_dword("\\Registry\\Machine\\System\\Select", "LastKnownGood", 1);

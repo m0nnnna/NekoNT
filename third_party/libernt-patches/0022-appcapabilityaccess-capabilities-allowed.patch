@@ -2,7 +2,7 @@ diff --git a/dll/win32/CMakeLists.txt b/dll/win32/CMakeLists.txt
 index aa2be10bbc6..0ac736b0960 100644
 --- a/dll/win32/CMakeLists.txt
 +++ b/dll/win32/CMakeLists.txt
-@@ -367,6 +367,7 @@ add_subdirectory(windows.security.authentication.web.core)
+@@ -341,6 +341,7 @@ add_subdirectory(windows.security.authentication.web.core)
  add_subdirectory(windows.security.credentials.ui.userconsentverifier)
  add_subdirectory(windows.storage)
  add_subdirectory(windows.storage.applicationdata)

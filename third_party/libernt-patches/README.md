@@ -49,6 +49,8 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
   creator, then resumed. Rebuild rtl/workitem.c in the tree before tools/wowbench/build-ntdll.sh (it links it through a private thin librtl.a).
 - 0014-win32k-nccalcsize-null-lppos: WM_NCCALCSIZE with wParam TRUE and a NULL lppos faulted when packed for another thread and when
   unpacked. Needed once processes share one win32k (NT_SESSION=1). Changes win32k.sys.
+- 0014a backports the lock-free slot list and heap lookup API needed by 0015 from LiberNT 10633174469546d97baf2ee27a1bd15b67051755.
+  It keeps one definition of RtlpDisableHeapLookaside across the runtime and loader.
 - 0015-rtl-lfh-per-thread-active-blocks: three gaps in the heap front end (sdk/lib/rtl/heaplfh.c) made small allocations from several threads queue
   on the heap lock. (1) A bucket only turned on with more than 16 blocks of its size in use at once, so a size allocated and freed in step never
   reached the front end; it now also turns on once its usage count passes 0xFF00 (about 2000 allocations), as on Windows. (2) User blocks were a
@@ -90,6 +92,8 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
 - 0022-appcapabilityaccess-capabilities-allowed: a new DLL, Windows.Security.Authorization.AppCapabilityAccess. AppCapability reports
   Allowed for every capability (microphone, webcam, ...); Teams asks before it opens the microphone. Registered by the prefix's
   registry.d/66-appcap.db. Test: tests/appcap_run.sh.
+
+- 0023 backports the Media Foundation camera source to the pinned SDK. Test both architectures with tests/camcap_run.sh.
 
 `newer-base/` is not applied by apply.sh. `nekont-newer-liberNT-work.patch` is NekoNT's other LiberNT work (d2d1, combase/roapi, esent, kernelbase,
 shcore, shlwapi, wininet cookies, widl metadata, appxdeploymentclient, virtiogpu, ...) written against a newer LiberNT (main-nt10, upstream commit

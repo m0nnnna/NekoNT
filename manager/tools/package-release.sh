@@ -56,7 +56,7 @@ cp "$OVERLAY"/licenses/COPYING* "$OVERLAY/SOURCE.txt" "$OUT/licenses/libernt/"
 cp -R "$OVERLAY/nekont" "$OUT/licenses/libernt/"
 . "$REPO/third_party/libernt.lock"
 SOURCE_FILE=LiberNT-$LIBERNT_COMMIT.tar.gz
-NEKONT_COMMIT=unknown
+NEKONT_COMMIT="see nekont-$VER-source.tar.gz"
 if [ -e "$REPO/.git" ]; then NEKONT_COMMIT=$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown); fi
 {
   cat <<NOTICE

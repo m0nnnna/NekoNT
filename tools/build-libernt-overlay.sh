@@ -49,16 +49,17 @@ if [ ! -f "$B/build.ninja" ]; then
 fi
 
 # 0006 changes only 64-bit ntdll; 0011 changes both
-both='kernel32 wininet msafd iphlpapi comdlg32 cfgmgr32 dnsapi mswsock'
-targets="dll/ntdll/ntdll.dll _wow64_i386/dll/ntdll/ntdll.dll"
-for n in $both; do targets="$targets dll/win32/$n/$n.dll _wow64_i386/dll/win32/$n/$n.dll"; done
-# 0012 changes win32k.sys and both user32s
-u=win32ss/user/user32/user32.dll
-targets="$targets win32ss/win32k.sys $u _wow64_i386/$u"
+both='mf combase windows.security.authorization.appcapabilityaccess kernel32 wininet msafd iphlpapi comdlg32 cfgmgr32 dnsapi mswsock'
+targets="dll/ntdll/ntdll.dll win32ss/user/user32/user32.dll"
+for n in $both; do targets="$targets dll/win32/$n/$n.dll"; done
 say "building the patched DLLs"
 if [ -d "$HOME/.local/opt/rosbe/llvm/bin" ]; then PATH="$HOME/.local/opt/rosbe/llvm/bin:$PATH"; export PATH; fi
+# AppCapabilityAccess is new and is not in the pinned image's default WoW64 list.
+# Configure the nested build, then request the same DLLs from both architectures.
 # shellcheck disable=SC2086
-ninja -C "$B" $targets
+ninja -C "$B" wow64_i386_configure win32ss/win32k.sys $targets
+# shellcheck disable=SC2086
+ninja -C "$B/_wow64_i386" $targets
 
 say "packing"
 name=nekont-libernt-overlay-$(printf '%s' "$LIBERNT_COMMIT" | cut -c1-7).zip

@@ -1,0 +1,594 @@
+--- a/sdk/lib/rtl/heaplfh.c
++++ b/sdk/lib/rtl/heaplfh.c
+@@ -20,6 +20,7 @@
+ #define RTLP_LFH_USAGE_MASK 0x1F
+ #define RTLP_LFH_USAGE_LIMIT 0x10
+ #define RTLP_LFH_USAGE_MAX 0xFFDE
++#define RTLP_LFH_NO_SLOT 0xFFFFFFFF
+ 
+ typedef struct _RTLP_LFH_USER_BLOCK
+ {
+@@ -27,17 +28,32 @@
+     USHORT Bucket;
+     USHORT SlotSize;
+     ULONG SlotCount;
+-    ULONG FreeCount;
+     PHEAP Heap;
+     LIST_ENTRY Link;
+-    PVOID FreeList;
++    DECLSPEC_ALIGN(8) volatile LONGLONG FreeState;
+     PUCHAR FirstSlot;
++    struct _RTLP_LFH_USER_BLOCK *NextPartial;
++    volatile LONG Listed;
+ } RTLP_LFH_USER_BLOCK, *PRTLP_LFH_USER_BLOCK;
+ 
++typedef union _RTLP_LFH_ENTRY_HEADER
++{
++    LONGLONG Word;
++    UCHAR Bytes[8];
++} RTLP_LFH_ENTRY_HEADER;
++
++#define RTLP_LFH_HEADER_FLAGS (FIELD_OFFSET(HEAP_ENTRY, Flags) - FIELD_OFFSET(HEAP_ENTRY, Size))
++#define RTLP_LFH_HEADER_UNUSED (FIELD_OFFSET(HEAP_ENTRY, UnusedBytes) - FIELD_OFFSET(HEAP_ENTRY, Size))
++C_ASSERT(FIELD_OFFSET(HEAP_ENTRY, Size) % sizeof(LONGLONG) == 0);
++C_ASSERT(RTLP_LFH_HEADER_UNUSED < sizeof(LONGLONG));
++
+ typedef struct _RTLP_LFH_BUCKET
+ {
+     LIST_ENTRY UserBlocks;
+     ULONG BlockCount;
++    PRTLP_LFH_USER_BLOCK volatile Active;
++    PRTLP_LFH_USER_BLOCK volatile PartialList;
++    PRTLP_LFH_USER_BLOCK Spare;
+ } RTLP_LFH_BUCKET, *PRTLP_LFH_BUCKET;
+ 
+ typedef struct _RTLP_LFH_HEAP
+@@ -46,8 +62,6 @@
+     PHEAP Heap;
+     SIZE_T ReservedSize;
+     SIZE_T CommittedSize;
+-    PHEAP_LOCK Lock;
+-    HEAP_LOCK LockStorage;
+     RTLP_LFH_BUCKET Buckets[HEAP_LFH_BUCKETS];
+ } RTLP_LFH_HEAP, *PRTLP_LFH_HEAP;
+ 
+@@ -69,11 +83,13 @@
+     return (ULONG)(RtlpLfhSlotSize(Size) >> HEAP_ENTRY_SHIFT);
+ }
+ 
++ULONG RtlpDisableHeapLookaside = 0;
++
+ static
+ BOOLEAN
+ RtlpLfhFlagsEligible(PHEAP Heap, ULONG Flags)
+ {
+-    if (!Heap->FrontEndHeapUsageData)
++    if (!Heap->FrontEndHeapUsageData || RtlpDisableHeapLookaside)
+         return FALSE;
+     if (Flags & (HEAP_NO_SERIALIZE | HEAP_EXTRA_FLAGS_MASK))
+         return FALSE;
+@@ -115,12 +131,52 @@
+ }
+ 
+ static
++LONGLONG
++RtlpLfhReadFreeState(PRTLP_LFH_USER_BLOCK Block)
++{
++    return ReadAcquire64(&Block->FreeState);
++}
++
++static
++LONGLONG
++RtlpLfhNextFreeState(LONGLONG State, ULONG Head)
++{
++    return (LONGLONG)(((((ULONGLONG)State >> 32) + 1) << 32) | Head);
++}
++
++static
++BOOLEAN
++RtlpLfhHasFreeSlot(PRTLP_LFH_USER_BLOCK Block)
++{
++    return (ULONG)RtlpLfhReadFreeState(Block) != RTLP_LFH_NO_SLOT;
++}
++
++static
++BOOLEAN
++RtlpLfhReleaseEntry(PHEAP_ENTRY Entry)
++{
++    LONGLONG volatile *Word = (LONGLONG volatile *)&Entry->Size;
++    RTLP_LFH_ENTRY_HEADER Old, New;
++
++    Old.Word = ReadNoFence64(Word);
++    if (!(Old.Bytes[RTLP_LFH_HEADER_FLAGS] & HEAP_ENTRY_BUSY))
++        return FALSE;
++    New = Old;
++    New.Bytes[RTLP_LFH_HEADER_FLAGS] = 0;
++    New.Bytes[RTLP_LFH_HEADER_UNUSED] = 0;
++    /* FIXME: two threads freeing the same block at once both pass this check; only a double free from one thread is rejected */
++    WriteNoFence64(Word, New.Word);
++    return TRUE;
++}
++
++static
+ PRTLP_LFH_USER_BLOCK
+-RtlpLfhBlockFromEntry(PHEAP Heap, PHEAP_ENTRY Entry, PVOID Low, PVOID High)
++RtlpLfhBlockFromEntryIndex(PHEAP Heap, PHEAP_ENTRY Entry, PVOID Low, PVOID High, PULONG Index)
+ {
+     PRTLP_LFH_USER_BLOCK Block;
+     ULONG_PTR Offset;
+     SIZE_T Distance;
++    ULONG Slot;
+ 
+     if (Entry->SegmentOffset != HEAP_LFH_INDEX)
+         return NULL;
+@@ -142,13 +198,25 @@
+         return NULL;
+ 
+     Distance = (PUCHAR)Entry - Block->FirstSlot;
+-    if (Distance % Block->SlotSize || Distance / Block->SlotSize >= Block->SlotCount)
++    if (Distance > MAXULONG)
++        return NULL;
++    Slot = (ULONG)Distance / Block->SlotSize;
++    if (Slot * Block->SlotSize != (ULONG)Distance || Slot >= Block->SlotCount)
+         return NULL;
+ 
++    if (Index)
++        *Index = Slot;
+     return Block;
+ }
+ 
+ static
++PRTLP_LFH_USER_BLOCK
++RtlpLfhBlockFromEntry(PHEAP Heap, PHEAP_ENTRY Entry, PVOID Low, PVOID High)
++{
++    return RtlpLfhBlockFromEntryIndex(Heap, Entry, Low, High, NULL);
++}
++
++static
+ PRTLP_LFH_HEAP
+ RtlpLfhCreate(PHEAP Heap)
+ {
+@@ -182,14 +250,6 @@
+     Lfh->Heap = Heap;
+     Lfh->ReservedSize = Reserve;
+     Lfh->CommittedSize = Commit;
+-    Lfh->Lock = &Lfh->LockStorage;
+-    Status = RtlInitializeHeapLock(&Lfh->Lock);
+-    if (!NT_SUCCESS(Status))
+-    {
+-        Reserve = 0;
+-        ZwFreeVirtualMemory(NtCurrentProcess(), &Base, &Reserve, MEM_RELEASE);
+-        return NULL;
+-    }
+ 
+     for (Index = 0; Index < HEAP_LFH_BUCKETS; ++Index)
+         InitializeListHead(&Lfh->Buckets[Index].UserBlocks);
+@@ -208,6 +268,8 @@
+         return 0;
+     if (Flags & (HEAP_NO_SERIALIZE | HEAP_TAIL_CHECKING_ENABLED | HEAP_FREE_CHECKING_ENABLED))
+         return 0;
++    if ((Flags & HEAP_CREATE_ALIGN_16) && sizeof(HEAP_ENTRY) < 16)
++        return 0;
+     if (RtlpHeapIsSpecial(Flags))
+         return 0;
+     if (Parameters->CommitRoutine)
+@@ -244,7 +306,6 @@
+ 
+     Heap->FrontEndHeap = NULL;
+     Heap->FrontEndHeapType = 0;
+-    RtlDeleteHeapLock(Lfh->Lock);
+     Base = Lfh;
+     ZwFreeVirtualMemory(NtCurrentProcess(), &Base, &Size, MEM_RELEASE);
+ }
+@@ -315,7 +376,6 @@
+     SIZE_T Header, Bytes, Count;
+     ULONG Index;
+     PHEAP_ENTRY Entry;
+-    PVOID *Link;
+ 
+     Header = ROUND_UP(sizeof(RTLP_LFH_USER_BLOCK), HEAP_ENTRY_SIZE);
+     Count = (RTLP_LFH_USER_BLOCK_BYTES - Header) / SlotSize;
+@@ -332,10 +392,11 @@
+     Block->Bucket = (USHORT)Bucket;
+     Block->SlotSize = (USHORT)SlotSize;
+     Block->SlotCount = (ULONG)Count;
+-    Block->FreeCount = (ULONG)Count;
+     Block->Heap = Heap;
+     Block->FirstSlot = (PUCHAR)Block + Header;
+-    Block->FreeList = NULL;
++    Block->FreeState = 0;
++    Block->NextPartial = NULL;
++    Block->Listed = 0;
+ 
+     for (Index = 0; Index < Count; ++Index)
+     {
+@@ -344,44 +405,99 @@
+         RtlpLfhSetSlotOffset(Block, Entry);
+     }
+ 
+-    Link = &Block->FreeList;
+     for (Index = 0; Index < Count; ++Index)
+-    {
+-        Entry = RtlpLfhSlotEntry(Block, Index);
+-        *Link = Entry + 1;
+-        Link = (PVOID *)(Entry + 1);
+-    }
+-    *Link = NULL;
++        *(PULONG)(RtlpLfhSlotEntry(Block, Index) + 1) = (Index + 1 < Count) ? Index + 1 : RTLP_LFH_NO_SLOT;
++
+     Block->Signature = RTLP_LFH_BLOCK_SIGNATURE;
+     return Block;
+ }
+ 
+ static
+ PVOID
+-RtlpLfhPopSlot(PRTLP_LFH_BUCKET BucketData, SIZE_T Size, ULONG Flags)
++RtlpLfhPopSlot(PRTLP_LFH_USER_BLOCK Block, SIZE_T Size, ULONG Flags)
+ {
+-    PRTLP_LFH_USER_BLOCK Block;
+-    PLIST_ENTRY Link;
+     PHEAP_ENTRY Entry;
+-    PVOID Ptr;
++    LONGLONG Old, New;
++    ULONG Head;
++
++    do
++    {
++        Old = RtlpLfhReadFreeState(Block);
++        Head = (ULONG)Old;
++        if (Head == RTLP_LFH_NO_SLOT)
++            return NULL;
++        New = RtlpLfhNextFreeState(Old, *(volatile ULONG *)(RtlpLfhSlotEntry(Block, Head) + 1));
++    } while (InterlockedCompareExchange64(&Block->FreeState, New, Old) != Old);
++
++    Entry = RtlpLfhSlotEntry(Block, Head);
++    Entry->Flags = HEAP_ENTRY_BUSY | (UCHAR)((Flags & HEAP_SETTABLE_USER_FLAGS) >> 4);
++    Entry->SmallTagIndex = 0;
++    Entry->UnusedBytes = (UCHAR)(RtlpLfhUsableSize(Block) - Size);
++    return Entry + 1;
++}
++
++static
++VOID
++RtlpLfhListPartial(PRTLP_LFH_BUCKET BucketData, PRTLP_LFH_USER_BLOCK Block)
++{
++    PRTLP_LFH_USER_BLOCK Head;
++
++    if (InterlockedCompareExchange(&Block->Listed, 1, 0))
++        return;
++    do
++    {
++        Head = ReadPointerAcquire((PVOID const volatile *)&BucketData->PartialList);
++        Block->NextPartial = Head;
++    } while (InterlockedCompareExchangePointer((PVOID volatile *)&BucketData->PartialList, Block, Head) != Head);
++}
++
++static
++PRTLP_LFH_USER_BLOCK
++RtlpLfhTakePartial(PRTLP_LFH_BUCKET BucketData)
++{
++    PRTLP_LFH_USER_BLOCK Block;
+ 
+-    for (Link = BucketData->UserBlocks.Flink; Link != &BucketData->UserBlocks; Link = Link->Flink)
++    for (;;)
+     {
+-        Block = CONTAINING_RECORD(Link, RTLP_LFH_USER_BLOCK, Link);
+-        if (!Block->FreeList)
+-            continue;
+-
+-        Ptr = Block->FreeList;
+-        Block->FreeList = *(PVOID *)Ptr;
+-        --Block->FreeCount;
+-
+-        Entry = (PHEAP_ENTRY)Ptr - 1;
+-        Entry->Flags = HEAP_ENTRY_BUSY | (UCHAR)((Flags & HEAP_SETTABLE_USER_FLAGS) >> 4);
+-        Entry->SmallTagIndex = 0;
+-        Entry->UnusedBytes = (UCHAR)(RtlpLfhUsableSize(Block) - Size);
+-        return Ptr;
++        Block = BucketData->Spare;
++        if (!Block)
++            Block = InterlockedExchangePointer((PVOID volatile *)&BucketData->PartialList, NULL);
++        if (!Block)
++            return NULL;
++        BucketData->Spare = Block->NextPartial;
++        InterlockedExchange(&Block->Listed, 0);
++        if (RtlpLfhHasFreeSlot(Block))
++            return Block;
++    }
++}
++
++static
++BOOLEAN
++RtlpLfhRefill(PHEAP Heap, PRTLP_LFH_BUCKET BucketData, ULONG Bucket, SIZE_T SlotSize, PRTLP_LFH_USER_BLOCK Empty)
++{
++    PRTLP_LFH_USER_BLOCK Block;
++
++    RtlEnterHeapLock(Heap->LockVariable, TRUE);
++    Block = BucketData->Active;
++    if (Block == Empty)
++    {
++        Block = RtlpLfhTakePartial(BucketData);
++
++        if (!Block)
++        {
++            Block = RtlpLfhCreateUserBlock(Heap, Bucket, SlotSize);
++            if (Block)
++            {
++                InsertHeadList(&BucketData->UserBlocks, &Block->Link);
++                ++BucketData->BlockCount;
++            }
++        }
++
++        if (Block)
++            InterlockedExchangePointer((PVOID *)&BucketData->Active, Block);
+     }
+-    return NULL;
++    RtlLeaveHeapLock(Heap->LockVariable);
++    return Block != NULL;
+ }
+ 
+ PVOID
+@@ -422,23 +538,12 @@
+     SlotSize = RtlpLfhSlotSize(Size);
+     BucketData = &Lfh->Buckets[Bucket];
+ 
+-    RtlEnterHeapLock(Lfh->Lock, TRUE);
+-    Ptr = RtlpLfhPopSlot(BucketData, Size, Flags);
+-    RtlLeaveHeapLock(Lfh->Lock);
+-
+-    if (!Ptr)
++    for (;;)
+     {
+-        Block = RtlpLfhCreateUserBlock(Heap, Bucket, SlotSize);
+-        if (!Block)
+-            return NULL;
+-
+-        RtlEnterHeapLock(Lfh->Lock, TRUE);
+-        InsertHeadList(&BucketData->UserBlocks, &Block->Link);
+-        ++BucketData->BlockCount;
+-        Ptr = RtlpLfhPopSlot(BucketData, Size, Flags);
+-        RtlLeaveHeapLock(Lfh->Lock);
+-
+-        if (!Ptr)
++        Block = ReadPointerAcquire((PVOID const volatile *)&BucketData->Active);
++        if (Block && (Ptr = RtlpLfhPopSlot(Block, Size, Flags)))
++            break;
++        if (!RtlpLfhRefill(Heap, BucketData, Bucket, SlotSize, Block))
+             return NULL;
+     }
+ 
+@@ -449,56 +554,57 @@
+ }
+ 
+ PHEAP
+-RtlpLfhOwner(PVOID Ptr)
++RtlpLfhLookup(PVOID Ptr, PRTLP_LFH_SLOT Slot)
+ {
+     PRTLP_LFH_USER_BLOCK Block;
++    ULONG Index;
+ 
+     if (!Ptr || ((ULONG_PTR)Ptr & (HEAP_ENTRY_SIZE - 1)))
+         return NULL;
+     if (((PHEAP_ENTRY)Ptr - 1)->SegmentOffset != HEAP_LFH_INDEX)
+         return NULL;
+-    Block = RtlpLfhBlockFromEntry(NULL, (PHEAP_ENTRY)Ptr - 1, NULL, NULL);
+-    return Block ? Block->Heap : NULL;
++    Block = RtlpLfhBlockFromEntryIndex(NULL, (PHEAP_ENTRY)Ptr - 1, NULL, NULL, &Index);
++    if (!Block)
++        return NULL;
++    if (Slot)
++    {
++        Slot->Block = Block;
++        Slot->Index = Index;
++    }
++    return Block->Heap;
++}
++
++PHEAP
++RtlpLfhOwner(PVOID Ptr)
++{
++    return RtlpLfhLookup(Ptr, NULL);
+ }
+ 
+ BOOLEAN
+-RtlpLfhFree(PHEAP Heap, PVOID Ptr)
++RtlpLfhFree(PVOID Ptr, PRTLP_LFH_SLOT Slot)
+ {
+-    PRTLP_LFH_HEAP Lfh = Heap->FrontEndHeap;
+-    PRTLP_LFH_USER_BLOCK Block;
+-    PRTLP_LFH_BUCKET BucketData;
++    PRTLP_LFH_USER_BLOCK Block = Slot->Block;
++    PRTLP_LFH_HEAP Lfh = Block->Heap->FrontEndHeap;
+     PHEAP_ENTRY Entry = (PHEAP_ENTRY)Ptr - 1;
+-    BOOLEAN Release = FALSE;
+-
+-    RtlEnterHeapLock(Lfh->Lock, TRUE);
++    ULONG Index = Slot->Index;
++    LONGLONG Old, New;
+ 
+-    Block = RtlpLfhBlockFromEntry(Heap, Entry, NULL, NULL);
+-    if (!Block || !(Entry->Flags & HEAP_ENTRY_BUSY))
++    if (!RtlpLfhReleaseEntry(Entry))
+     {
+-        RtlLeaveHeapLock(Lfh->Lock);
+         RtlSetLastWin32ErrorAndNtStatusFromNtStatus(STATUS_INVALID_PARAMETER);
+         return FALSE;
+     }
+ 
+-    Entry->Flags = 0;
+-    Entry->UnusedBytes = 0;
+-    *(PVOID *)Ptr = Block->FreeList;
+-    Block->FreeList = Ptr;
+-    ++Block->FreeCount;
+-
+-    BucketData = &Lfh->Buckets[Block->Bucket];
+-    if (Block->FreeCount == Block->SlotCount && BucketData->BlockCount > 1)
++    do
+     {
+-        RemoveEntryList(&Block->Link);
+-        --BucketData->BlockCount;
+-        Block->Signature = 0;
+-        Release = TRUE;
+-    }
+-
+-    RtlLeaveHeapLock(Lfh->Lock);
+-
+-    if (Release)
+-        RtlFreeHeap(Heap, 0, Block);
++        Old = RtlpLfhReadFreeState(Block);
++        *(volatile ULONG *)Ptr = (ULONG)Old;
++        New = RtlpLfhNextFreeState(Old, Index);
++    } while (InterlockedCompareExchange64(&Block->FreeState, New, Old) != Old);
++
++    /* FIXME: emptied user blocks are kept until the heap is destroyed; releasing them needs safe reclamation */
++    if ((ULONG)Old == RTLP_LFH_NO_SLOT)
++        RtlpLfhListPartial(&Lfh->Buckets[Block->Bucket], Block);
+ 
+     return TRUE;
+ }
+@@ -506,16 +612,13 @@
+ SIZE_T
+ RtlpLfhSize(PHEAP Heap, PVOID Ptr)
+ {
+-    PRTLP_LFH_HEAP Lfh = Heap->FrontEndHeap;
+     PRTLP_LFH_USER_BLOCK Block;
+     PHEAP_ENTRY Entry = (PHEAP_ENTRY)Ptr - 1;
+     SIZE_T Size = (SIZE_T)-1;
+ 
+-    RtlEnterHeapLock(Lfh->Lock, TRUE);
+     Block = RtlpLfhBlockFromEntry(Heap, Entry, NULL, NULL);
+     if (Block && (Entry->Flags & HEAP_ENTRY_BUSY))
+         Size = RtlpLfhUsableSize(Block) - Entry->UnusedBytes;
+-    RtlLeaveHeapLock(Lfh->Lock);
+ 
+     if (Size == (SIZE_T)-1)
+         RtlSetLastWin32ErrorAndNtStatusFromNtStatus(STATUS_INVALID_PARAMETER);
+@@ -525,16 +628,13 @@
+ BOOLEAN
+ RtlpLfhValidate(PHEAP Heap, PVOID Ptr)
+ {
+-    PRTLP_LFH_HEAP Lfh = Heap->FrontEndHeap;
+     PRTLP_LFH_USER_BLOCK Block;
+     PHEAP_ENTRY Entry = (PHEAP_ENTRY)Ptr - 1;
+     BOOLEAN Valid;
+ 
+-    RtlEnterHeapLock(Lfh->Lock, TRUE);
+     Block = RtlpLfhBlockFromEntry(Heap, Entry, NULL, NULL);
+     Valid = Block && (Entry->Flags & HEAP_ENTRY_BUSY) &&
+             Entry->UnusedBytes <= RtlpLfhUsableSize(Block);
+-    RtlLeaveHeapLock(Lfh->Lock);
+     return Valid;
+ }
+ 
+@@ -542,6 +642,7 @@
+ RtlpLfhReAllocate(PHEAP Heap, ULONG Flags, PVOID Ptr, SIZE_T Size)
+ {
+     EXCEPTION_RECORD ExceptionRecord;
++    RTLP_LFH_SLOT Slot;
+     SIZE_T OldSize;
+     PVOID NewPtr;
+ 
+@@ -575,7 +676,8 @@
+     if ((Flags & HEAP_ZERO_MEMORY) && Size > OldSize)
+         RtlZeroMemory((PUCHAR)NewPtr + OldSize, Size - OldSize);
+ 
+-    RtlpLfhFree(Heap, Ptr);
++    if (RtlpLfhLookup(Ptr, &Slot) == Heap)
++        RtlpLfhFree(Ptr, &Slot);
+     return NewPtr;
+ }
+ 
+@@ -612,13 +714,11 @@
+     if (((SIZE_T)Entry->Size << HEAP_ENTRY_SHIFT) <= sizeof(HEAP_ENTRY) + sizeof(RTLP_LFH_USER_BLOCK))
+         return FALSE;
+ 
+-    RtlEnterHeapLock(Lfh->Lock, TRUE);
+     if (Block->Signature == RTLP_LFH_BLOCK_SIGNATURE && Block->Heap == Heap && Block->SlotCount)
+     {
+         RtlpLfhFillWalkEntry(Block, 0, WalkEntry);
+         Found = TRUE;
+     }
+-    RtlLeaveHeapLock(Lfh->Lock);
+     return Found;
+ }
+ 
+@@ -644,7 +744,6 @@
+         ((ULONG_PTR)Entry & (sizeof(HEAP_ENTRY) - 1)))
+         return STATUS_NOT_FOUND;
+ 
+-    RtlEnterHeapLock(Lfh->Lock, TRUE);
+     Block = RtlpLfhBlockFromEntry(Heap, Entry, Segment->FirstEntry, Segment->LastValidEntry);
+     if (Block)
+     {
+@@ -661,7 +760,6 @@
+             Status = STATUS_MORE_ENTRIES;
+         }
+     }
+-    RtlLeaveHeapLock(Lfh->Lock);
+     return Status;
+ }
+ 
+--- a/sdk/lib/rtl/heap.h
++++ b/sdk/lib/rtl/heap.h
+@@ -522,11 +522,20 @@
+ VOID
+ RtlpLfhNoteBackendFree(PHEAP Heap, PHEAP_ENTRY HeapEntry);
+ 
++typedef struct _RTLP_LFH_SLOT
++{
++    PVOID Block;
++    ULONG Index;
++} RTLP_LFH_SLOT, *PRTLP_LFH_SLOT;
++
+ PHEAP
+ RtlpLfhOwner(PVOID Ptr);
+ 
+-BOOLEAN
+-RtlpLfhFree(PHEAP Heap, PVOID Ptr);
++PHEAP
++RtlpLfhLookup(PVOID Ptr, PRTLP_LFH_SLOT Slot);
++
++BOOLEAN
++RtlpLfhFree(PVOID Ptr, PRTLP_LFH_SLOT Slot);
+ 
+ SIZE_T
+ RtlpLfhSize(PHEAP Heap, PVOID Ptr);
+--- a/sdk/lib/rtl/heap.c
++++ b/sdk/lib/rtl/heap.c
+@@ -2466,6 +2466,7 @@
+     PHEAP_VIRTUAL_ALLOC_ENTRY VirtualEntry;
+     BOOLEAN Locked = FALSE;
+     PHEAP LfhHeap = NULL;
++    RTLP_LFH_SLOT LfhSlot;
+     NTSTATUS Status;
+ 
+     /* Freeing NULL pointer is a legal operation */
+@@ -2485,7 +2486,7 @@
+     /* Protect with SEH in case the pointer is not valid */
+     _SEH2_TRY
+     {
+-        LfhHeap = RtlpLfhOwner(Ptr);
++        LfhHeap = RtlpLfhLookup(Ptr, &LfhSlot);
+ 
+         /* Check this entry, fail if it's invalid */
+         if (!LfhHeap && (!(HeapEntry->Flags & HEAP_ENTRY_BUSY) ||
+@@ -2509,7 +2510,7 @@
+ 
+     if (LfhHeap)
+     {
+-        if (RtlpLfhFree(LfhHeap, Ptr))
++        if (RtlpLfhFree(Ptr, &LfhSlot))
+             return TRUE;
+         RtlpReportInvalidFree(HeapPtr, Ptr);
+         return FALSE;
+--- a/dll/ntdll/ldr/ldrinit.c
++++ b/dll/ntdll/ldr/ldrinit.c
+@@ -117,7 +117,7 @@
+ VOID NTAPI RtlInitializeHeapManager(VOID);
+ NTSTATUS NTAPI RtlpInitializeLocaleTable(VOID);
+ 
+-ULONG RtlpDisableHeapLookaside; // TODO: Move to heap.c
++extern ULONG RtlpDisableHeapLookaside;
+ ULONG RtlpShutdownProcessFlags; // TODO: Use it
+ 
+ NTSTATUS LdrPerformRelocations(PIMAGE_NT_HEADERS NTHeaders, PVOID ImageBase);

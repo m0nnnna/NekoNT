@@ -414,6 +414,10 @@ int Backend::killAll() {
     emit appsChanged();
     return int(pids.size());
 }
+bool Backend::dxvkAvailable() const {
+    return QFileInfo::exists(prefixDir() + "/dxvk/x64/dxgi.dll") ||
+           (!QFileInfo::exists(prefixDir() + "/c") && QFileInfo::exists(runtimeDir() + "/dxvk/x64/dxgi.dll"));
+}
 bool Backend::directAvailable() const { return QFileInfo(binDir() + "/ntlayer-direct").isExecutable(); }
 void Backend::copyText(const QString &t) const { if (auto *cb = QGuiApplication::clipboard()) cb->setText(t); }
 

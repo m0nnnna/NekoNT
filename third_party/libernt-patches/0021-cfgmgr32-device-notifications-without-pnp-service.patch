@@ -1,8 +1,6 @@
-diff --git a/dll/win32/cfgmgr32/cfgmgr.c b/dll/win32/cfgmgr32/cfgmgr.c
-index 052833b1807..5f3e8adc211 100644
 --- a/dll/win32/cfgmgr32/cfgmgr.c
 +++ b/dll/win32/cfgmgr32/cfgmgr.c
-@@ -1128,7 +1128,14 @@ CMP_RegisterNotification(
+@@ -872,7 +872,14 @@
      }
      RpcExcept(EXCEPTION_EXECUTE_HANDLER)
      {
@@ -18,9 +16,10 @@ index 052833b1807..5f3e8adc211 100644
      }
      RpcEndExcept;
  
-@@ -1227,6 +1234,14 @@ CMP_UnregisterNotification(
-         return CR_SUCCESS;
-     }
+@@ -959,6 +966,14 @@
+     if ((pNotifyData == NULL) ||
+         (pNotifyData->ulMagic != NOTIFY_MAGIC))
+         return CR_INVALID_POINTER;
  
 +    if (pNotifyData->hNotifyHandle == NULL)
 +    {
@@ -32,4 +31,3 @@ index 052833b1807..5f3e8adc211 100644
 +
      if (!PnpGetLocalHandles(&BindingHandle))
          return CR_FAILURE;
- 

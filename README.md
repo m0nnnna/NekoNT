@@ -11,7 +11,28 @@ including `ntdll.dll`, `kernel32.dll` and `win32k.sys`. It catches their NT syst
 process. There is no virtual machine and no kernel module.
 
 > [!WARNING]
-> NekoNT is experimental. It is developed and tested on one machine, and there are no packaged releases yet. Expect programs to fail.
+> NekoNT is experimental. Compatibility varies by program. Only run software you trust. Programs can access your Linux files.
+
+## Install on Ubuntu 26.04 LTS
+
+Use an **amd64** computer and a **Wayland** desktop. [Download NekoNT 1.0.0 for Ubuntu](https://github.com/m0nnnna/NekoNT/releases/download/v1.0.0/nekont_1.0.0_amd64.deb).
+Open the downloaded file in App Center
+or run these commands from a terminal.
+
+```sh
+cd ~/Downloads
+sudo apt install ./nekont_1.0.0_amd64.deb
+```
+
+Open **NekoNT** from the applications menu. Choose **Add app**, scroll to **Built-in apps**, add **Notepad** and
+select **Launch** to try it. The first launch creates a private Windows drive in `~/.local/share/nekont/prefix`
+by default. Allow about 1.5 GB for the package and the first drive, plus space for your programs.
+
+For your own apps, choose a setup file or a portable executable. The Ubuntu build excludes the Microsoft VC++
+redistributable and the local Steam copy of DXVK and vkd3d-proton. Apps that require them may fail.
+
+To upgrade, close running apps and install the newer .deb the same way. To uninstall, run `sudo apt remove nekont`.
+Your library, settings and Windows drive stay in your home directory.
 
 ## What it does
 
@@ -19,6 +40,7 @@ process. There is no virtual machine and no kernel module.
 - **Real windows on Wayland:** each Windows window gets its own desktop window, with keyboard and mouse input and mouse capture for games.
 - **Your GPU:** Vulkan calls go to the host driver. DXVK and vkd3d-proton can be switched on for Direct3D.
 - **Audio and networking:** sound plays through the host, and sockets use the Linux network stack.
+- **Camera capture:** Windows Media Foundation can use supported Linux V4L2 cameras. Set `NT_CAMERA=none` to disable camera access or `NT_CAMERA=pattern` to use generated color bars.
 - **An app manager:** a Qt app to install, add and launch programs, plus a `nekont` command for the terminal.
 
 ## What has run
@@ -60,8 +82,12 @@ For GPU work there are two paths:
 ## Building from source
 
 `build.sh` downloads one pinned, prebuilt [LiberNT](https://github.com/LiberNT/LiberNT) image and NekoNT's
-[patched LiberNT DLLs](https://github.com/m0nnnna/NekoNT/releases/tag/libernt-overlay-8e478a2-3), compiles NekoNT and makes the
-Windows system tree. You do not build LiberNT.
+[patched LiberNT DLLs](third_party/libernt-patches/README.md), compiles NekoNT and makes the
+Windows system tree. The 1.0 source archive includes the verified DLL zip in its build cache.
+For a Git checkout, the build fetches [overlay revision 4](https://github.com/m0nnnna/NekoNT/releases/tag/libernt-overlay-8e478a2-4) automatically.
+
+The new DLLs and registrations are installed when a Windows drive is first created. Existing drives retain their own files.
+Use a separate `XDG_DATA_HOME` for a fresh test without changing your usual drive.
 
 > [!NOTE]
 > This build is new and has only been run on one Ubuntu 26.04 machine.
@@ -115,6 +141,23 @@ build, but only the pinned image is known to work with this version of NekoNT.
 
 Maintainers build the patched DLL archive with
 [`tools/build-libernt-overlay.sh`](tools/build-libernt-overlay.sh) from LiberNT's source at the pinned commit.
+
+### Package for Ubuntu
+
+Use a clean checkout on Ubuntu 26.04 amd64 with the build dependencies above, including those for
+`--manager` and `--direct`. Install `dpkg-dev` and `desktop-file-utils` as well. The pinned overlay includes the Media Foundation camera
+backport and AppCapabilityAccess for both architectures. The latter reports Windows capabilities as allowed.
+Only run trusted programs. Use `NT_CAMERA=none` to turn camera support off.
+
+```sh
+./build.sh --direct
+manager/tools/package-ubuntu.sh
+tests/ubuntu_package_test.sh dist/nekont_1.0.0_amd64.deb
+```
+
+The test needs the runtime dependencies installed. It simulates APT installation, extracts the package in a temporary
+directory, runs a Windows console program and starts the manager offscreen. Before publishing, also test installation,
+app launches and removal on a clean Wayland desktop. Publish the .deb, checksums and matching source archives together.
 
 [`manager/tools/package-release.sh`](manager/tools/package-release.sh) bundles the manager, the binaries and a system tree into
 a tarball. The tree is made fresh from the pinned image: nothing from your own `sysroot`, `apps` or `seed` folders is shipped,

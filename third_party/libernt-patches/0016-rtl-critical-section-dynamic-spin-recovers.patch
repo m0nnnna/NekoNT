@@ -11,7 +11,7 @@
  
  #define CS_LOCK_BIT          0x1
  #define CS_WAKE_BIT          0x2
-@@ -507,7 +511,17 @@
+@@ -544,7 +548,17 @@
          if (OldValue & CS_LOCK_BIT)
          {
              if (InterlockedCompareExchange(&CriticalSection->LockCount, OldValue - CS_LOCK_BIT, OldValue) == OldValue)
@@ -29,7 +29,7 @@
              continue;
          }
  
-@@ -557,7 +571,7 @@
+@@ -594,7 +608,7 @@
  
      if (Woken &&
          (CriticalSection->SpinCount & RTL_CRITICAL_SECTION_FLAG_DYNAMIC_SPIN) &&

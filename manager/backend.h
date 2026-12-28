@@ -41,6 +41,7 @@ public:
     Q_INVOKABLE void launchVerbose(const QString &id);   // once, with verbose logging: what the "this didn't work" dialog offers
     Q_INVOKABLE int killAll();                           // SIGKILL every nekoNT process of this user, whoever started it; returns how many
     Q_INVOKABLE int nekontProcessCount() const;
+    Q_INVOKABLE bool dxvkAvailable() const;
     Q_INVOKABLE bool directAvailable() const;            // ntlayer-direct is installed beside ntlayer
     Q_INVOKABLE void copyText(const QString &t) const;
     Q_INVOKABLE bool isRunning(const QString &id) const { return m_procs.contains(id); }

@@ -26,6 +26,10 @@ put('Windows/inf/nettcpip.inf', FAKE_NET_INF)
 with zipfile.ZipFile(os.path.join(T, 'overlay.zip'), 'w') as z:
     z.writestr('Windows/system32/ntdll.dll', 'patched 64')
     z.writestr('Windows/SysWOW64/kernel32.dll', 'patched 32')
+    z.writestr('Windows/system32/combase.dll', 'com')
+    put('Windows/system32/combase.dll', b'stock')
+    for arch in ('system32', 'SysWOW64'):
+        z.writestr('Windows/' + arch + '/windows.security.authorization.appcapabilityaccess.dll', 'appcap')
     z.writestr('SOURCE.txt', 'where it came from')
 EOF
 SHA=$(sha256sum "$T/overlay.zip" | cut -d' ' -f1)
@@ -48,6 +52,11 @@ if tree --overlay "$O" && [ "$(cat "$T/sysroot/c/Windows/system32/ntdll.dll")" =
    [ "$(cat "$T/sysroot/c/Windows/SysWOW64/kernel32.dll")" = 'patched 32' ] &&
    [ "$(cat "$T/sysroot/c/Windows/SysWOW64/ntdll.dll")" = stock ] && [ ! -e "$T/sysroot/c/SOURCE.txt" ]; then ok overlay-laid-over-image; else bad overlay-laid-over-image; fi
 
+if grep -q '00000134-' "$T/sysroot/registry.d/65-stream.db" &&
+   grep -q 'Wow6432Node.*AppCapability' "$T/sysroot/registry.d/66-appcap.db" &&
+   [ -s "$T/sysroot/c/Windows/SysWOW64/windows.security.authorization.appcapabilityaccess.dll" ]; then
+    ok overlay-registers-streams-and-appcap
+else bad overlay-registers-streams-and-appcap; fi
 mkdir -p "$T/bad/Windows/system32"; echo x > "$T/bad/Windows/system32/nosuch.dll"
 if ! tree --overlay "$T/bad" && grep -q 'nosuch.dll' "$T/err"; then ok unknown-overlay-file-stops; else bad unknown-overlay-file-stops; fi
 

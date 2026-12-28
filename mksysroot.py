@@ -86,12 +86,14 @@ else:
         os.makedirs(os.path.dirname(p), exist_ok=True)
         if not os.path.lexists(p): os.symlink(src, p); n += 1
 
-# NekoNT's patched DLLs replace the stock ones; one with no stock file under it means the overlay does not fit this image
-unknown = [rel for rel in overlay if not os.path.lexists(ci_path(root, rel))]
+# Patch 0022 adds a new DLL. All other overlay files must replace stock files.
+appcap = "windows.security.authorization.appcapabilityaccess.dll"
+additions = {f"Windows/{arch}/{appcap}" for arch in ("system32", "SysWOW64")}
+unknown = [rel for rel in overlay if rel not in additions and not os.path.lexists(ci_path(root, rel))]
 if unknown: sys.exit('overlay files with no counterpart in the system tree:\n  ' + '\n  '.join(unknown))
 for rel in overlay:
     d = ci_path(root, rel)
-    os.unlink(d)   # in the build form this is a link into the build folder, which must not be written through
+    if os.path.lexists(d): os.unlink(d)   # in the build form this is a link into the build folder, which must not be written through
     shutil.copyfile(os.path.join(args.overlay, rel), d)
 import glob
 tdir = os.path.join(repo, 'tests')
@@ -144,8 +146,11 @@ if os.path.isfile(m32) and os.path.isdir(os.path.join(root, 'Windows', 'SysWOW64
 # wined3d DLLs in system32/SysWOW64 stay the default
 # D3D12: vkd3d-proton (d3d12.dll loads d3d12core.dll) goes in the same directories; it presents through DXVK's dxgi
 wl = os.path.expanduser('~/.steam/steam/compatibilitytools.d/Proton-GE Latest/files/lib/wine')
+# Never collect third-party binaries from the packager’s Steam account for distribution.
+if args.release: wl = None
 dd = os.path.join(out, 'dxvk'); shutil.rmtree(dd, ignore_errors=True)
 for a, s in (('x64', 'x86_64-windows'), ('i386', 'i386-windows')):
+    if wl is None: break
     for pkg, files in (('dxvk', ('d3d9.dll', 'dxgi.dll', 'd3d11.dll', 'd3d10core.dll', 'd3d8.dll')), ('vkd3d-proton', ('d3d12.dll', 'd3d12core.dll'))):
         for f in files:
             src = os.path.join(wl, pkg, s, f)
@@ -154,12 +159,41 @@ for a, s in (('x64', 'x86_64-windows'), ('i386', 'i386-windows')):
 
 # registry: LiberNT's hives (an image's system32/config, or a build's boot/bootdata) are mounted by the hive engine (regcm.inc); copied,
 # so a rebuild of LiberNT does not change a running sysroot underneath. registry.db / registry.d/*.db are applied on top at start-up.
+# Cross-apartment stream marshaling needs both IStream and IRundown proxies.
+if 'Windows/system32/combase.dll' in overlay:
+    proxy = '{00000320-0000-0000-C000-000000000046}'
+    interfaces = ('{0000000C-0000-0000-C000-000000000046}', '{00000134-0000-0000-C000-000000000046}')
+    entries = []
+    for view in ('', 'Wow6432Node\\'):
+        classes = '\\Registry\\Machine\\SOFTWARE\\Classes\\' + view
+        server = classes + 'CLSID\\' + proxy + '\\InprocServer32'
+        for iid in interfaces:
+            key = classes + 'Interface\\' + iid + '\\ProxyStubClsid32'
+            entries.append((key, '', 1, infreg.u16(proxy + '\0')))
+        entries.append((server, '', 1, infreg.u16('ole32.dll\0')))
+        entries.append((server, 'ThreadingModel', 1, infreg.u16('Both\0')))
+    os.makedirs(os.path.join(out, 'registry.d'), exist_ok=True)
+    with open(os.path.join(out, 'registry.d', '65-stream.db'), 'w') as reg:
+        reg.writelines(infreg.lines(entries))
+
 hd = os.path.join(out, 'hives'); os.makedirs(hd, exist_ok=True)
 for h in ('system', 'software', 'default', 'sam', 'security'):
     s = ci_path(hive_dir, h)
     d = os.path.join(hd, h)
     if os.path.lexists(d): os.unlink(d)   # never leave an older tree's hive behind
     if os.path.isfile(s): shutil.copyfile(s, d)
+
+if additions.intersection(overlay):
+    entries = []
+    for arch, view in (("system32", ""), ("SysWOW64", "Wow6432Node\\")):
+        if f"Windows/{arch}/{appcap}" not in overlay:
+            continue
+        key = (r"\Registry\Machine\SOFTWARE" + "\\" + view +
+               r"Microsoft\WindowsRuntime\ActivatableClassId\Windows.Security.Authorization.AppCapabilityAccess.AppCapability")
+        entries.append((key, "DllPath", 1, infreg.u16(appcap + "\0")))
+    os.makedirs(os.path.join(out, "registry.d"), exist_ok=True)
+    with open(os.path.join(out, "registry.d", "66-appcap.db"), "w") as reg:
+        reg.writelines(infreg.lines(entries))
 
 nekovk_reg.write(out)   # registry entries for the GPU bridge driver
 
